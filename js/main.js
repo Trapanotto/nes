@@ -397,7 +397,7 @@ function loadRomData(name, buffer) {
 
     let info;
     try {
-        info = nes.loadROM(buffer, { region });
+        info = nes.loadROM(buffer, { region, name });
     } catch (err) {
         console.error(err);
         setStatus('Could not load ' + name + ': ' + err.message, true);
