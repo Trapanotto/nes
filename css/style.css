@@ -604,3 +604,18 @@ body.drop-target .main-layout {
         padding: 10px 0;
     }
 }
+
+/* Famicom Disk System: disk side button only for FDS games; BIOS picker styled like a system button */
+.hidden {
+    display: none !important;
+}
+
+.sys-btn.bios-btn {
+    text-align: center;
+    box-sizing: border-box;
+}
+
+.sys-btn.bios-btn.loaded {
+    border-color: #3a6;
+    color: #8c8;
+}

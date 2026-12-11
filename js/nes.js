@@ -58,7 +58,9 @@ class NES {
         this.paused = false;
         this.mapperClock = false;
         this.mapperReadLow = false; // mapper has readLow() for $4020-$5FFF
-        this.region = 'ntsc';       // 'ntsc' | 'pal'
+        this.mapperIO = false;
+        this.fdsBios = null;        // FDS BIOS (8 KB), see setFdsBios()
+        this.region = 'ntsc';      // 'ntsc' | 'pal'
         this.frameRate = 60.0988;   // video frames per second for the current region
     }
 
@@ -129,6 +131,9 @@ class NES {
     }
 
     loadROM(data, opts) {
+        // FDS disk image (fwNES header or raw side): see loadFDS below
+        const fdsSides = MapperFDS.parseImage(new Uint8Array(data));
+        if (fdsSides) return this.loadFDS(fdsSides, opts);
         const header = new Uint8Array(data.slice(0, 16));
 
         // Check for NES header
@@ -174,6 +179,7 @@ class NES {
         this.mapper.battery = !!(flags6 & 0x02);
         // Optional per-instruction hook for mappers with CPU-cycle IRQ counters
         this.mapperClock = typeof this.mapper.cpuClock === 'function';
+        this.mapperIO = typeof this.mapper.ioRead === 'function';   // optional $4018-$5FFF read hook
         // Optional expansion audio (VRC6, Sunsoft 5B): the APU adds mapper.audioOutput() to its mix
         this.apu.expAudio = typeof this.mapper.audioOutput === 'function' ? this.mapper : null;
         this.apu.expLast = 0;
@@ -197,6 +203,52 @@ class NES {
             mirroring: mirroring === 4 ? 'Four-screen' : mirroring ? 'Vertical' : 'Horizontal'
         };
     }
+
+    // ---------------------------------------------------------------- Famicom Disk System
+    // The RAM adapter is MapperFDS (mappers.js, key 20). The BIOS is not part of
+    // the emulator: setFdsBios(bytes) must be called before loading an FDS image.
+    setFdsBios(bytes) {
+        const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        if (b.length !== 8192) throw new Error(`FDS BIOS must be 8192 bytes, got ${b.length}`);
+        this.fdsBios = b.slice();
+    }
+
+    loadFDS(sides, opts) {
+        if (!this.fdsBios) {
+            const err = new Error('FDS image needs the FDS BIOS (8 KB): call setFdsBios() first');
+            err.code = 'FDS_BIOS_MISSING';
+            throw err;
+        }
+        this.mapper = new MAPPER_CLASSES[20](this);
+        this.mapper.loadDisk(this.fdsBios, sides);
+        this.mapperClock = true;
+        this.mapperIO = true;
+        this.apu.expAudio = typeof this.mapper.audioOutput === 'function' ? this.mapper : null;
+        this.apu.expLast = 0;
+        this.ppu.setA12Hook(null);
+        // Clear the hooks a previously loaded cartridge (MMC5, N163) may have set
+        this.ppu.setExtHook(null);
+        this.mapperReadLow = false;
+        this.ppu.setNametableMemory(null);
+        // The FDS was only sold in Japan (NTSC); an explicit region choice still wins
+        this.setRegion(opts && opts.region && opts.region !== 'auto' ? opts.region : 'ntsc');
+        this.powerOn();
+        return { prgSize: 0, chrSize: 0, mapper: 20, region: this.region, mirroring: 'FDS', fds: true, sides: sides.length };
+    }
+
+    isFDS() { return this.mapper instanceof MapperFDS; }
+    fdsSideCount() { return this.isFDS() ? this.mapper.sideCount() : 0; }
+    fdsCurrentSide() { return this.isFDS() ? this.mapper.currentSide() : -1; }   // -1: no disk (ejected / swapping)
+    fdsEject() { if (this.isFDS()) this.mapper.eject(); }
+    // Inserts side n (0 = disk 1 side A, 1 = side B, ...); a disk that is in is ejected first
+    // and the new side goes in about half a second later, so the game notices the swap.
+    fdsInsert(n) { return this.isFDS() ? this.mapper.insert(n) : false; }
+    fdsWriteCount() { return this.isFDS() ? this.mapper.diskWrites : 0; }
+    // Current disk contents as an .fds file (fwNES header), or null
+    getDiskData() { return this.isFDS() ? this.mapper.getDiskImage() : null; }
+    // Written disk data as a compact JSON-able diff against the loaded image (null: unchanged)
+    getDiskChanges() { return this.isFDS() ? this.mapper.getDiskChanges() : null; }
+    setDiskChanges(diff) { return this.isFDS() ? this.mapper.setDiskChanges(diff) : false; }
 
     // ---------------------------------------------------------------- PPU / APU catch-up
     // PPU dot count that corresponds to the start of CPU cycle c
@@ -296,6 +348,8 @@ class NES {
             } else if (addr === 0x4017) {
                 return (this.cpu.bus & 0xE0) | this.controller2.read();
             }
+        } else if (this.mapperIO) {
+            return this.mapper.ioRead(addr);   // $4018-$5FFF (FDS registers)
         } else if (addr >= 0x4020 && this.mapperReadLow) {
             const v = this.mapper.readLow(addr);
             if (v >= 0) return v;

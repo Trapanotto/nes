@@ -35,6 +35,23 @@ function makeRom(seed, battery) {
     return bytes;
 }
 
+// Minimal FDS image: fwNES header + `sides` x 65500 bytes
+function makeFds(seed, sides) {
+    const bytes = new Uint8Array(16 + sides * 65500);
+    bytes.set([0x46, 0x44, 0x53, 0x1a, sides]);
+    for (let i = 16; i < bytes.length; i += 97) bytes[i] = (i * 13 + seed) & 0xff;
+    return bytes;
+}
+
+// Stand-in for the user's FDS BIOS: 8 KB of our own bytes with a reset vector into $E000-$FFFF
+function makeBios(resetVector = 0xE000) {
+    const bytes = new Uint8Array(8192);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 7 + 3) & 0xff;
+    bytes[0x1FFC] = resetVector & 0xff;
+    bytes[0x1FFD] = resetVector >> 8;
+    return bytes;
+}
+
 const NTSC_FRAME_RATE = 60.0988;
 const PAL_FRAME_RATE = 50.007;
 
@@ -68,9 +85,35 @@ class FakeNES {
         this.firstPrgByte = undefined;
     }
 
+    // ---- Famicom Disk System (same API as js/nes.js) ----
+    setFdsBios(bytes) {
+        if (bytes.length !== 8192) throw new Error('FDS BIOS must be 8192 bytes');
+        this.bios = bytes;
+    }
+    isFDS() { return !!this.fds; }
+    fdsSideCount() { return this.fds ? this.fds.sides : 0; }
+    fdsCurrentSide() { return this.fds ? this.fds.side : -1; }
+    fdsInsert(n) { this.fds.inserts.push(n); this.fds.side = n; return true; }
+    fdsEject() { this.fds.ejects++; this.fds.side = -1; }
+    fdsWriteCount() { return this.fds ? this.fds.writes : 0; }
+    getDiskChanges() { return this.fds ? this.fds.changes : null; }
+    setDiskChanges(d) { this.fds.restored = d; this.fds.changes = d; return true; }
+
     loadROM(buffer, opts) {
         this.loadCalls.push(opts);
         const h = new Uint8Array(buffer.slice(0, 16));
+        if (h[0] === 0x46 && h[1] === 0x44 && h[2] === 0x53 && h[3] === 0x1a) {
+            if (!this.bios) {
+                const err = new Error('FDS image needs the FDS BIOS (8 KB): call setFdsBios() first');
+                err.code = 'FDS_BIOS_MISSING';
+                throw err;
+            }
+            this.fds = { sides: h[4], side: 0, writes: 0, changes: null, restored: undefined, inserts: [], ejects: 0 };
+            this.mapper = { battery: false, prgRam: new Uint8Array(32768) };
+            this.applyRegion('ntsc');
+            return { prgSize: 0, chrSize: 0, mapper: 20, mirroring: 'FDS', region: this.region, fds: true, sides: h[4] };
+        }
+        this.fds = null;
         if (h[0] !== 0x4e || h[1] !== 0x45 || h[2] !== 0x53 || h[3] !== 0x1a) {
             throw new Error('Invalid NES file');
         }
@@ -111,7 +154,7 @@ class FakeFileReader {
     }
 }
 
-function createEnv() {
+function createEnv(preset = {}) {
     let now = 0;
     const rafQueue = [];
 
@@ -164,7 +207,7 @@ function createEnv() {
 
     const window = makeEl('window');
 
-    const store = new Map();
+    const store = new Map(Object.entries(preset));   // localStorage content before the page starts
     const localStorage = {
         getItem: (k) => (store.has(k) ? store.get(k) : null),
         setItem: (k, v) => { localStorage.writes.push(k); store.set(k, String(v)); },
@@ -600,6 +643,136 @@ test('region: storage errors do not stop a ROM from loading', () => {
     assert.match(env.status().textContent, /^Running: /);
     env.click('btn-region');   // choice is kept in memory even if it cannot be stored
     assert.strictEqual(env.document.getElementById('btn-region').textContent, 'REGION: NTSC');
+});
+
+// ---------------------------------------------------------------- Famicom Disk System
+test('FDS: loading without BIOS shows a German error; dropping the BIOS stores it and starts the game', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeFds(1, 2), 'game.fds');
+    assert.match(env.status().textContent, /^FDS-BIOS fehlt: game\.fds ist ein Famicom-Disk-System-Spiel/);
+    assert.strictEqual(env.status().classList.contains('error'), true);
+    assert.strictEqual(env.get('nes').running, false);
+    assert.strictEqual(env.document.getElementById('btn-disk').classList.contains('hidden'), true);
+
+    const bios = makeBios();
+    env.load(bios, 'disksys.rom');                  // drag & drop / Load ROM of the 8 KB file
+    assert.strictEqual(env.localStorage.getItem('nes_fds_bios'), Buffer.from(bios).toString('base64'));
+    assert.match(env.status().textContent, /^Running: game\.fds \(FDS, 2 Diskseiten\)/);
+    assert.strictEqual(env.get('nes').running, true);
+    assert.strictEqual(env.get('nes').bios.length, 8192);
+    assert.strictEqual(env.document.getElementById('btn-bios').textContent, 'FDS-BIOS OK');
+    assert.strictEqual(env.document.getElementById('btn-bios').classList.contains('loaded'), true);
+});
+
+test('FDS: the stored BIOS is used on the next visit', () => {
+    const bios = makeBios();
+    // localStorage already holds the BIOS when the page starts
+    const env2 = createEnv({ nes_fds_bios: Buffer.from(bios).toString('base64') });
+    assert.strictEqual(env2.document.getElementById('btn-bios').textContent, 'FDS-BIOS OK');
+    env2.tick(0);
+    env2.load(makeFds(2, 1), 'one.fds');
+    assert.match(env2.status().textContent, /^Running: one\.fds \(FDS, 1 Diskseite\)/);
+    assert.deepStrictEqual(Array.from(env2.get('nes').bios.slice(0, 16)), Array.from(bios.slice(0, 16)));
+});
+
+test('FDS: the BIOS picker rejects wrong files and accepts an 8 KB BIOS', () => {
+    const env = createEnv();
+    const pick = (bytes, name) => env.document.getElementById('bios-file').dispatch('change', {
+        target: { files: [{ name, buffer: bytes.buffer }], value: 'x' }
+    });
+    pick(new Uint8Array(4000), 'small.bin');
+    assert.match(env.status().textContent, /^Keine FDS-BIOS-Datei: small\.bin hat 4000 Bytes, erwartet werden 8192/);
+    assert.strictEqual(env.localStorage.getItem('nes_fds_bios'), null);
+    pick(makeBios(0x1234), 'junk.bin');
+    assert.match(env.status().textContent, /^Keine FDS-BIOS-Datei: junk\.bin/);
+    assert.strictEqual(env.localStorage.getItem('nes_fds_bios'), null);
+    pick(makeBios(), 'bios.bin');
+    assert.ok(env.localStorage.getItem('nes_fds_bios'));
+    assert.match(env.status().textContent, /^FDS-BIOS geladen \(bios\.bin\)/);
+    assert.strictEqual(env.status().classList.contains('error'), false);
+});
+
+test('FDS: DISK button only for FDS games; cycles 1A -> 1B -> eject -> 1A', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeBios(), 'bios.bin');
+    env.load(makeRom(30, false), 'cart.nes');
+    const btn = env.document.getElementById('btn-disk');
+    const mobile = env.document.getElementById('btn-disk-mobile');
+    assert.strictEqual(btn.classList.contains('hidden'), true, 'hidden for cartridges');
+    env.load(makeFds(3, 2), 'two.fds');
+    assert.strictEqual(btn.classList.contains('hidden'), false);
+    assert.strictEqual(mobile.classList.contains('hidden'), false);
+    assert.strictEqual(btn.textContent, 'DISK: 1A');
+    assert.strictEqual(mobile.textContent, '\u{1F4BE} 1A');
+    env.click('btn-disk');
+    assert.strictEqual(btn.textContent, 'DISK: 1B');
+    assert.deepStrictEqual(env.get('nes').fds.inserts, [1]);
+    assert.strictEqual(env.status().textContent, 'Disk eingelegt: Seite 1B');
+    env.click('btn-disk-mobile');
+    assert.strictEqual(btn.textContent, 'DISK: LEER');
+    assert.strictEqual(env.get('nes').fds.ejects, 1);
+    assert.strictEqual(env.status().textContent, 'Disk ausgeworfen');
+    env.click('btn-disk');
+    assert.strictEqual(btn.textContent, 'DISK: 1A');
+    assert.deepStrictEqual(env.get('nes').fds.inserts, [1, 0]);
+    env.load(makeRom(31, false), 'cart2.nes');
+    assert.strictEqual(btn.classList.contains('hidden'), true, 'hidden again for the next cartridge');
+});
+
+test('FDS: disk writes are stored per game, only when written, and restored on the next load', () => {
+    const fds = makeFds(4, 2);
+    const hash = fnv1a32(fds);
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeBios(), 'bios.bin');
+    env.load(fds, 'save.fds');
+    env.run(60, 2500);
+    assert.strictEqual(env.localStorage.getItem('nes_fds_disk_' + hash), null, 'nothing written yet');
+    const changes = { v: 1, sides: [{ side: 0, len: 81920, runs: [[4000, 'AQID']] }] };
+    const nes = env.get('nes');
+    nes.fds.writes = 42;                            // the game saved to disk
+    nes.fds.changes = changes;
+    env.run(60, 2500);
+    assert.deepStrictEqual(JSON.parse(env.localStorage.getItem('nes_fds_disk_' + hash)), changes);
+    const count = env.localStorage.writes.filter((k) => k.startsWith('nes_fds_disk_')).length;
+    env.run(60, 6000);
+    assert.strictEqual(env.localStorage.writes.filter((k) => k.startsWith('nes_fds_disk_')).length, count, 'no rewrite without new disk writes');
+
+    env.load(makeFds(5, 1), 'other.fds');             // another game: nothing restored
+    assert.strictEqual(env.get('nes').fds.restored, undefined);
+    env.load(fds, 'save.fds');                        // same game again: restored before the first frame
+    assert.deepStrictEqual(env.get('nes').fds.restored, changes);
+});
+
+test('FDS: full storage while saving disk data shows a message', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeBios(), 'bios.bin');
+    env.load(makeFds(6, 1), 'full.fds');
+    env.localStorage.setItem = () => { const e = new Error('quota'); e.name = 'QuotaExceededError'; throw e; };
+    const nes = env.get('nes');
+    nes.fds.writes = 1;
+    nes.fds.changes = { v: 1, sides: [{ side: 0, len: 81920, runs: [[1, 'AA==']] }] };
+    env.run(60, 2500);
+    assert.strictEqual(env.status().textContent, 'Disk-Daten nicht gespeichert: browser storage is full');
+    assert.strictEqual(env.status().classList.contains('error'), true);
+});
+
+test('FDS: loading a save state updates the disk side and stores its disk data', () => {
+    const fds = makeFds(7, 2);
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeBios(), 'bios.bin');
+    env.load(fds, 'st.fds');
+    env.key('F2');
+    const nes = env.get('nes');
+    nes.fds.side = 1;                               // the state's side and disk contents
+    nes.fds.changes = { v: 1, sides: [{ side: 1, len: 81920, runs: [[9, 'AA==']] }] };
+    env.key('F4');
+    assert.strictEqual(env.document.getElementById('btn-disk').textContent, 'DISK: 1B');
+    assert.deepStrictEqual(JSON.parse(env.localStorage.getItem('nes_fds_disk_' + fnv1a32(fds))), nes.fds.changes);
 });
 
 // ----------------------------------------------------------------------------
