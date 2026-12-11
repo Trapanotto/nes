@@ -1038,32 +1038,52 @@ function sramKey() {
 
 function hasBatterySram() {
     const mapper = nes && nes.mapper;
-    return !!(mapper && mapper.battery && mapper.prgRam && mapper.prgRam.length === SRAM_SIZE);
+    return !!(mapper && mapper.battery && batteryRam(mapper).length >= SRAM_SIZE);
 }
 
-// Battery bytes: PRG RAM, plus the mapper's optional extra battery-backed memory
+// The cartridge's battery-backed RAM: 8 KB PRG RAM, more on boards that have it (MMC5: up to 64 KB)
+function batteryRam(mapper) {
+    return mapper.batteryRam || mapper.prgRam || new Uint8Array(0);
+}
+
+// Battery bytes: the battery RAM, plus the mapper's optional extra battery-backed memory
 // (mapper.batteryExtra, e.g. the N163's 128-byte internal RAM) appended.
 function sramBytes() {
-    const m = nes.mapper, extra = m.batteryExtra;
-    if (!extra) return m.prgRam;
-    const out = new Uint8Array(SRAM_SIZE + extra.length);
-    out.set(m.prgRam); out.set(extra, SRAM_SIZE);
+    const m = nes.mapper, ram = batteryRam(m), extra = m.batteryExtra;
+    if (!extra) return ram;
+    const out = new Uint8Array(ram.length + extra.length);
+    out.set(ram); out.set(extra, ram.length);
     return out;
 }
 
-// Puts battery bytes (8 KB PRG RAM, optionally followed by the extra memory) into the cartridge
+// Puts battery bytes (the battery RAM, optionally followed by the extra memory) into the cartridge.
+// A shorter file in whole 8 KB banks (a save from before the full RAM was stored, or from an
+// emulator that keeps less) fills the front of a larger RAM; the rest is cleared.
 function setSramBytes(bytes) {
-    const prgRam = nes.mapper.prgRam, extra = nes.mapper.batteryExtra;
-    if (bytes.length === SRAM_SIZE) {
-        prgRam.set(bytes);
+    const ram = batteryRam(nes.mapper), extra = nes.mapper.batteryExtra;
+    if (bytes.length === ram.length) {
+        ram.set(bytes);
         return true;
     }
-    if (extra && bytes.length === SRAM_SIZE + extra.length) {
-        prgRam.set(bytes.subarray(0, SRAM_SIZE));
-        extra.set(bytes.subarray(SRAM_SIZE));
+    if (extra && bytes.length === ram.length + extra.length) {
+        ram.set(bytes.subarray(0, ram.length));
+        extra.set(bytes.subarray(ram.length));
+        return true;
+    }
+    if (bytes.length >= SRAM_SIZE && bytes.length < ram.length && bytes.length % SRAM_SIZE === 0) {
+        ram.fill(0);
+        ram.set(bytes);
         return true;
     }
     return false;
+}
+
+function batterySizesText() {
+    const ram = batteryRam(nes.mapper), extra = nes.mapper.batteryExtra;
+    let text = String(ram.length);
+    if (extra) text += ' oder ' + (ram.length + extra.length);
+    if (ram.length > SRAM_SIZE) text += ' (oder weniger, in 8192er-Schritten)';
+    return text;
 }
 
 function restoreSram() {
@@ -1096,8 +1116,8 @@ function saveSram() {
     }
 }
 
-// .sav file: the raw battery bytes (8 KB PRG RAM, as other emulators write it; N163 games also carry
-// their 128 bytes of internal RAM behind it)
+// .sav file: the raw battery bytes (8 KB PRG RAM, as other emulators write it; MMC5 games their whole
+// battery RAM; N163 games also carry their 128 bytes of internal RAM behind it)
 function exportBattery() {
     if (!hasBatterySram()) {
         setStatus(romHash ? 'Dieses Spiel hat keinen Batteriespeicher.' : 'Load a ROM first', true);
@@ -1116,10 +1136,8 @@ function importBatteryData(name, bytes) {
         setStatus(romName + ' hat keinen Batteriespeicher, ' + name + ' kann nicht importiert werden.', true);
         return;
     }
-    const extra = nes.mapper.batteryExtra;
     if (!setSramBytes(bytes)) {
-        const sizes = SRAM_SIZE + (extra ? ' oder ' + (SRAM_SIZE + extra.length) : '');
-        setStatus(`${name} hat ${bytes.length} Bytes, erwartet werden ${sizes} Bytes (Batteriespeicher).`, true);
+        setStatus(`${name} hat ${bytes.length} Bytes, erwartet werden ${batterySizesText()} Bytes (Batteriespeicher).`, true);
         return;
     }
     if (!saveSram()) return;

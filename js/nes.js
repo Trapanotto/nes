@@ -174,9 +174,14 @@ class NES {
         // optional explicit board revision (MMC3: 'mmc3b' | 'mmc3a' | 'mmc6'), overrides the submapper
         if (opts && opts.mapperRev) this.mapper.revOverride = String(opts.mapperRev).toLowerCase();
 
-        this.mapper.load(prgRom, chrRom, mirroring, fourScreen);
         // Cartridge has battery-backed PRG RAM ($6000-$7FFF) that should persist
         this.mapper.battery = !!(flags6 & 0x02);
+        // NES 2.0 PRG RAM sizes in bytes (volatile / battery-backed); -1 = unknown (iNES 1.0).
+        // Read by mappers whose boards differ in RAM (MMC5 battery size, VRC2 latch vs. RAM).
+        const nes20 = (flags7 & 0x0C) === 0x08;
+        this.mapper.prgRamSize = nes20 ? ((header[10] & 15) ? 64 << (header[10] & 15) : 0) : -1;
+        this.mapper.prgNvramSize = nes20 ? ((header[10] >> 4) ? 64 << (header[10] >> 4) : 0) : -1;
+        this.mapper.load(prgRom, chrRom, mirroring, fourScreen);
         // Optional per-instruction hook for mappers with CPU-cycle IRQ counters
         this.mapperClock = typeof this.mapper.cpuClock === 'function';
         this.mapperIO = typeof this.mapper.ioRead === 'function';   // optional $4018-$5FFF read hook

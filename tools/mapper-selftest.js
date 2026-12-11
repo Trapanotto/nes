@@ -571,7 +571,9 @@ function testVRC24() {
                 eq(typeof m.cpuClock, 'undefined', `${tag} no cpuClock on VRC2`);
                 w(R(0xF000, 2), 0x06); w(R(0xF000, 0), 0); // no IRQ
                 eq(t.nes.cpu.irqLine, 0, `${tag} VRC2 no irq`);
-                w(0x6001, 0x42); eq(m.cpuRead(0x6001), 0x42, `${tag} plain RAM`);
+                // 1-bit latch instead of RAM; VRC2a grounds the read-back pin: bit 0 reads 0, the rest is open bus
+                w(0x6001, 0x43); eq(m.cpuRead(0x6001), 0x60, `${tag} latch board: no RAM, bit 0 reads 0`);
+                eq(m.cpuRead(0x6F00), 0x6E, `${tag} open bus above bit 0`); eq(m.cpuRead(0x7123), 0x71, `${tag} $7000 open bus`);
             }
             // a read of the register area never changes anything
             m.cpuRead(0x8000); m.cpuRead(R(0x9000, 3));
@@ -597,6 +599,35 @@ function testVRC24() {
         m.cpuWrite(0xB000, 0x0F); m.cpuWrite(0xB001, 0x07); // 0x7F = 127 % 96
         checkChr(t, [31, 0, 0, 0, 0, 0, 0, 0], 'VRC4 non-pow2 chr');
     }
+    // NES 2.0 submappers pick the exact board
+    const sub = (name, s, battery) => { const nes = fakeNes(), m = new NEW[name](nes); m.submapper = s; m.battery = !!battery;
+        m.load(randBytes(128 * 1024, 5), randBytes(128 * 1024, 6), 1, false); return { m, nes }; };
+    {
+        const { m, nes } = sub('Mapper23', 3);                       // VRC2b: A0/A1, latch readable in bit 0
+        eq(m.cpuRead(0x6000), 0x60, 'VRC2b latch power-on 0');
+        m.cpuWrite(0x6000, 0xFF); eq(m.cpuRead(0x6000), 0x61, 'VRC2b latch set: $60 | 1'); eq(m.cpuRead(0x6100), 0x61, 'VRC2b latch at $6100');
+        eq(m.cpuRead(0x7000), 0x70, 'VRC2b $7000 open bus only');
+        m.cpuWrite(0x7000, 0); eq(m.cpuRead(0x6000), 0x61, 'VRC2b $7000 write does not reach the latch');
+        m.cpuWrite(0x6FFF, 0xFE); eq(m.cpuRead(0x6000), 0x60, 'VRC2b latch cleared (bit 0 only)');
+        nes.cpu.bus = 0xA5; eq(m.cpuRead(0x6000), 0xA4, 'VRC2b bits 7-1 follow the CPU data bus'); delete nes.cpu.bus;
+        m.cpuWrite(0x6000, 1); const u = sub('Mapper23', 3); ok(u.m.loadState(JSON.parse(JSON.stringify(m.saveState()))), 'VRC2b state loads');
+        eq(u.m.cpuRead(0x6000), 0x61, 'VRC2b latch survives a savestate');
+        m.cpuWrite(0x9000, 3); eq(m.mirroring, 0, 'VRC2b mirroring bit 0 only');
+        m.cpuWrite(0x8000, 6); m.cpuWrite(0x9002, 2); eq(m.prgMap[0], 6 << 13, 'VRC2b has no swap mode');
+        m.cpuWrite(0xF000, 0); m.cpuWrite(0xF001, 0x0F); m.cpuWrite(0xF002, 6); m.cpuClock(400); eq(nes.cpu.irqLine, 0, 'VRC2b has no IRQ');
+        m.cpuWrite(0x8004, 9); eq(m.prgMap[0], 9 << 13, 'VRC2b: $8004 is a mirror of $8000');
+        m.cpuWrite(0xB000, 5); m.cpuWrite(0xB004, 9); eq(m.chrMap[0], 9 << 10, 'VRC2b ignores the VRC4e lines A2/A3 (index stays 0)');
+    }
+    { const { m } = sub('Mapper23', 3, true); m.cpuWrite(0x6001, 0x42); eq(m.cpuRead(0x6001), 0x42, 'VRC2b with battery flag: RAM, no latch'); }
+    { const { m } = sub('Mapper25', 3); m.cpuWrite(0x6001, 0x42); eq(m.cpuRead(0x6001), 0x42, 'VRC2c (351948): RAM, no latch');
+      m.cpuWrite(0xB000, 5); m.cpuWrite(0xB002, 1); eq(m.chrMap[0], 0x15 << 10, 'VRC2c: A1 selects the high nibble'); }
+    { const { m } = sub('Mapper23', 2); m.cpuWrite(0xB000, 5); m.cpuWrite(0xB001, 1); eq(m.chrMap[0], 1 << 10, 'VRC4e ignores A0 (low nibble rewritten)');
+      m.cpuWrite(0xB004, 1); eq(m.chrMap[0], 0x11 << 10, 'VRC4e: A2 selects the high bits');
+      m.cpuWrite(0x6001, 0x42); eq(m.cpuRead(0x6001), 0x42, 'VRC4e has RAM'); }
+    { const { m } = sub('Mapper21', 1); m.cpuWrite(0xB000, 5); m.cpuWrite(0xB040, 1); eq(m.chrMap[0], 1 << 10, 'VRC4a ignores A6 (low nibble rewritten)');
+      m.cpuWrite(0xB002, 1); eq(m.chrMap[0], 0x11 << 10, 'VRC4a: A1'); }
+    { const { m } = sub('Mapper21', 2); m.cpuWrite(0xB000, 5); m.cpuWrite(0xB002, 1); eq(m.chrMap[0], 1 << 10, 'VRC4c ignores A1 (low nibble rewritten)');
+      m.cpuWrite(0xB040, 1); eq(m.chrMap[0], 0x11 << 10, 'VRC4c: A6'); }
     testVRC4Irq();
 }
 
@@ -690,17 +721,17 @@ function testVRC6() {
         checkChr(t, [100, 101, 102, 103, 200, 201, 202, 203], `${name} chr mode 0`);
         w(R(0xD000, 2), 0xFF); checkChr(t, [100, 101, 255, 103, 200, 201, 202, 203], `${name} chr 8 bit`);
         // $B003: PRG RAM enable and mirroring
-        w(R(0xB000, 3), 0x80); eq(m.mirroring, 1, `${name} MM=0 vertical`);
+        w(R(0xB000, 3), 0xA0); eq(m.mirroring, 1, `${name} MM=0 vertical`);
         w(0x6000, 0x3C); eq(m.cpuRead(0x6000), 0x3C, `${name} prg ram enabled`);
-        w(R(0xB000, 3), 0x04); eq(m.mirroring, 0, `${name} MM=1 horizontal`);
+        w(R(0xB000, 3), 0x24); eq(m.mirroring, 0, `${name} MM=1 horizontal`);
         eq(m.cpuRead(0x6000), 0, `${name} prg ram disabled again`);
-        w(0x6000, 0x11); w(R(0xB000, 3), 0x88); eq(m.mirroring, 2, `${name} MM=2 single lower`);
+        w(0x6000, 0x11); w(R(0xB000, 3), 0xA8); eq(m.mirroring, 2, `${name} MM=2 single lower`);
         eq(m.cpuRead(0x6000), 0x3C, `${name} ram data kept, disabled write lost`);
-        w(R(0xB000, 3), 0x0C); eq(m.mirroring, 3, `${name} MM=3 single upper`);
+        w(R(0xB000, 3), 0x2C); eq(m.mirroring, 3, `${name} MM=3 single upper`);
         // audio register writes must not disturb banking
         for (const b of [0x9000, 0xA000, 0xB000]) for (let i = 0; i < (b === 0x9000 ? 4 : 3); i++) w(R(b, i), 0xFF);
         checkPrg(t, [6, 7, 31, n - 1], `${name} prg unchanged by audio writes`);
-        w(R(0xB000, 3), 0x0C);
+        w(R(0xB000, 3), 0x2C);
         // IRQ: 8-bit latch at $F000, control $F001, ack $F002
         const mk = () => make(NEW, name, 128, 64, 0);
         for (const L of [0xFF, 0xFD, 0xF0, 0x40, 0x00]) {
@@ -841,15 +872,45 @@ function testVRC6Chr() {
         const vals = [101, 50, 7, 200, 10, 11, 12, 13];
         for (let i = 0; i < 4; i++) { w(R(0xD000, i), vals[i]); w(R(0xE000, i), vals[4 + i]); }
         checkChr(t, vals, `${name} mode 0`);
-        w(R(0xB000, 3), 1); checkChr(t, [100, 101, 50, 51, 6, 7, 200, 201], `${name} mode 1: 2K banks R0-R3, bit 0 ignored`);
-        w(R(0xB000, 3), 2); checkChr(t, [100, 101, 50, 51, 7, 200, 10, 11], `${name} mode 2: R0,R1 2K + R2-R5 1K`);
-        w(R(0xB000, 3), 3); checkChr(t, [100, 101, 50, 51, 7, 200, 10, 11], `${name} mode 3`);
-        w(R(0xD000, 0), 4); checkChr(t, [4, 5, 50, 51, 7, 200, 10, 11], `${name} register write re-banks in mode 3`);
-        w(R(0xB000, 3), 0); checkChr(t, [4, 50, 7, 200, 10, 11, 12, 13], `${name} back to mode 0`);
-        w(R(0xB000, 3), 0x84); eq(m.mirroring, 0, `${name} mirroring bits live in mode 0`);
-        w(R(0xB000, 3), 0x81); eq(m.mirroring, 1, `${name} mode 1 + MM=0`);
+        w(R(0xB000, 3), 0x21); checkChr(t, [100, 101, 50, 51, 6, 7, 200, 201], `${name} mode 1: 2K banks R0-R3, A10 from the PPU`);
+        w(R(0xB000, 3), 0x01); checkChr(t, [101, 101, 50, 50, 7, 7, 200, 200], `${name} mode 1, bit 5 clear: A10 from the register`);
+        w(R(0xB000, 3), 0x22); checkChr(t, [101, 50, 7, 200, 10, 11, 10, 11], `${name} mode 2: R0-R3 1K + R4,R5 2K`);
+        w(R(0xB000, 3), 0x02); checkChr(t, [101, 50, 7, 200, 10, 10, 11, 11], `${name} mode 2, bit 5 clear`);
+        w(R(0xB000, 3), 0x23); checkChr(t, [101, 50, 7, 200, 10, 11, 10, 11], `${name} mode 3`);
+        w(R(0xD000, 0), 4); checkChr(t, [4, 50, 7, 200, 10, 11, 10, 11], `${name} register write re-banks in mode 3`);
+        w(R(0xB000, 3), 0x20); checkChr(t, [4, 50, 7, 200, 10, 11, 12, 13], `${name} back to mode 0`);
+        w(R(0xB000, 3), 0xA4); eq(m.mirroring, 0, `${name} mirroring bits live in mode 0`);
+        w(R(0xB000, 3), 0xA1); eq(m.mirroring, 1, `${name} mode 1: R4-R7 bit 0 = 0,1,0,1 -> vertical`);
         ok(m.loadState(JSON.parse(JSON.stringify(m.saveState()))), `${name} chr mode survives savestate`);
         checkChr(t, [4, 5, 50, 51, 6, 7, 200, 201], `${name} mode 1 after state load`);
+        // nametables (NESdev VRC6 table); R4-R7 = 10, 11, 12, 13.  ntMap: offsets into [CIRAM 4K | CHR]
+        const nt = (b003, banks, tag) => {
+            w(R(0xB000, 3), b003); eq(m.mirroring, 5, `${name} ${tag}: mapper-defined nametables`);
+            for (let i = 0; i < 4; i++) eq(m.ntMap[i], 4096 + banks[i] * 1024, `${name} ${tag} nametable ${i}`);
+            eq(m.ntReadOnly, 15, `${name} ${tag} read-only`);
+        };
+        nt(0x30, [12, 13, 12, 13], 'ROM mode 0 MM0'); nt(0x34, [12, 12, 13, 13], 'ROM mode 0 MM1');
+        nt(0x38, [12, 12, 12, 12], 'ROM mode 0 MM2'); nt(0x3C, [13, 13, 13, 13], 'ROM mode 0 MM3');
+        nt(0x33, [12, 12, 13, 13], 'ROM mode 3 MM0'); nt(0x37, [12, 13, 12, 13], 'ROM mode 3 MM1');
+        nt(0x3B, [13, 13, 13, 13], 'ROM mode 3 MM2'); nt(0x3F, [12, 12, 12, 12], 'ROM mode 3 MM3');
+        nt(0x31, [10, 11, 12, 13], 'ROM mode 1'); nt(0x11, [10, 11, 12, 13], 'ROM mode 1, bit 5 clear');
+        nt(0x32, [12, 13, 12, 13], 'ROM mode 2 MM0'); nt(0x36, [12, 12, 13, 13], 'ROM mode 2 MM1');
+        nt(0x10, [12, 12, 13, 13], 'ROM mode 0 MM0, bit 5 clear'); nt(0x14, [12, 13, 12, 13], 'ROM mode 0 MM1, bit 5 clear');
+        nt(0x13, [12, 13, 12, 13], 'ROM mode 3 MM0, bit 5 clear'); nt(0x17, [12, 12, 13, 13], 'ROM mode 3 MM1, bit 5 clear');
+        w(R(0xE000, 3), 77); eq(m.ntMap[3], 4096 + 77 * 1024, `${name} R7 write moves the nametable`); w(R(0xE000, 3), 13);
+        // CIRAM: bit 0 of the selected bank is the page
+        w(R(0xB000, 3), 0x00); eq(m.mirroring, 0, `${name} CIRAM mode 0 bit 5 clear: R6,R6,R7,R7 -> pages 0,0,1,1 (horizontal)`);
+        w(R(0xB000, 3), 0x28); eq(m.mirroring, 2, `${name} CIRAM mode 0 MM2 single lower`);
+        w(R(0xB000, 3), 0x2F); eq(m.mirroring, 2, `${name} CIRAM mode 3 MM3 = even only`);
+        w(R(0xB000, 3), 0x2B); eq(m.mirroring, 3, `${name} CIRAM mode 3 MM2 = odd only`);
+        w(R(0xE000, 1), 10); w(R(0xE000, 2), 11); w(R(0xE000, 3), 10);           // R4-R7 = 10, 10, 11, 10
+        w(R(0xB000, 3), 0x21); eq(m.mirroring, 5, `${name} CIRAM mode 1 with pages 0,0,1,0: not a standard layout`);
+        eq([...m.ntMap].join(), '0,0,1024,0', `${name} CIRAM pages`); eq(m.ntReadOnly, 0, `${name} CIRAM writable`);
+        const st5 = JSON.parse(JSON.stringify(m.saveState()));
+        const u5 = make(NEW, name, 128, 256, 0); ok(u5.m.loadState(st5), `${name} nametable state loads`);
+        eq(u5.m.mirroring, 5, `${name} nametable layout survives a savestate`); eq([...u5.m.ntMap].join(), '0,0,1024,0', `${name} ntMap after state load`);
+        // the header mirroring stays until $B003 is written
+        const h = make(NEW, name, 128, 256, 1); h.m.cpuWrite(R(0xE000, 2), 1); eq(h.m.mirroring, 1, `${name} header mirroring until $B003`);
     }
 }
 

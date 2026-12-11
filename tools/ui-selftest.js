@@ -142,6 +142,10 @@ class FakeNES {
             throw new Error('Invalid NES file');
         }
         this.mapper = { battery: !!(h[6] & 0x02), prgRam: new Uint8Array(8192) };
+        if ((h[6] >> 4) === 5) {                                  // MMC5: 64 KB battery RAM, prgRam = its first 8 KB
+            const all = new Uint8Array(65536);
+            this.mapper = { battery: !!(h[6] & 0x02), prgRam: all.subarray(0, 8192), batteryRam: all };
+        }
         // Like the core today: 'auto' detects NTSC, explicit choices are used as given
         this.applyRegion(opts && opts.region === 'pal' ? 'pal' : 'ntsc');
         return { prgSize: h[4] * 16384, chrSize: h[5] * 8192, mapper: 0, mirroring: 'Horizontal', region: this.region };
@@ -1161,6 +1165,46 @@ test('.sav: export gives the raw 8 KB; import checks the size, stores and restar
     assert.strictEqual(env.status().textContent, 'Dieses Spiel hat keinen Batteriespeicher.');
     env.pick('sav-file', sav, 'x.sav');
     assert.strictEqual(env.status().textContent, 'nobattery.nes hat keinen Batteriespeicher, x.sav kann nicht importiert werden.');
+});
+
+test('.sav: a board with more battery RAM (MMC5) saves all of it and still takes smaller files', async () => {
+    const rom = makeRom(49, true);
+    rom[6] |= 0x50;                                             // mapper 5
+    const hash = fnv1a32(rom);
+    const env = createEnv();
+    env.tick(0);
+    // a save written when only the first 8 KB were kept
+    const old = new Uint8Array(8192); old[3] = 0x31;
+    env.localStorage.setItem('nes_sram_' + hash, Buffer.from(old).toString('base64'));
+    env.load(rom, 'Koei.nes');
+    const ram = () => env.get('nes').mapper.batteryRam;
+    assert.strictEqual(ram().length, 65536);
+    assert.strictEqual(ram()[3], 0x31, 'old 8 KB save restored into the front of the RAM');
+
+    ram()[40000] = 0x66;                                        // the game writes to a higher RAM bank
+    env.click('btn-sav-export');
+    const exported = env.downloads[0].blob.parts[0];
+    assert.strictEqual(exported.length, 65536, 'export holds the whole battery RAM');
+    assert.strictEqual(exported[40000], 0x66);
+    assert.strictEqual(exported[3], 0x31);
+
+    env.pick('sav-file', new Uint8Array(100), 'short.sav');
+    assert.strictEqual(env.status().textContent,
+        'short.sav hat 100 Bytes, erwartet werden 65536 (oder weniger, in 8192er-Schritten) Bytes (Batteriespeicher).');
+
+    const sav32 = new Uint8Array(32768); sav32[0] = 0x42; sav32[32767] = 0x24;
+    env.pick('sav-file', sav32, 'other-emulator.sav');          // 32 KB as another emulator writes it for EWROM
+    assert.strictEqual(env.status().textContent, 'Batteriespeicher importiert, Spiel neu gestartet');
+    const stored = Buffer.from(env.localStorage.getItem('nes_sram_' + hash), 'base64');
+    assert.strictEqual(stored.length, 65536, 'the whole RAM is stored');
+    assert.strictEqual(stored[0], 0x42);
+    assert.strictEqual(stored[32767], 0x24);
+    assert.strictEqual(stored[40000], 0, 'the part behind a shorter file is cleared');
+    assert.strictEqual(ram()[32767], 0x24, 'restored into the restarted game');
+
+    const full = new Uint8Array(65536); full[65535] = 0x7E;
+    env.pick('sav-file', full, 'full.sav');
+    assert.strictEqual(ram()[65535], 0x7E, 'a full-size file is taken as is');
 });
 
 // ---------------------------------------------------------------- FDS disk files

@@ -105,8 +105,13 @@ lassen sich die Revisionen MMC3A (Submapper 4) und MMC6 (Submapper 1) wählen.
 
 Die Erweiterungs-Audiokanäle werden wiedergegeben: VRC6 (Mapper 24/26), Sunsoft 5B (Mapper 69,
 inklusive Rauschen und Hüllkurve), MMC5 (Mapper 5, Pulskanäle und PCM), Namco 163 (Mapper 19),
-VRC7 (Mapper 85) und das Famicom Disk System. Der FM-Klang des VRC7 ist eine Näherung und nicht die
-exakte Nachbildung des Chips. Bei MMC5 werden Battery Saves nur für die ersten 8 KB des PRG-RAM gesichert.
+VRC7 (Mapper 85) und das Famicom Disk System. Der FM-Kern des VRC7 folgt dem Algorithmus von emu2413
+(Tabellen und Hüllkurven-Zählmuster des YM2413). Bei MMC5 wird das gesamte batteriegepufferte PRG-RAM
+gesichert (laut NES-2.0-Header, sonst alle 64 KB); ältere 8-KB-Spielstände werden weiter gelesen.
+
+VRC6 unterstützt alle Nametable-Modi aus `$B003` einschließlich Nametables aus dem CHR-ROM. VRC2-Module
+ohne PRG-RAM (Mapper 22 sowie 23 mit Submapper 3) haben statt RAM den 1-Bit-Latch bei `$6000`; bei
+den Mappern 21, 23 und 25 wählt ein NES-2.0-Submapper die genaue Platine.
 
 Hinweis: Spielstände liegen in der IndexedDB des Browsers (ersatzweise im `localStorage`),
 Battery Saves, FDS-Disketten und Einstellungen im `localStorage`. Sie
@@ -146,6 +151,7 @@ tools/expaudio-selftest.js   Selbsttest der Erweiterungs-Audiokanäle (VRC6, Sun
 tools/mmc5-selftest.js       Selbsttest für MMC5 (Bankschaltung, Rendering, Scanline-IRQ, Audio)
 tools/n163-vrc7-selftest.js  Selbsttest für Namco 163 (Mapper 19) und VRC7 (Mapper 85)
 tools/fds-selftest.js        Selbsttest für das Famicom Disk System (Register, Timer-IRQ, Disk-Format, Audio)
+tools/boards-selftest.js     Platinen-Details im ganzen Kern: VRC6-Nametables, VRC2-Latch, MMC5-Battery-RAM/PCM, VRC7-Hüllkurven
 tools/testroms.js            Runner für die öffentliche Test-ROM-Sammlung (PASS / FAIL / ...)
 tools/testroms.json          Manifest der Test-ROMs (Erkennungsmethode, Frame-Limits, Ausnahmen)
 tools/testroms-baseline.json Gespeicherter Status pro Test-ROM (für `--compare`)
@@ -171,6 +177,8 @@ Voraussetzung: Node.js. Alle Befehle werden im Projektwurzelverzeichnis ausgefü
   `node tools/n163-vrc7-selftest.js`
 - FDS-Selbsttest (ohne ROM nötig; mit `--fds-bios <Datei>` zusätzlich ein End-to-End-Test mit deinem BIOS):
   `node tools/fds-selftest.js`
+- Platinen-Selbsttest (VRC6-Nametables, VRC2-Latch, MMC5-Battery-RAM, VRC7-Kern; ohne ROM nötig):
+  `node tools/boards-selftest.js`
 - Snapshot-Selbsttest für das Zurückspulen (ohne ROM nötig):
   `node tools/snapshot-selftest.js`
 - Regressionstest gegen gespeicherte Hashes (ROMs liegen im Projektwurzelverzeichnis):

@@ -36,8 +36,10 @@ class Mapper {
         this.mirroring = 0;
         this.fourScreen = false;
         this.battery = false;
+        this.prgRamSize = -1;        // NES 2.0 header: volatile / battery PRG RAM in bytes, -1 = unknown
+        this.prgNvramSize = -1;
 
-        this.prgRamEnabled = true;   // false: no RAM chip, or disabled by a register
+        this.prgRamEnabled = true;  // false: no RAM chip, or disabled by a register
         this.prgRamWritable = true;
 
         this.prgBanks8 = 1;
@@ -91,8 +93,12 @@ class Mapper {
         return m - 1;
     }
 
+    // Memory a battery keeps alive (front end: battery saves).  Normally the
+    // 8 KB at $6000; boards with more battery RAM (MMC5) return all of it.
+    get batteryRam() { return this.prgRam; }
+
     // ---- hooks for subclasses ----
-    reset() {}                         // power-on register values
+    reset() {}                       // power-on register values
     updateBanks() {                    // NROM: 16 KB mirrored or 32 KB
         this.setPrg32(0);
         this.setChr8(0);
@@ -1023,9 +1029,19 @@ class VrcIrq {
 //  1 KB banks: even reg = low nibble, odd = high 5 bits (VRC2: 4 bits) |
 //  $F000-$F003 (VRC4) IRQ: latch lo, latch hi, control, acknowledge.
 // PRG: normal $8000=P0 $A000=P1 $C000=second-last $E000=last; swap mode
-// exchanges $8000 and $C000.  Mapper 23/25 are treated as VRC4 (superset).
-// Simplifications: VRC2 boards' 1-bit $6000 latch is replaced by plain 8 KB
-// RAM; VRC4 WRAM enable defaults to enabled at power-on.
+// exchanges $8000 and $C000.  Mapper 23/25 without a submapper are treated as
+// VRC4 (superset).  A NES 2.0 submapper selects the exact board (load()):
+// 21.1 VRC4a, 21.2 VRC4c, 23.1 VRC4f, 23.2 VRC4e, 23.3 VRC2b, 25.1 VRC4b,
+// 25.2 VRC4d, 25.3 VRC2c - only that board's address lines are decoded and
+// the VRC2 boards lose the VRC4 extras (IRQ, swap mode, 2-bit mirroring).
+// VRC2 "microwire" latch (NESdev "VRC2 and VRC4"): VRC2 boards without PRG
+// RAM have a 1-bit latch at $6000-$6FFF instead (written from bit 0).  Reads
+// of $6000-$6FFF return open bus in bits 7-1 and in bit 0 the latch (VRC2b:
+// Contra (J) and Ganbare Goemon 2 rely on it) or 0 where the board grounds
+// the input (VRC2a, mapper 22); $7000-$7FFF is open bus.  The latch is used
+// for mapper 22 and 23.3 unless the header says the cartridge has RAM
+// (battery flag or a NES 2.0 RAM size); VRC2c (25.3) always has RAM.
+// Simplification: VRC4 WRAM enable defaults to enabled at power-on.
 // ----------------------------------------------------------------------------
 class MapperVRC24 extends Mapper {
     constructor(nes, id, a0Mask, a1Mask, isVrc4, chrShift) {
@@ -1038,6 +1054,23 @@ class MapperVRC24 extends Mapper {
         this.chrReg = new Uint16Array(8);
         this.swapMode = 0;
         this.irq = new VrcIrq(this);
+        this.hasLatch = false;          // VRC2 without PRG RAM: 1-bit latch at $6000-$6FFF
+        this.latchReads = false;        // the latch is readable in bit 0 (else bit 0 reads 0)
+        this.latch = 0;
+    }
+
+    load(prgRom, chrRom, mirroring, fourScreen) {
+        const BOARDS = {                // [A0 mask, A1 mask, VRC4?] per mapper.submapper
+            21: { 1: [0x02, 0x04, true], 2: [0x40, 0x80, true] },
+            23: { 1: [0x01, 0x02, true], 2: [0x04, 0x08, true], 3: [0x01, 0x02, false] },
+            25: { 1: [0x02, 0x01, true], 2: [0x08, 0x04, true], 3: [0x02, 0x01, false] }
+        };
+        const b = BOARDS[this.id] && BOARDS[this.id][this.submapper | 0];
+        if (b) { this.a0Mask = b[0]; this.a1Mask = b[1]; this.isVrc4 = b[2]; }
+        const hasRam = this.battery || this.prgRamSize > 0 || this.prgNvramSize > 0;
+        this.hasLatch = !this.isVrc4 && this.id !== 25 && !hasRam;
+        this.latchReads = this.id !== 22;
+        super.load(prgRom, chrRom, mirroring, fourScreen);
     }
 
     reset() {
@@ -1045,8 +1078,24 @@ class MapperVRC24 extends Mapper {
         this.chrReg.fill(0);
         this.swapMode = 0;
         this.prgRamEnabled = true;
+        this.latch = 0;
         this.irq.reset();
         this.irq.setLine(false);
+    }
+
+    // $6000-$7FFF on a latch board: no RAM.  Open bus is the CPU's data bus
+    // latch (for absolute addressing the high byte of the address).
+    cpuRead(addr) {
+        if (addr >= 0x8000 || !this.hasLatch) return super.cpuRead(addr);
+        const cpu = this.nes && this.nes.cpu;
+        const bus = (cpu && typeof cpu.bus === 'number') ? cpu.bus & 0xFF : addr >> 8;
+        if (addr >= 0x7000) return bus;
+        return (bus & 0xFE) | (this.latchReads ? this.latch : 0);
+    }
+
+    cpuWrite(addr, val) {
+        if (addr >= 0x8000 || !this.hasLatch) { super.cpuWrite(addr, val); return; }
+        if (addr >= 0x6000 && addr < 0x7000) this.latch = val & 1;
     }
 
     updateBanks() {
@@ -1099,10 +1148,11 @@ class MapperVRC24 extends Mapper {
 
     saveRegs() {
         return { prgReg: this.prgReg.slice(), chrReg: stateArray(this.chrReg), swapMode: this.swapMode,
-            prgRamEnabled: this.prgRamEnabled, irq: this.irq.save() };
+            prgRamEnabled: this.prgRamEnabled, latch: this.latch, irq: this.irq.save() };
     }
 
     loadRegs(r) {
+        this.latch = r.latch & 1;
         this.prgReg = [(r.prgReg && r.prgReg[0]) & 0x1F, (r.prgReg && r.prgReg[1]) & 0x1F];
         for (let i = 0; i < 8; i++) this.chrReg[i] = ((r.chrReg && r.chrReg[i]) | 0) & 0x1FF;
         this.swapMode = r.swapMode ? 1 : 0;
@@ -1112,6 +1162,7 @@ class MapperVRC24 extends Mapper {
 }
 
 // VRC4 flavours own the IRQ clock hook; VRC2a (mapper 22) has no cpuClock.
+// (On a VRC2 board selected by submapper the IRQ can never be enabled.)
 class MapperVRC4x extends MapperVRC24 {
     cpuClock(cycles) { this.irq.clock(cycles); }
 }
@@ -1135,8 +1186,9 @@ class Mapper25 extends MapperVRC4x {
 //  $5113 8K RAM at $6000 | $5114-$5117 PRG banks (bit 7 of $5114-$5116: 1 ROM,
 //  0 RAM; $5117 always ROM, power-on $FF); 16K windows ignore bit 0, the 32K
 //  window bits 0-1 | $5102 = 2 and $5103 = 1 enable PRG-RAM writes.
-//  PRG RAM is emulated as the 64K superset (bank bits 0-2); `prgRam` (battery
-//  path, 8K) is a view of its first 8K bank.
+//  PRG RAM is emulated as the 64K superset (bank bits 0-2); `prgRam` is a
+//  view of its first 8K bank, `batteryRam` the battery-backed part (NES 2.0
+//  header size, else all 64K).
 //  $5101 CHR mode (0 8K, 1 4K, 2 2K, 3 1K) | $5120-$5127 set A, $5128-$512B
 //  set B (B covers $0000-$0FFF, mirrored to $1000-$1FFF) | $5130 upper bank
 //  bits, stored with each bank write.  8x8 sprites: set A for everything;
@@ -1174,13 +1226,13 @@ const MMC5_LINE_GAP = 400;       // PPU dots: more than this between two detecte
 // without sweep ($5000-$5003, $5004-$5007; periods < 8 are not silenced) and
 // an 8-bit PCM DAC ($5011 in write mode; writing 0 leaves the output and sets
 // the PCM IRQ flag, $5010 bit 7 enables the IRQ, reading $5010 returns and
-// clears it).  Envelope and length counter are clocked together at ~240 Hz
+// clears it; with $5010 bit 0 set - read mode - $5011 writes are ignored and
+// every byte the CPU reads from $8000-$BFFF is taken instead).Envelope and length counter are clocked together at ~240 Hz
 // (every 7457 CPU cycles, no frame sequencer); the timers run at the APU rate
 // (every other CPU cycle).  $5015: bits 0/1 enable the pulses / read back
 // "length counter > 0".  Levels follow the APU mixer (pulses through the pulse
 // table, PCM v like a DMC level of v on the TND table); the inverted polarity
 // of the real chip is not reproduced (only a DC/phase difference).
-// PCM read mode ($5010 bit 0) is not implemented.
 const MMC5_LENGTH = new Uint8Array([
     10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
     12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30
@@ -1372,13 +1424,20 @@ class Mapper5 extends Mapper {
     }
 
     load(prgRom, chrRom, mirroring, fourScreen) {
+        // Battery-backed part of the RAM: the NES 2.0 size if the header has one
+        // (EKROM 8K, ETROM first 8K of 16K, EWROM 32K), else the whole 64K superset.
+        const nv = this.prgNvramSize;
+        this.batterySize = nv > 0 ? Math.min(65536, Math.ceil(nv / 8192) * 8192) : 65536;
+        this.batteryView = this.ramAll.subarray(0, this.batterySize);
         super.load(prgRom, chrRom, mirroring, fourScreen);
         this.ntMap = mirroring === 1 ? 0x44 : 0x50;     // header layout until the game writes $5105
     }
 
+    get batteryRam() { return this.batteryView || this.prgRam; }
+
     reset() {
         this.initRegs();
-        this.ramAll.fill(0, 8192);
+        this.ramAll.fill(0, Math.max(8192, this.battery ? this.batterySize | 0 : 0));
         this.exram.fill(0);
         this.updateIrq();
     }
@@ -1444,7 +1503,14 @@ class Mapper5 extends Mapper {
                 this.updateIrq();
             }
             const s = (addr >> 13) - 3;
-            return this.slotMem[s][this.slotOff[s] + (addr & 0x1FFF)];
+            const v = this.slotMem[s][this.slotOff[s] + (addr & 0x1FFF)];
+            if (this.pcmMode && addr >= 0x8000 && addr < 0xC000) {     // PCM read mode: the byte read drives the DAC
+                if (v === 0) this.pcmTrip = true;
+                else { this.pcmTrip = false; this.pcm = v; }
+                this.updateIrq();
+                this.mixAudio();
+            }
+            return v;
         }
         const v = this.readLow(addr);
         return v < 0 ? 0 : v;
@@ -1634,19 +1700,36 @@ class Mapper5 extends Mapper {
 // ----------------------------------------------------------------------------
 // VRC6 (mappers 24 = VRC6a, 26 = VRC6b with A0/A1 swapped).  Normalised regs:
 //  $8000-$8003 16 KB PRG at $8000 (4 bits) | $C000-$C003 8 KB PRG at $C000
-//  (5 bits), $E000 fixed last | $B003 bit7 PRG RAM enable (off at power-on),
-//  bits 3-2 mirroring (0 V, 1 H, 2 single lower, 3 single upper) in CHR
-//  mode 0 | $D000-$D003 = R0-R3, $E000-$E003 = R4-R7: 1 KB CHR banks at
-//  $0000..$1C00 (mode 0) | $F000 IRQ latch (8 bit), $F001 control, $F002
-//  acknowledge (same IRQ unit as VRC4).
+//  (5 bits), $E000 fixed last | $D000-$D003 = R0-R3, $E000-$E003 = R4-R7 CHR
+//  registers | $F000 IRQ latch (8 bit), $F001 control, $F002 acknowledge
+//  (same IRQ unit as VRC4).
 // Expansion audio (see "Expansion audio interface" below): $9000-$9002 pulse 1,
 // $A000-$A002 pulse 2, $B000-$B002 sawtooth, $9003 halt / frequency scale.
-// CHR modes ($B003 bits 1-0): 0 = 8 x 1 KB (R0-R7); 1 = 4 x 2 KB (R0-R3 at
-// $0000/$0800/$1000/$1800, bit 0 of the register ignored); 2/3 = R0, R1 as
-// 2 KB at $0000/$0800 and R2-R5 as 1 KB at $1000-$1C00.  The mirroring field
-// (bits 3-2) is applied in every mode.
-// NOT implemented: CHR-ROM nametables ($B003 bit 5; needs PPU support) and the
-// mode-dependent mirroring variants.
+// $B003 "PPU banking style" (NESdev wiki "VRC6"), W.PN MMDD:
+//  W PRG RAM enable (off at power-on) | P 1: 2 KB banks and the mode 0/3
+//  nametables take CHR A10 from the PPU address, 0: from the register's bit 0
+//  | N 1: nametables from CHR ROM, 0: from CIRAM (CIRAM A10 = CHR A10) |
+//  MM mirroring, DD mode.
+//  Pattern tables: mode 0 = R0-R7 1 KB each; mode 1 = R0-R3 as 2 KB banks;
+//  mode 2/3 = R0-R3 1 KB at $0000-$0FFF, R4 and R5 2 KB at $1000 / $1800.
+//  A 2 KB bank is (R & $FE) + PPU A10 with P = 1, the 1 KB bank R twice with
+//  P = 0.
+//  Nametables $2000/$2400/$2800/$2C00 (e = bit 0 forced to 0, o = forced to 1):
+//   P = 1, mode 0: MM 0 R6e R6o R7e R7o (CIRAM: vertical) | 1 R6e R7e R6o R7o
+//          (horizontal) | 2 R6e R6e R7e R7e (single lower) | 3 R6o R7o R6o R7o
+//          (single upper)
+//   P = 1, mode 3: MM 0 R6e R7e R6o R7o | 1 R6e R6o R7e R7o | 2 R6o R7o R6o R7o
+//          | 3 R6e R6e R7e R7e
+//   mode 1 (any P): R4 R5 R6 R7;  mode 2 (any P): MM even R6 R7 R6 R7, MM odd
+//          R6 R6 R7 R7 - bit 0 of the register is used as written
+//   P = 0, mode 0/3: R6 R6 R7 R7 (mode 0 MM even, mode 3 MM odd), else
+//          R6 R7 R6 R7 - bit 0 as written
+//  With N = 0 only bit 0 of the selected bank matters (the CIRAM page).  The
+//  three commercial games only use mode 0 with P = 1, N = 0.
+// The nametable layout goes to the PPU as mirroring 0-3 when it is one of the
+// standard CIRAM layouts, else as mapper-defined nametables (mirroring 5 with
+// ntMem / ntMap, see PPU.setNametableMemory).  The header mirroring stays in
+// effect until the first $B003 write.
 // ----------------------------------------------------------------------------
 
 // ----------------------------------------------------------------------------
@@ -1744,12 +1827,28 @@ class MapperVRC6 extends Mapper {
         this.irq = new VrcIrq(this);
         this.pulse1 = new Vrc6Pulse(); this.pulse2 = new Vrc6Pulse(); this.saw = new Vrc6Saw();
         this.audioHalt = 0; this.audioShift = 0; this.level = 0;
+        this.ntMem = null;              // [CIRAM 4 KB | CHR], see PPU.setNametableMemory
+        this.ntMap = new Int32Array(4);
+        this.ntReadOnly = 0;
+        this.ntSet = false;             // $B003 written: the nametable layout follows the registers
+    }
+
+    // The CHR lives behind 4 KB of CIRAM in one array so that nametables can
+    // point into it; chrData / chrMap keep addressing the CHR part alone.
+    load(prgRom, chrRom, mirroring, fourScreen) {
+        const hasChr = !!(chrRom && chrRom.length > 0);
+        const chrLen = hasChr ? Math.ceil(chrRom.length / 1024) * 1024 : 8192;
+        this.ntMem = new Uint8Array(4096 + chrLen);
+        const view = this.ntMem.subarray(4096);
+        if (hasChr) view.set(chrRom); else this.chrRam = view;
+        super.load(prgRom, hasChr ? view : null, mirroring, fourScreen);
     }
 
     reset() {
         this.prg16 = 0; this.prg8 = 0;
         this.chrReg.fill(0);
         this.b003 = 0;
+        this.ntSet = false;
         this.prgRamEnabled = false;
         this.irq.reset();
         this.irq.setLine(false);
@@ -1761,15 +1860,56 @@ class MapperVRC6 extends Mapper {
         this.setPrg16(0, this.prg16);
         this.setPrg8(2, this.prg8);
         this.setPrg8(3, this.prgBanks8 - 1);
-        const r = this.chrReg, mode = this.b003 & 3;
+        const r = this.chrReg, b = this.b003, mode = b & 3, p = (b & 0x20) !== 0;
+        const set2 = (slot, v) => { this.setChr1(slot, p ? v & 0xFE : v); this.setChr1(slot + 1, p ? v | 1 : v); };
         if (mode === 0) {
             for (let i = 0; i < 8; i++) this.setChr1(i, r[i]);
         } else if (mode === 1) {
-            for (let i = 0; i < 4; i++) { this.setChr1(2 * i, r[i] & 0xFE); this.setChr1(2 * i + 1, r[i] | 1); }
+            for (let i = 0; i < 4; i++) set2(2 * i, r[i]);
         } else {
-            for (let i = 0; i < 2; i++) { this.setChr1(2 * i, r[i] & 0xFE); this.setChr1(2 * i + 1, r[i] | 1); }
-            for (let i = 0; i < 4; i++) this.setChr1(4 + i, r[2 + i]);
+            for (let i = 0; i < 4; i++) this.setChr1(i, r[i]);
+            set2(4, r[4]); set2(6, r[5]);
         }
+        this.updateNametables();
+    }
+
+    // Nametable layout from $B003 and R4-R7 (table in the header comment)
+    updateNametables() {
+        if (!this.ntSet || this.fourScreen) return;
+        const r = this.chrReg, b = this.b003, mode = b & 3, mm = (b >> 2) & 3, p = (b & 0x20) !== 0;
+        const E = 0x100, O = 0x200;                       // force bit 0 to 0 / 1
+        let sel;                                           // register index (+ E / O) per nametable
+        if (mode === 1) sel = [4, 5, 6, 7];
+        else if (mode === 2) sel = (mm & 1) ? [6, 6, 7, 7] : [6, 7, 6, 7];
+        else if (!p) sel = ((mode === 0) === ((mm & 1) === 0)) ? [6, 6, 7, 7] : [6, 7, 6, 7];
+        else {
+            const k = mode === 0 ? mm : [1, 0, 3, 2][mm];  // mode 3 = mode 0 with the layouts swapped
+            sel = [[6 | E, 6 | O, 7 | E, 7 | O], [6 | E, 7 | E, 6 | O, 7 | O],
+                [6 | E, 6 | E, 7 | E, 7 | E], [6 | O, 7 | O, 6 | O, 7 | O]][k];
+        }
+        const bank = [0, 0, 0, 0];
+        for (let i = 0; i < 4; i++) {
+            const s = sel[i];
+            let v = r[s & 7];
+            if (s & E) v &= 0xFE; else if (s & O) v |= 1;
+            bank[i] = v;
+        }
+        const rom = (b & 0x10) !== 0;
+        if (!rom) {
+            const pg = (bank[0] & 1) | ((bank[1] & 1) << 1) | ((bank[2] & 1) << 2) | ((bank[3] & 1) << 3);
+            const std = pg === 0x0A ? 1 : pg === 0x0C ? 0 : pg === 0x00 ? 2 : pg === 0x0F ? 3 : -1;
+            if (std >= 0) this.mirroring = std;
+            else {
+                for (let i = 0; i < 4; i++) this.ntMap[i] = (bank[i] & 1) << 10;
+                this.ntReadOnly = 0;
+                this.mirroring = 5;
+            }
+        } else {
+            for (let i = 0; i < 4; i++) this.ntMap[i] = 4096 + ((bank[i] % this.chrBanks1) << 10);
+            this.ntReadOnly = this.chrWritable ? 0 : 15;
+            this.mirroring = 5;
+        }
+        if (this.nes && this.nes.ppu && this.nes.ppu.nametablesChanged) this.nes.ppu.nametablesChanged();
     }
 
     // ---- expansion audio ----
@@ -1803,7 +1943,7 @@ class MapperVRC6 extends Mapper {
                 if (idx === 3) {
                     this.b003 = val;
                     this.prgRamEnabled = (val & 0x80) !== 0;
-                    if (!this.fourScreen) this.mirroring = [1, 0, 2, 3][(val >> 2) & 3];
+                    this.ntSet = true;
                     this.updateBanks();
                 } else { this.saw.write(idx, val); this.mixAudio(); }
                 break;
@@ -1821,7 +1961,7 @@ class MapperVRC6 extends Mapper {
 
     saveRegs() {
         return { prg16: this.prg16, prg8: this.prg8, chrReg: stateArray(this.chrReg),
-            b003: this.b003, irq: this.irq.save(),
+            b003: this.b003, ntSet: this.ntSet, irq: this.irq.save(),
             audio: { halt: this.audioHalt, shift: this.audioShift,
                 p1: this.pulse1.save(), p2: this.pulse2.save(), saw: this.saw.save() } };
     }
@@ -1830,6 +1970,8 @@ class MapperVRC6 extends Mapper {
         this.prg16 = r.prg16 & 0x0F; this.prg8 = r.prg8 & 0x1F;
         for (let i = 0; i < 8; i++) this.chrReg[i] = (r.chrReg && r.chrReg[i]) & 0xFF;
         this.b003 = r.b003 & 0xFF;
+        this.ntSet = !!r.ntSet;          // older states: keep the saved mirroring until the next $B003 write
+        if (!this.ntSet && this.mirroring === 5) this.mirroring = 0;
         this.prgRamEnabled = (this.b003 & 0x80) !== 0;
         this.irq.load(r.irq);
         const a = r.audio || {};         // states from before expansion audio have no `audio`
@@ -2340,33 +2482,45 @@ class Mapper19 extends Mapper {
 // one sample every 36 CPU cycles (NTSC; the oscillator is 2x the NTSC CPU
 // clock, the 36 is kept on PAL).  Carrier pitch: f = 49716 * F * mul /
 // 2^(19 - octave), multiplier table 1/2,1..10,10,12,12,15,15.
-// This core (written for this emulator, compact, not cycle exact):
-//  - phase generator: 19-bit phase per operator, increment F * 2^octave * mul;
-//    10-bit sine index = phase >> 9; vibrato multiplies the increment
-//    (8-step triangle, 1024 samples per step = 6.07 Hz, +-13.75 cents).
-//  - operators: OPL-style log-sin (256-entry quarter wave) and exp tables;
-//    attenuation in 0.375 dB envelope units (TL 0.75 dB, volume 3 dB, sustain
-//    level 3 dB, KSL 0/1.5/3/6 dB per octave from the OPL KSL table, tremolo
-//    0..13 units = 4.875 dB triangle at 3.7 Hz); half-sine waveform option.
-//  - modulation: modulator output (+-4096 full scale) is added to the
-//    carrier's 10-bit phase index (8 pi at full scale); feedback adds
-//    (out[n-1] + out[n-2]) >> (9 - FB), i.e. the wiki's 0..4 pi table.
-//  - envelope: attack (exponential) / decay / sustain / release, rate =
-//    4 * R + key scaling (KSR: octave*2 + F bit 8, else octave/2), R = 0 halts
-//    the stage, rates >= 60 attack instantly; per sample the attenuation moves
-//    by (4 + (rate & 3)) * 2^(rate >> 2) / 32768 units (OPL rate structure in
-//    a continuous form, not the hardware's counter pattern).  Release rate:
-//    5 if the channel sustain bit is set, else RR for sustained patches,
-//    else 7; non-sustained patches keep decaying at RR after reaching SL.
-//    Key-on restarts the phase and attacks from silence; key-off releases the
-//    carrier and (unless its envelope type is "sustained") the modulator.
-//  - ignored: rhythm mode / test register ($0E/$0F), the write delays.
+// This core follows the algorithm of emu2413 (Mitsutaka Okazaki, MIT licence,
+// github.com/digital-sound-antiques/emu2413; its tables and envelope pattern
+// were verified against real YM2413 chips, the VRC7 patch set is Nuke.YKT's
+// dump), reduced to the VRC7's six melodic channels.  Per 49716 Hz sample:
+//  - LFOs: vibrato phase +1 (8 steps of 1024 samples = 6.07 Hz; depth table
+//    OPLL_PM indexed by the top 3 F-number bits), tremolo phase +1 (210-step
+//    triangle 0..13, 64 samples per step = 3.7 Hz, in 0.375 dB units).
+//  - phase generator: 19-bit phase per operator, increment
+//    (((F * 2 + vibrato) * multiplier2) << octave) >> 2; 10-bit sine index =
+//    phase >> 9.
+//  - envelope generator: 7-bit attenuation in 0.375 dB units (127 = mute,
+//    > 123 = no output), states DAMP -> ATTACK -> DECAY -> SUSTAIN and
+//    RELEASE.  Rate = 4 * R + key scaling (KSR bit: octave * 2 + F bit 8,
+//    else octave / 2); the upper part (R + rks / 4, at most 15) selects how
+//    often the global 49716 Hz envelope counter lets the envelope move
+//    (every 2^(13 - rate) samples), the low two bits one of four 8-step
+//    patterns (OPLL_EG_STEP); rates 13-15 use the faster patterns of
+//    decayStep / attackStep.  Attack: e -= (e >> step) + 1.  Rate 0 halts.
+//    Key-on enters DAMP (rate 12) so the old note fades before the attack
+//    restarts; when the carrier's damp ends both phases are reset.  AR 15
+//    skips the attack.  DECAY ends at the sustain level (3 dB units); then a
+//    sustained patch (EG bit) holds, a percussive one continues at RR.
+//    Key-off: the carrier releases at rate 5 (channel sustain bit), else RR
+//    (sustained patch), else 7; the modulator's envelope just stops.
+//  - operator output: log-sin table (full or half sine) + attenuation
+//    (envelope + total level + tremolo, total level = TL * 2 or volume * 8
+//    plus key scale level) through the exp table, 12-bit signed.
+//  - modulator feedback (out[n-1] + out[n-2]) >> (9 - FB); the carrier's
+//    phase index is offset by the modulator output; channel = -carrier / 2.
+//  - test register $0F: bit 0 envelope forced to 0, bit 1 LFOs reset and
+//    held, bit 2 phases reset and held, bit 3 fast LFOs.
+// Not modelled: the chip's time-multiplexed DAC (the six channels are summed)
+// and the required delays between register writes.
 // $E000 bit 6 (handled by Mapper85): silences the audio, clears its
 // registers and the tremolo LFO (the vibrato LFO keeps its phase); register
 // writes are ignored while it is set.
 // Mixing level (not documented on the wiki; chosen here): a full-scale single
-// channel sine (+-4096) is +-1 APU square level, i.e. twice the peak-to-peak
-// of the loudest APU square.
+// channel sine is +-1 APU square level, i.e. twice the peak-to-peak of the
+// loudest APU square.
 // ----------------------------------------------------------------------------
 const VRC7_PATCHES = [
     null,
@@ -2386,39 +2540,68 @@ const VRC7_PATCHES = [
     [0x61, 0x63, 0x0C, 0x00, 0x94, 0xC0, 0x33, 0xF6],   // E Synth Bass
     [0x21, 0x72, 0x0D, 0x00, 0xC1, 0xD5, 0x56, 0x06]    // F Sweep
 ];
-const OPLL_MUL2 = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30];   // 2 x multiplier
-const OPLL_KSL = [0, 9, 12, 13.875, 15, 16.125, 16.875, 17.625, 18, 18.75, 19.125, 19.5, 19.875, 20.25, 20.625, 21]; // dB, octave 7, 3 dB/oct
-const OPLL_KSL_SCALE = [0, 0.5, 1, 2];
-const OPLL_LOGSIN = new Uint16Array(256);
+const OPLL_ML = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30];   // 2 x multiplier
+// key scale level at octave 7 per F-number top nibble, in 0.5 dB (2 x the OPL dB table)
+const OPLL_KL = [0, 18, 24, 27.75, 30, 32.25, 33.75, 35.25, 36, 37.5, 38.25, 39, 39.75, 40.5, 41.25, 42];
+const OPLL_PM = [
+    [0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0, -1, 0], [0, 1, 2, 1, 0, -1, -2, -1], [0, 1, 3, 1, 0, -1, -3, -1],
+    [0, 2, 4, 2, 0, -2, -4, -2], [0, 2, 5, 2, 0, -2, -5, -2], [0, 3, 6, 3, 0, -3, -6, -3], [0, 3, 7, 3, 0, -3, -7, -3]
+];
+const OPLL_EG_STEP = [
+    [0, 1, 0, 1, 0, 1, 0, 1], [0, 1, 0, 1, 1, 1, 0, 1], [0, 1, 1, 1, 0, 1, 1, 1], [0, 1, 1, 1, 1, 1, 1, 1]
+];
+const OPLL_AM = new Uint8Array(210);          // tremolo triangle 0..13
 const OPLL_EXP = new Uint16Array(256);
-const OPLL_RATE = new Float64Array(64);
-for (let i = 0; i < 256; i++) {
-    OPLL_LOGSIN[i] = Math.round(-Math.log2(Math.sin((i + 0.5) * Math.PI / 512)) * 256);   // 1/256 octave units
-    OPLL_EXP[i] = Math.round(4096 * Math.pow(2, -i / 256));
-}
-for (let r = 4; r < 64; r++) OPLL_RATE[r] = (4 + (r & 3)) * Math.pow(2, r >> 2) / 32768;
-const OPLL_PM = [0, 1, 2, 1, 0, -1, -2, -1];
-const OPLL_PM_UNIT = (Math.pow(2, 13.75 / 1200) - 1) / 2;
-const VRC7_UNIT = APU_SQUARE_LEVEL / 4096;
-const EG_ATTACK = 0, EG_DECAY = 1, EG_SUSTAIN = 2, EG_RELEASE = 3, EG_OFF = 4;
+const OPLL_FULLSIN = new Uint16Array(1024);   // -log2(sin) in 1/256 octave; bit 15 = negative half
+const OPLL_HALFSIN = new Uint16Array(1024);
+const OPLL_TLL = new Uint8Array(128 * 4);     // key scale level [(octave << 4) | F >> 5][KSL], 0.375 dB units
+(function () {
+    let n = 0;
+    for (let v = 0; v <= 12; v++) for (let k = 0; k < 8; k++) OPLL_AM[n++] = v;
+    for (let k = 0; k < 3; k++) OPLL_AM[n++] = 13;
+    for (let v = 12; v >= 1; v--) for (let k = 0; k < 8; k++) OPLL_AM[n++] = v;
+    while (n < 210) OPLL_AM[n++] = 0;
+    for (let i = 0; i < 256; i++) {
+        OPLL_EXP[i] = Math.round((Math.pow(2, i / 256) - 1) * 1024);
+        OPLL_FULLSIN[i] = Math.round(-Math.log2(Math.sin((i + 0.5) * Math.PI / 512)) * 256);
+    }
+    for (let i = 0; i < 256; i++) OPLL_FULLSIN[256 + i] = OPLL_FULLSIN[255 - i];
+    for (let i = 0; i < 512; i++) {
+        OPLL_FULLSIN[512 + i] = 0x8000 | OPLL_FULLSIN[i];
+        OPLL_HALFSIN[i] = OPLL_FULLSIN[i];
+        OPLL_HALFSIN[512 + i] = 0xFFF;
+    }
+    for (let block = 0; block < 8; block++) for (let f = 0; f < 16; f++) for (let kl = 1; kl < 4; kl++) {
+        const tmp = Math.trunc(OPLL_KL[f] - 6 * (7 - block));
+        OPLL_TLL[(((block << 4) | f) << 2) | kl] = tmp <= 0 ? 0 : Math.trunc((tmp >> (3 - kl)) / 0.375);
+    }
+})();
+const OPLL_WAVES = [OPLL_FULLSIN, OPLL_HALFSIN];
+const OPLL_EG_MUTE = 127, OPLL_EG_MAX = 123, OPLL_DAMPER_RATE = 12;
+const VRC7_UNIT = APU_SQUARE_LEVEL / 2048;
+const EG_ATTACK = 1, EG_DECAY = 2, EG_SUSTAIN = 3, EG_RELEASE = 4, EG_DAMP = 5;
 
 class Vrc7Audio {
     constructor() {
         this.regs = new Uint8Array(0x40);
-        // per operator (2*channel = modulator, 2*channel+1 = carrier)
-        this.phase = new Float64Array(12);
-        this.env = new Float64Array(12);
-        this.stage = new Uint8Array(12);
-        // derived from the registers (refresh)
-        this.inc = new Float64Array(12);
-        this.base = new Int32Array(12);        // TL / volume + KSL attenuation (envelope units)
-        this.ar = new Uint8Array(12); this.dr = new Uint8Array(12); this.rr = new Uint8Array(12);
-        this.rel = new Uint8Array(12);         // effective release rate
-        this.sl = new Uint8Array(12);
+        // per operator (2 * channel = modulator, 2 * channel + 1 = carrier)
+        this.pg = new Int32Array(12);          // 19-bit phase
+        this.egState = new Uint8Array(12);
+        this.egOut = new Uint8Array(12);       // attenuation 0..127
+        this.key = new Uint8Array(12);
+        this.out0 = new Int32Array(12); this.out1 = new Int32Array(12);    // last two outputs
+        // derived from the registers and the envelope state (refresh / updateRate)
+        this.egShift = new Uint8Array(12); this.egRateH = new Uint8Array(12); this.egRateL = new Uint8Array(12);
+        this.tll = new Uint8Array(12);         // total level + key scale level
+        this.rks = new Uint8Array(12);
+        this.ml = new Uint8Array(12);
+        this.ar = new Uint8Array(12); this.dr = new Uint8Array(12);
+        this.sl = new Uint8Array(12); this.rr = new Uint8Array(12);
         this.flags = new Uint8Array(12);       // 1 tremolo, 2 vibrato, 4 sustained EG, 8 half-sine
-        this.fbShift = new Uint8Array(6);
-        this.fb1 = new Int32Array(6); this.fb2 = new Int32Array(6);
-        this.pmCnt = 0;
+        // per channel
+        this.fnum = new Uint16Array(6); this.blk = new Uint8Array(6);
+        this.sus = new Uint8Array(6); this.fb = new Uint8Array(6);
+        this.pmCnt = 0;                        // vibrato LFO phase (survives the $E000 reset)
         this.reset();
     }
 
@@ -2426,40 +2609,59 @@ class Vrc7Audio {
     reset() {
         this.regs.fill(0);
         this.sel = 0;
-        this.phase.fill(0); this.env.fill(127); this.stage.fill(EG_OFF);
-        this.fb1.fill(0); this.fb2.fill(0);
+        this.test = 0;
+        this.pg.fill(0); this.egState.fill(EG_RELEASE); this.egOut.fill(OPLL_EG_MUTE);
+        this.key.fill(0); this.out0.fill(0); this.out1.fill(0);
         this.amCnt = 0;
+        this.egCounter = 0;
         this.div = 36;
         this.level = 0;
         for (let c = 0; c < 6; c++) this.refresh(c);
     }
 
+    // Channel parameters from the registers and its patch
     refresh(c) {
         const g = this.regs;
         const inst = g[0x30 + c] >> 4;
         const p = inst ? VRC7_PATCHES[inst] : g;
         const fnum = g[0x10 + c] | ((g[0x20 + c] & 1) << 8);
         const block = (g[0x20 + c] >> 1) & 7;
-        const sus = (g[0x20 + c] & 0x20) !== 0;
-        this.fbShift[c] = (p[3] & 7) ? 9 - (p[3] & 7) : 0;
-        const kslDb = Math.max(0, OPLL_KSL[fnum >> 5] - 3 * (7 - block));
+        this.fnum[c] = fnum; this.blk[c] = block;
+        this.sus[c] = (g[0x20 + c] >> 5) & 1;
+        this.fb[c] = p[3] & 7;
         for (let k = 0; k < 2; k++) {
             const o = 2 * c + k, b0 = p[k];
-            this.inc[o] = (fnum << block) * OPLL_MUL2[b0 & 15] / 2;
-            const rks = (b0 & 0x10) ? (block << 1) | (fnum >> 8) : block >> 1;
-            const eff = R => R ? Math.min(63, R * 4 + rks) : 0;
-            this.ar[o] = eff(p[4 + k] >> 4);
-            this.dr[o] = eff(p[4 + k] & 15);
-            this.rr[o] = eff(p[6 + k] & 15);
-            this.sl[o] = (p[6 + k] >> 4) * 8;
-            const sustained = (b0 & 0x20) !== 0;
-            this.rel[o] = eff(sus ? 5 : sustained ? (p[6 + k] & 15) : 7);
-            this.flags[o] = (b0 & 0x80 ? 1 : 0) | (b0 & 0x40 ? 2 : 0) | (sustained ? 4 : 0) |
+            this.ml[o] = b0 & 15;
+            this.rks[o] = (b0 & 0x10) ? (block << 1) | (fnum >> 8) : block >> 1;
+            this.ar[o] = p[4 + k] >> 4; this.dr[o] = p[4 + k] & 15;
+            this.sl[o] = p[6 + k] >> 4; this.rr[o] = p[6 + k] & 15;
+            this.flags[o] = (b0 & 0x80 ? 1 : 0) | (b0 & 0x40 ? 2 : 0) | (b0 & 0x20 ? 4 : 0) |
                 ((k === 0 ? p[3] & 0x08 : p[3] & 0x10) ? 8 : 0);
-            const kslSel = k === 0 ? p[2] >> 6 : p[3] >> 6;
-            const ksl = Math.floor(kslDb * OPLL_KSL_SCALE[kslSel] / 0.375);
-            this.base[o] = (k === 0 ? (p[2] & 63) * 2 : (g[0x30 + c] & 15) * 8) + ksl;
+            const kl = (k === 0 ? p[2] : p[3]) >> 6;
+            const tl = k === 0 ? p[2] & 63 : (g[0x30 + c] & 15) << 2;
+            this.tll[o] = OPLL_TLL[(((block << 4) | (fnum >> 5)) << 2) | kl] + (tl << 1);
+            this.updateRate(o);
         }
+    }
+
+    // Envelope rate of the operator's current state -> counter shift and step pattern
+    updateRate(o) {
+        const st = this.egState[o], car = o & 1;
+        let r = 0;
+        if (car || this.key[o]) {                       // a keyed-off modulator's envelope stands still
+            switch (st) {
+                case EG_ATTACK: r = this.ar[o]; break;
+                case EG_DECAY: r = this.dr[o]; break;
+                case EG_SUSTAIN: r = (this.flags[o] & 4) ? 0 : this.rr[o]; break;
+                case EG_RELEASE: r = (car && this.sus[o >> 1]) ? 5 : (this.flags[o] & 4) ? this.rr[o] : 7; break;
+                case EG_DAMP: r = OPLL_DAMPER_RATE; break;
+            }
+        }
+        if (r === 0) { this.egShift[o] = 0; this.egRateH[o] = 0; this.egRateL[o] = 0; return; }
+        const h = Math.min(15, r + (this.rks[o] >> 2));
+        this.egRateH[o] = h;
+        this.egRateL[o] = this.rks[o] & 3;
+        this.egShift[o] = st === EG_ATTACK ? ((h > 0 && h < 12) ? 13 - h : 0) : (h < 13 ? 13 - h : 0);
     }
 
     write(val) {
@@ -2469,89 +2671,121 @@ class Vrc7Audio {
             for (let c = 0; c < 6; c++) if ((this.regs[0x30 + c] >> 4) === 0) this.refresh(c);
             return;
         }
+        if (r === 0x0F) { this.test = val & 0x0F; return; }
         const c = r & 15;
-        if (c > 5 || r < 0x10 || r > 0x35) return;     // only channels 0-5; rhythm/test registers ignored
+        if (c > 5 || r < 0x10 || r > 0x35) return;     // only channels 0-5; the rhythm register does nothing
         const old = this.regs[r];
         this.regs[r] = val;
-        this.refresh(c);
         if ((r & 0xF0) === 0x20 && ((old ^ val) & 0x10)) {
-            if (val & 0x10) this.keyOn(c); else this.keyOff(c);
+            const m = 2 * c, car = m + 1;
+            if (val & 0x10) {                           // key on: fade the old note out first
+                this.key[m] = 1; this.key[car] = 1;
+                this.egState[m] = EG_DAMP; this.egState[car] = EG_DAMP;
+            } else {                                    // key off: only the carrier releases
+                this.key[m] = 0; this.key[car] = 0;
+                this.egState[car] = EG_RELEASE;
+            }
+        }
+        this.refresh(c);
+    }
+
+    startEnvelope(o) {
+        if (Math.min(15, this.ar[o] + (this.rks[o] >> 2)) === 15) { this.egState[o] = EG_DECAY; this.egOut[o] = 0; }
+        else this.egState[o] = EG_ATTACK;
+        this.updateRate(o);
+    }
+
+    attackStep(o, cnt) {
+        const tbl = OPLL_EG_STEP[this.egRateL[o]];
+        switch (this.egRateH[o]) {
+            case 12: return 4 - tbl[(cnt & 0xC) >> 1];
+            case 13: return 3 - tbl[(cnt & 0xC) >> 1];
+            case 14: return 2 - tbl[(cnt & 0xC) >> 1];
+            case 0: case 15: return 0;
+            default: return tbl[(cnt >> this.egShift[o]) & 7] ? 4 : 0;
         }
     }
 
-    keyOn(c) {
-        for (let o = 2 * c; o < 2 * c + 2; o++) { this.stage[o] = EG_ATTACK; this.env[o] = 127; this.phase[o] = 0; }
-        this.fb1[c] = 0; this.fb2[c] = 0;
-    }
-
-    keyOff(c) {
-        const m = 2 * c, car = m + 1;
-        if (this.stage[car] !== EG_OFF) this.stage[car] = EG_RELEASE;
-        if (!(this.flags[m] & 4) && this.stage[m] !== EG_OFF) this.stage[m] = EG_RELEASE;
+    decayStep(o, cnt) {
+        const tbl = OPLL_EG_STEP[this.egRateL[o]];
+        switch (this.egRateH[o]) {
+            case 0: return 0;
+            case 13: return tbl[((cnt & 0xC) >> 1) | (cnt & 1)];
+            case 14: return tbl[(cnt & 0xC) >> 1] + 1;
+            case 15: return 2;
+            default: return tbl[(cnt >> this.egShift[o]) & 7];
+        }
     }
 
     envStep(o) {
-        let e = this.env[o];
-        switch (this.stage[o]) {
-            case EG_ATTACK: {
-                const r = this.ar[o];
-                if (r >= 60) e = 0;
-                else if (r) e -= (e + 1) * OPLL_RATE[r] / 8;
-                if (e <= 0) { e = 0; this.stage[o] = EG_DECAY; }
-                break;
+        const st = this.egState[o], h = this.egRateH[o], cnt = this.egCounter;
+        const forced = this.test & 1;
+        let e = this.egOut[o];
+        if (!forced && (st === EG_SUSTAIN || st === EG_RELEASE) && (e >= OPLL_EG_MUTE || h === 0)) return;
+        const mask = (1 << this.egShift[o]) - 1;
+        if (st === EG_ATTACK) {
+            if (e > 0 && h > 0 && (cnt & mask & ~3) === 0) {
+                const s = this.attackStep(o, cnt);
+                if (s > 0) e = Math.max(0, e - (e >> s) - 1);
             }
-            case EG_DECAY:
-                e += OPLL_RATE[this.dr[o]];
-                if (e >= this.sl[o]) { e = this.sl[o]; this.stage[o] = EG_SUSTAIN; }
-                break;
-            case EG_SUSTAIN:
-                if (!(this.flags[o] & 4)) e += OPLL_RATE[this.rr[o]];
-                break;
-            case EG_RELEASE:
-                e += OPLL_RATE[this.rel[o]];
-                break;
-            default:
-                return;
+        } else if (st === EG_DECAY) {
+            if ((e >> 3) !== this.sl[o] && h > 0 && (cnt & mask) === 0) e = Math.min(OPLL_EG_MUTE, e + this.decayStep(o, cnt));
+        } else if (h > 0 && (cnt & mask) === 0) {
+            e = Math.min(OPLL_EG_MUTE, e + this.decayStep(o, cnt));
         }
-        if (e >= 127) { e = 127; if (this.stage[o] !== EG_DECAY) this.stage[o] = EG_OFF; }
-        this.env[o] = e;
+        this.egOut[o] = e;
+        if (st === EG_DAMP) {
+            if (e >= OPLL_EG_MAX && (cnt & mask) === 0) {
+                this.startEnvelope(o);
+                if (o & 1) { this.pg[o] = 0; this.pg[o - 1] = 0; }      // the note restarts in phase
+            }
+        } else if (st === EG_ATTACK) {
+            if (e === 0) { this.egState[o] = EG_DECAY; this.updateRate(o); }
+        } else if (st === EG_DECAY) {
+            if ((e >> 3) === this.sl[o]) { this.egState[o] = EG_SUSTAIN; this.updateRate(o); }
+        }
+        if (forced) this.egOut[o] = 0;
     }
 
-    opOut(o, idx, am) {
-        if (this.stage[o] === EG_OFF) return 0;
-        const f = this.flags[o];
-        let att = (this.env[o] | 0) + this.base[o] + ((f & 1) ? am : 0);
-        if (att > 127) att = 127;
-        const i = idx & 1023;
-        if ((i & 512) && (f & 8)) return 0;
-        const q = (i & 256) ? 255 - (i & 255) : i & 255;
-        const x = OPLL_LOGSIN[q] + (att << 4);
-        const v = OPLL_EXP[x & 255] >> (x >> 8);
-        return (i & 512) ? -v : v;
+    // log-sin value h (bit 15 = sign) of operator o -> linear output
+    toLinear(h, o, am) {
+        const e = this.egOut[o];
+        if (e > OPLL_EG_MAX) return 0;
+        const i = h + (Math.min(OPLL_EG_MUTE, e + this.tll[o] + am) << 4);
+        const sh = (i & 0x7F00) >> 8;
+        const res = sh > 11 ? 0 : (OPLL_EXP[(i & 0xFF) ^ 0xFF] + 1024) >> sh;
+        return ((i & 0x8000) ? ~res : res) << 1;
     }
 
     sample() {
-        this.amCnt = this.amCnt >= 13439 ? 0 : this.amCnt + 1;
-        const amStep = this.amCnt >> 6;                              // 0..209, 64 samples per step (3.7 Hz)
-        const am = (amStep < 105 ? amStep : 209 - amStep) >> 3;       // 0..13
-        this.pmCnt = (this.pmCnt + 1) & 8191;
-        const pm = 1 + OPLL_PM[this.pmCnt >> 10] * OPLL_PM_UNIT;
+        const test = this.test;
+        if (test & 2) { this.pmCnt = 0; this.amCnt = 0; }
+        else {
+            this.pmCnt = (this.pmCnt + ((test & 8) ? 1024 : 1)) & 8191;
+            this.amCnt = (this.amCnt + ((test & 8) ? 64 : 1)) % 13440;
+        }
+        const lfoAm = OPLL_AM[this.amCnt >> 6], pmCol = this.pmCnt >> 10;
+        this.egCounter = (this.egCounter + 1) & 0xFFFFF;
+        const pg = this.pg, flags = this.flags;
+        for (let o = 0; o < 12; o++) {
+            this.envStep(o);
+            const c = o >> 1, f = this.fnum[c];
+            const pm = (flags[o] & 2) ? OPLL_PM[f >> 6][pmCol] : 0;
+            const base = (test & 4) ? 0 : pg[o];
+            pg[o] = (base + ((((f * 2 + pm) * OPLL_ML[this.ml[o]]) << this.blk[c]) >> 2)) & 0x7FFFF;
+        }
         let sum = 0;
         for (let c = 0; c < 6; c++) {
-            const m = 2 * c, car = m + 1;
-            if (this.stage[m] === EG_OFF && this.stage[car] === EG_OFF) continue;
-            this.envStep(m); this.envStep(car);
-            let pm1 = this.phase[m] + ((this.flags[m] & 2) ? this.inc[m] * pm : this.inc[m]);
-            if (pm1 >= 524288) pm1 -= 524288 * Math.floor(pm1 / 524288);
-            this.phase[m] = pm1;
-            let pc = this.phase[car] + ((this.flags[car] & 2) ? this.inc[car] * pm : this.inc[car]);
-            if (pc >= 524288) pc -= 524288 * Math.floor(pc / 524288);
-            this.phase[car] = pc;
-            const sh = this.fbShift[c];
-            const fb = sh ? (this.fb1[c] + this.fb2[c]) >> sh : 0;
-            const mo = this.opOut(m, (pm1 >> 9) + fb, am);
-            this.fb2[c] = this.fb1[c]; this.fb1[c] = mo;
-            sum += this.opOut(car, (pc >> 9) + mo, am);
+            const m = 2 * c, car = m + 1, fb = this.fb[c];
+            const fm = fb ? (this.out1[m] + this.out0[m]) >> (9 - fb) : 0;
+            this.out1[m] = this.out0[m];
+            const mo = this.toLinear(OPLL_WAVES[(flags[m] >> 3) & 1][((pg[m] >> 9) + fm) & 1023], m, (flags[m] & 1) ? lfoAm : 0);
+            this.out0[m] = mo;
+            this.out1[car] = this.out0[car];
+            const co = this.toLinear(OPLL_WAVES[(flags[car] >> 3) & 1][((pg[car] >> 9) + 2 * (mo >> 1)) & 1023], car,
+                (flags[car] & 1) ? lfoAm : 0);
+            this.out0[car] = co;
+            sum += (-co) >> 1;
         }
         this.level = sum * VRC7_UNIT;
     }
@@ -2563,9 +2797,10 @@ class Vrc7Audio {
     }
 
     save() {
-        return { regs: stateArray(this.regs), sel: this.sel, phase: stateArray(this.phase), env: stateArray(this.env),
-            stage: stateArray(this.stage), fb1: stateArray(this.fb1), fb2: stateArray(this.fb2),
-            amCnt: this.amCnt, pmCnt: this.pmCnt, div: this.div, level: this.level };
+        return { v: 2, regs: stateArray(this.regs), sel: this.sel, test: this.test,
+            pg: stateArray(this.pg), egState: stateArray(this.egState), egOut: stateArray(this.egOut),
+            key: stateArray(this.key), out0: stateArray(this.out0), out1: stateArray(this.out1),
+            amCnt: this.amCnt, pmCnt: this.pmCnt, egCounter: this.egCounter, div: this.div, level: this.level };
     }
 
     load(s) {
@@ -2573,18 +2808,28 @@ class Vrc7Audio {
         if (!s) return;
         for (let i = 0; i < 0x40; i++) this.regs[i] = (s.regs && s.regs[i]) & 0xFF;
         this.sel = s.sel & 0xFF;
-        for (let o = 0; o < 12; o++) {
-            this.phase[o] = Math.min(524287, Math.max(0, +(s.phase && s.phase[o]) || 0));
-            const e = +(s.env && s.env[o]);
-            this.env[o] = e >= 0 && e <= 127 ? e : 127;
-            const st = s.stage && s.stage[o];
-            this.stage[o] = st >= 0 && st <= EG_OFF ? st : EG_OFF;
+        if (s.v === 2) {
+            this.test = s.test & 0x0F;
+            for (let o = 0; o < 12; o++) {
+                this.pg[o] = ((s.pg && s.pg[o]) | 0) & 0x7FFFF;
+                const st = s.egState && s.egState[o];
+                this.egState[o] = st >= EG_ATTACK && st <= EG_DAMP ? st : EG_RELEASE;
+                const e = (s.egOut && s.egOut[o]) | 0;
+                this.egOut[o] = e >= 0 && e <= OPLL_EG_MUTE ? e : OPLL_EG_MUTE;
+                this.key[o] = (s.key && s.key[o]) ? 1 : 0;
+                this.out0[o] = Math.max(-8192, Math.min(8191, (s.out0 && s.out0[o]) | 0));
+                this.out1[o] = Math.max(-8192, Math.min(8191, (s.out1 && s.out1[o]) | 0));
+            }
+            this.amCnt = (s.amCnt >= 0 && s.amCnt < 13440) ? s.amCnt | 0 : 0;
+            this.egCounter = (s.egCounter | 0) & 0xFFFFF;
+            this.level = +s.level || 0;
+        } else {
+            // state of the earlier, approximate core: registers are kept, the notes end
+            for (let c = 0; c < 6; c++) this.regs[0x20 + c] &= ~0x10;
         }
-        for (let c = 0; c < 6; c++) { this.fb1[c] = (s.fb1 && s.fb1[c]) | 0; this.fb2[c] = (s.fb2 && s.fb2[c]) | 0; this.refresh(c); }
-        this.amCnt = (s.amCnt >= 0 && s.amCnt < 13440) ? s.amCnt | 0 : 0;
         this.pmCnt = (s.pmCnt | 0) & 8191;
         this.div = (s.div >= 1 && s.div <= 36) ? s.div | 0 : 36;
-        this.level = +s.level || 0;
+        for (let c = 0; c < 6; c++) this.refresh(c);
     }
 }
 

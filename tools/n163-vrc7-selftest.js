@@ -658,11 +658,13 @@ function vrc7Envelope() {
     pureCustom(m, 1, { sl: 4 }); opll(m, 0x05, 0xFF);
     keyOn(m, 0, 0x100, 4, 0, 0); render(m, 3000);
     near(peak(render(m, 2000)) / held[0], Math.pow(10, -12 / 20), 0.03, 'VRC7 sustain level 4 = -12 dB');
-    // half-sine carrier: no negative half
+    // half-sine carrier: one half of the wave is silent (the chip outputs the inverted carrier,
+    // so the remaining half is the negative one)
     t = make('Mapper85', 128, 128, 0); m = t.m;
     pureCustom(m, 1, { halfSine: true }); keyOn(m, 0, 0x100, 4, 0, 0);
     const hs = render(m, 4000).subarray(100);
-    ok(Math.min(...hs) >= 0 && Math.max(...hs) > 0, 'VRC7 half-sine carrier');
+    ok(Math.max(...hs) <= 0 && Math.min(...hs) < 0, 'VRC7 half-sine carrier');
+    ok(hs.filter(v => v === 0).length > hs.length * 0.4, 'VRC7 half-sine: silent half');
 }
 
 function vrc7Silence() {

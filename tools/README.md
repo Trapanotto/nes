@@ -44,10 +44,10 @@ shows the CHR bank number currently mapped at $0400 (frame 200 -> 012, frame 600
 Audio notes: VRC6 pulse duty counts down 15..0 and the saw divider is free-running. Sunsoft 5B, MMC5, Namco 163, VRC7 and FDS audio use the optional mapper hooks described below; the APU mixes `audioOutput()` of the mapper (`apu.expAudio`).
 
 Known gaps:
-- VRC6: CHR-ROM nametables ($B003 bit 5) and mode-dependent mirroring; VRC2: 1-bit $6000 latch (plain RAM instead).
-- MMC5: PCM read mode ($5010 bit 0); MMC5A extras ($5207-$520A, $5800); CHR bank bits are not reshuffled on a later mode change (registers are interpreted in the current mode).
+- VRC2/VRC4: mapper 23/25 without a NES 2.0 submapper are treated as VRC4 with RAM (no latch); disabled PRG RAM reads 0 instead of open bus.
+- MMC5: MMC5A extras ($5207-$520A, $5800); CHR bank bits are not reshuffled on a later mode change (registers are interpreted in the current mode); PRG RAM is always the 64K superset (the header only sets how much of it the battery keeps).
 - N163: default mixing level 12 dB (submappers 0/1); channels are averaged, not time-multiplexed.
-- VRC7: operator core is approximate (envelope timing not the chip's counter pattern, not cycle exact); no rhythm or test registers.
+- VRC7: the core follows emu2413 (tables, envelope counter patterns, damp state, test register); the six channels are summed instead of time-multiplexed, register write delays are not modelled, and the mixing level against the 2A03 is our own choice.
 - FDS: no DRAM refresh watchdog IRQ ($4030 bit 1); simplified drive motor model; no 4x envelope speed ($4083 bit 7).
 
 ## Optional mapper hooks
@@ -61,7 +61,9 @@ The core probes the mapper object for these members (`nes.js` `loadROM`, `ppu.js
 - `readLow(addr)`: reads of $4020-$5FFF; returns the value or -1 for open bus.
 - `ioRead(addr)`: reads of $4018-$5FFF (FDS registers).
 - `ntMem` / `ntMap` / `ntReadOnly` with mirroring 5 (`PPU.setNametableMemory`): mapper-defined nametables. `ntMap[0..3]` (multiples of $400) selects the memory per nametable; bit n of `ntReadOnly` makes nametable n ignore writes (N163 CHR-ROM nametables).
-- `batteryExtra`: extra battery RAM, saved after the 8 KB PRG RAM (N163 internal 128-byte RAM).
+- `batteryRam` (getter, default `prgRam`): the battery-backed RAM the front end saves (MMC5: NES 2.0 NVRAM size, else all 64 KB). `prgRamSize` / `prgNvramSize`: NES 2.0 header sizes in bytes, -1 when unknown (set before `load`, like `battery` and `submapper`).
+- `batteryExtra`: extra battery RAM, saved after the battery RAM (N163 internal 128-byte RAM).
+- `boards-selftest.js`: full-core checks for VRC6 nametables (CIRAM layouts, CHR-ROM nametables through $2007 and rendering), the VRC2 latch, MMC5 battery RAM size and PCM read mode, and the VRC7 core (table values and envelope timing per emu2413).
 
 ## Coverage of the new self-tests
 
