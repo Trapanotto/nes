@@ -184,6 +184,35 @@ input[type="file"] {
     flex-shrink: 1;
 }
 
+/* Player 1 / player 2 in two columns, shared keys below them */
+.controls-cols {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1vh 10px;
+}
+
+.controls-col {
+    display: flex;
+    flex-direction: column;
+    gap: 1vh;
+    min-width: 0;
+}
+
+.controls-title {
+    color: #666;
+    font-size: 0.6rem;
+}
+
+.controls-shared {
+    border-top: 1px solid #333;
+    padding-top: 1vh;
+}
+
+.controls-col .key,
+.controls-col .action {
+    width: auto;
+}
+
 .control-row {
     display: flex;
     align-items: center;

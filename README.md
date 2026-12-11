@@ -31,6 +31,15 @@ Die ROM-Dateien sind **nicht** enthalten. Du musst deine eigenen, legal erworben
 
 Doppelklick auf das Bild schaltet ebenfalls in den Vollbildmodus um.
 
+Für **Spieler 2** (Controller 2) gibt es eigene Tasten, die sich nicht mit Spieler 1 überschneiden:
+
+| Taste        | Funktion (Spieler 2)  |
+|--------------|-----------------------|
+| `I` / `J` / `K` / `L` | D-Pad hoch / links / runter / rechts |
+| `G` / `H`    | B / A                 |
+| `T`          | Start                 |
+| `Y`          | Select                |
+
 ### Gamepad (Standard-Mapping, z. B. Xbox-Controller)
 
 | Eingabe                 | NES         |
@@ -42,6 +51,10 @@ Doppelklick auf das Bild schaltet ebenfalls in den Vollbildmodus um.
 
 Links und rechts bzw. oben und unten gleichzeitig werden nie gemeldet.
 
+Der **erste** angeschlossene Gamepad steuert Spieler 1, der **zweite** Spieler 2.
+Ein Spieler ohne eigenen Gamepad kann weiterhin die Tastatur benutzen. Die Touch-Bedienung
+steuert immer nur Spieler 1.
+
 ### Touch
 
 Auf dem Smartphone erscheinen die Bedienelemente unter dem Bild. Mehrere Finger
@@ -49,8 +62,14 @@ funktionieren gleichzeitig (z. B. D-Pad und A).
 
 ## Funktionen
 
-- **Speed unabhängig von der Bildwiederholrate:** Das Spiel läuft mit 60,1 Bilder/s,
-  auch auf 120-Hz- oder 144-Hz-Monitoren. Die aktuelle Geschwindigkeit wird im Statusbereich angezeigt.
+- **Speed unabhängig von der Bildwiederholrate:** Das Spiel läuft mit der Bildrate seiner
+  Region (NTSC: 60,1 Bilder/s, PAL: 50 Bilder/s), auch auf 120-Hz- oder 144-Hz-Monitoren.
+  Die aktuelle Geschwindigkeit wird im Statusbereich angezeigt.
+- **Region (NTSC / PAL):** Über den Button **REGION** im Bereich SYSTEM wird die Region
+  umgeschaltet: `AUTO` → `NTSC` → `PAL` → `AUTO`. Bei `AUTO` wird die Region des Spiels
+  automatisch erkannt. Eine feste Wahl wird pro Spiel im Browser gespeichert und beim nächsten
+  Laden des Spiels wieder verwendet. Wird die Region während eines laufenden Spiels geändert,
+  wirkt sie sofort; das Spiel startet dabei neu bzw. wird zurückgesetzt.
 - **Spielstände pro Spiel:** Jedes ROM bekommt seinen eigenen Speicherplatz (Hash der
   ROM-Datei). Ein Spielstand eines anderen Spiels wird nicht geladen.
 - **Batteriegespeicherte Spielstände (Battery Saves):** Bei Modulen mit Batterie

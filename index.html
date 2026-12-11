@@ -35,35 +35,61 @@
             </div>
 
             <div class="controls-text">
-                <div class="control-row">
-                    <span class="key">ARROWS</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
+                <div class="controls-cols">
+                    <div class="controls-col">
+                        <div class="controls-title">PLAYER 1</div>
+                        <div class="control-row">
+                            <span class="key">ARROWS</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">Z / X</span> <span class="arrow">→</span> <span class="action">B / A</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">ENTER</span> <span class="arrow">→</span> <span class="action">START</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">SHIFT</span> <span class="arrow">→</span> <span class="action">SELECT</span>
+                        </div>
+                    </div>
+                    <div class="controls-col">
+                        <div class="controls-title">PLAYER 2</div>
+                        <div class="control-row">
+                            <span class="key">IJKL</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">G / H</span> <span class="arrow">→</span> <span class="action">B / A</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">T</span> <span class="arrow">→</span> <span class="action">START</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">Y</span> <span class="arrow">→</span> <span class="action">SELECT</span>
+                        </div>
+                    </div>
                 </div>
-                <div class="control-row">
-                    <span class="key">Z / X</span> <span class="arrow">→</span> <span class="action">B / A</span>
-                </div>
-                <div class="control-row">
-                    <span class="key">ENTER</span> <span class="arrow">→</span> <span class="action">START</span>
-                </div>
-                <div class="control-row">
-                    <span class="key">SHIFT</span> <span class="arrow">→</span> <span class="action">SELECT</span>
-                </div>
-                <div class="control-row">
-                    <span class="key">P</span> <span class="arrow">→</span> <span class="action">PAUSE</span>
-                </div>
-                <div class="control-row">
-                    <span class="key">R</span> <span class="arrow">→</span> <span class="action">RESET</span>
-                </div>
-                <div class="control-row">
-                    <span class="key">M</span> <span class="arrow">→</span> <span class="action">MUTE</span>
-                </div>
-                <div class="control-row">
-                    <span class="key">F</span> <span class="arrow">→</span> <span class="action">FULL</span>
-                </div>
-                <div class="control-row">
-                    <span class="key">F2</span> <span class="arrow">→</span> <span class="action">SAVE</span>
-                </div>
-                <div class="control-row">
-                    <span class="key">F4</span> <span class="arrow">→</span> <span class="action">LOAD</span>
+                <div class="controls-cols controls-shared">
+                    <div class="controls-col">
+                        <div class="control-row">
+                            <span class="key">P</span> <span class="arrow">→</span> <span class="action">PAUSE</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">R</span> <span class="arrow">→</span> <span class="action">RESET</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">M</span> <span class="arrow">→</span> <span class="action">MUTE</span>
+                        </div>
+                    </div>
+                    <div class="controls-col">
+                        <div class="control-row">
+                            <span class="key">F</span> <span class="arrow">→</span> <span class="action">FULL</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">F2</span> <span class="arrow">→</span> <span class="action">SAVE</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key">F4</span> <span class="arrow">→</span> <span class="action">LOAD</span>
+                        </div>
+                    </div>
                 </div>
             </div>
 
@@ -80,6 +106,9 @@
                 <div class="sys-btn-row" style="margin-top: 10px;">
                     <button id="btn-mute" class="sys-btn">MUTE</button>
                     <button id="btn-fullscreen" class="sys-btn">FULLSCREEN</button>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-region" class="sys-btn" disabled>REGION: AUTO</button>
                 </div>
             </div>
 

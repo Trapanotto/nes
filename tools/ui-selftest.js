@@ -2,8 +2,9 @@
 // ============================================================================
 // UI self-test for js/main.js (no browser needed).
 // Runs main.js in a vm context with a stubbed DOM, localStorage, rAF clock and a
-// fake NES, then checks frame pacing, battery saves, per-ROM save states,
-// keyboard handling, visibility pausing and error messages.
+// fake NES, then checks frame pacing (incl. PAL), battery saves, per-ROM save
+// states, keyboard handling for both players, gamepads, region choice,
+// visibility pausing and error messages.
 // Usage: node tools/ui-selftest.js
 // ============================================================================
 'use strict';
@@ -34,12 +35,26 @@ function makeRom(seed, battery) {
     return bytes;
 }
 
+const NTSC_FRAME_RATE = 60.0988;
+const PAL_FRAME_RATE = 50.007;
+
+// Minimal gamepad in the Gamepad API shape: pressed standard buttons and two axes
+function makePad(pressedButtons = [], axes = [0, 0]) {
+    const buttons = [];
+    for (let i = 0; i < 16; i++) buttons.push({ pressed: pressedButtons.includes(i) });
+    return { buttons, axes };
+}
+
 class FakeNES {
     constructor() {
         FakeNES.instances++;
         this.running = false;
         this.paused = false;
         this.frames = 0;
+        this.region = 'ntsc';
+        this.frameRate = NTSC_FRAME_RATE;
+        this.loadCalls = [];          // opts of every loadROM call
+        this.setRegionCalls = [];     // region of every setRegion call
         this.ppu = { frameBuffer: new Uint32Array(256 * 240) };
         this.apu = {
             audioContext: null,
@@ -53,13 +68,26 @@ class FakeNES {
         this.firstPrgByte = undefined;
     }
 
-    loadROM(buffer) {
+    loadROM(buffer, opts) {
+        this.loadCalls.push(opts);
         const h = new Uint8Array(buffer.slice(0, 16));
         if (h[0] !== 0x4e || h[1] !== 0x45 || h[2] !== 0x53 || h[3] !== 0x1a) {
             throw new Error('Invalid NES file');
         }
         this.mapper = { battery: !!(h[6] & 0x02), prgRam: new Uint8Array(8192) };
-        return { prgSize: h[4] * 16384, chrSize: h[5] * 8192, mapper: 0, mirroring: 'Horizontal' };
+        // Like the core today: 'auto' detects NTSC, explicit choices are used as given
+        this.applyRegion(opts && opts.region === 'pal' ? 'pal' : 'ntsc');
+        return { prgSize: h[4] * 16384, chrSize: h[5] * 8192, mapper: 0, mirroring: 'Horizontal', region: this.region };
+    }
+
+    applyRegion(region) {
+        this.region = region;
+        this.frameRate = region === 'pal' ? PAL_FRAME_RATE : NTSC_FRAME_RATE;
+    }
+
+    setRegion(region) {
+        this.setRegionCalls.push(region);
+        this.applyRegion(region);
     }
 
     reset() { this.resets = (this.resets || 0) + 1; }
@@ -140,14 +168,17 @@ function createEnv() {
     const localStorage = {
         getItem: (k) => (store.has(k) ? store.get(k) : null),
         setItem: (k, v) => { localStorage.writes.push(k); store.set(k, String(v)); },
-        writes: []
+        removeItem: (k) => { localStorage.removed.push(k); store.delete(k); },
+        writes: [],
+        removed: []
     };
 
+    let pads = [];                 // what navigator.getGamepads() returns
     const sandbox = {
         window,
         document,
         localStorage,
-        navigator: { getGamepads: () => [] },
+        navigator: { getGamepads: () => pads },
         performance: { now: () => now },
         requestAnimationFrame: (cb) => { rafQueue.push(cb); return rafQueue.length; },
         FileReader: FakeFileReader,
@@ -187,6 +218,12 @@ function createEnv() {
         },
         keyUp(code) {
             document.dispatch('keyup', { code, preventDefault() {}, target: { tagName: 'BODY' } });
+        },
+        click(id) {
+            document.getElementById(id).dispatch('click', {});
+        },
+        setPads(list) {
+            pads = list;
         },
         status() {
             return document.getElementById('status-text');
@@ -384,6 +421,185 @@ test('ROM buttons are disabled until a ROM is loaded', () => {
     env.load(makeRom(12, false));
     assert.strictEqual(env.document.getElementById('btn-pause').disabled, false);
     assert.strictEqual(env.document.getElementById('btn-load-mobile').disabled, false);
+});
+
+test('player 2 keys drive controller2 only', () => {
+    const cases = [['KeyI', 4], ['KeyK', 5], ['KeyJ', 6], ['KeyL', 7], ['KeyH', 0], ['KeyG', 1], ['KeyY', 2], ['KeyT', 3]];
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(13, false));
+    for (const [code, bit] of cases) {
+        env.key(code);
+        env.tick(env.now + 16.7);
+        const nes = env.get('nes');
+        assert.strictEqual(nes.controller2.buttons, 1 << bit, `${code} -> controller2`);
+        assert.strictEqual(nes.controller1.buttons, 0, `${code} must not reach controller1`);
+        env.keyUp(code);
+        env.tick(env.now + 16.7);
+    }
+});
+
+test('player 1 and player 2 keys are pressed at the same time', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(13, false));
+    env.key('KeyX');
+    env.key('KeyH');
+    env.tick(16.7);
+    const nes = env.get('nes');
+    assert.strictEqual(nes.controller1.buttons, 1 << 0);
+    assert.strictEqual(nes.controller2.buttons, 1 << 0);
+});
+
+test('d-pad: opposite directions are cleared per player', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(9, false));
+    const LEFT = 1 << 6;
+    const RIGHT = 1 << 7;
+
+    env.key('ArrowLeft');
+    env.key('KeyL');                 // player 2 right, player 1 left: not a conflict
+    env.tick(16.7);
+    assert.strictEqual(env.get('nes').controller1.buttons, LEFT);
+    assert.strictEqual(env.get('nes').controller2.buttons, RIGHT);
+
+    env.key('ArrowRight');           // player 1 left + right: both cleared
+    env.tick(env.now + 16.7);
+    assert.strictEqual(env.get('nes').controller1.buttons, 0);
+    assert.strictEqual(env.get('nes').controller2.buttons, RIGHT);
+
+    env.key('KeyJ');                 // player 2 left + right: both cleared
+    env.tick(env.now + 16.7);
+    assert.strictEqual(env.get('nes').controller2.buttons, 0);
+});
+
+test('gamepads: first pad is player 1, second pad is player 2', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(13, false));
+    env.setPads([makePad([0]), makePad([2])]);   // A on pad 1, B on pad 2
+    env.tick(16.7);
+    assert.strictEqual(env.get('nes').controller1.buttons, 1 << 0);
+    assert.strictEqual(env.get('nes').controller2.buttons, 1 << 1);
+
+    // A disconnected slot is skipped: the only connected pad is player 1
+    env.setPads([null, makePad([0])]);
+    env.tick(env.now + 16.7);
+    assert.strictEqual(env.get('nes').controller1.buttons, 1 << 0);
+    assert.strictEqual(env.get('nes').controller2.buttons, 0);
+});
+
+test('gamepads: stick of the second pad uses the dead zone and drives player 2', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(13, false));
+    env.setPads([makePad([]), makePad([], [0.9, 0.2])]);   // right beyond the dead zone, y inside it
+    env.tick(16.7);
+    assert.strictEqual(env.get('nes').controller1.buttons, 0);
+    assert.strictEqual(env.get('nes').controller2.buttons, 1 << 7);
+});
+
+test('pacing: 50.007 fps region gives ~50 frames per second at 60 and 144 Hz', () => {
+    for (const hz of [60, 144]) {
+        const env = createEnv();
+        env.tick(0);
+        env.load(makeRom(14, false));
+        env.click('btn-region');   // AUTO -> NTSC
+        env.click('btn-region');   // NTSC -> PAL
+        assert.strictEqual(env.get('nes').frameRate, PAL_FRAME_RATE);
+        const before = env.get('nes').frames;
+        env.run(hz, 2000);
+        const frames = env.get('nes').frames - before;
+        const expected = 2000 * PAL_FRAME_RATE / 1000;
+        assert.ok(Math.abs(frames - expected) <= 1.5, `${hz} Hz: ${frames} frames, expected about ${expected.toFixed(1)}`);
+    }
+});
+
+test('region button cycles AUTO -> NTSC -> PAL -> AUTO and reloads for AUTO', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(15, false));
+    const label = () => env.document.getElementById('btn-region').textContent;
+    const nes = () => env.get('nes');
+    assert.strictEqual(label(), 'REGION: AUTO');
+    assert.strictEqual(nes().loadCalls[0].region, 'auto');
+
+    env.click('btn-region');
+    assert.strictEqual(label(), 'REGION: NTSC');
+    assert.deepStrictEqual(nes().setRegionCalls, ['ntsc']);
+    assert.strictEqual(nes().resets, 1);
+
+    env.click('btn-region');
+    assert.strictEqual(label(), 'REGION: PAL');
+    assert.deepStrictEqual(nes().setRegionCalls, ['ntsc', 'pal']);
+    assert.strictEqual(nes().frameRate, PAL_FRAME_RATE);
+
+    env.click('btn-region');   // back to AUTO: the ROM is loaded again with region 'auto'
+    assert.strictEqual(label(), 'REGION: AUTO');
+    assert.strictEqual(nes().loadCalls.length, 2);
+    assert.strictEqual(nes().loadCalls[1].region, 'auto');
+    assert.strictEqual(nes().frameRate, NTSC_FRAME_RATE);
+});
+
+test('region: explicit choice is passed to loadROM when a ROM is loaded', () => {
+    const rom = makeRom(16, false);
+    const env = createEnv();
+    env.tick(0);
+    env.load(rom, 'a.nes');
+    env.click('btn-region');
+    env.click('btn-region');   // PAL
+    env.load(rom, 'a.nes');    // same ROM again
+    const last = env.get('nes').loadCalls[env.get('nes').loadCalls.length - 1];
+    assert.strictEqual(last.region, 'pal');
+    assert.strictEqual(env.get('nes').frameRate, PAL_FRAME_RATE);
+});
+
+test('region choice is remembered per ROM and removed again on AUTO', () => {
+    const romA = makeRom(17, false);
+    const romB = makeRom(18, false);
+    const hashA = fnv1a32(romA);
+    const hashB = fnv1a32(romB);
+    const env = createEnv();
+    env.tick(0);
+    const label = () => env.document.getElementById('btn-region').textContent;
+    const lastRegion = () => {
+        const calls = env.get('nes').loadCalls;
+        return calls[calls.length - 1].region;
+    };
+
+    env.load(romA, 'a.nes');
+    env.click('btn-region');
+    env.click('btn-region');   // PAL
+    assert.strictEqual(env.localStorage.getItem('nes_region_' + hashA), 'pal');
+
+    env.load(romB, 'b.nes');   // another ROM starts on AUTO
+    assert.strictEqual(label(), 'REGION: AUTO');
+    assert.strictEqual(lastRegion(), 'auto');
+    assert.strictEqual(env.localStorage.getItem('nes_region_' + hashB), null);
+
+    env.load(romA, 'a.nes');   // back to ROM A: PAL again
+    assert.strictEqual(label(), 'REGION: PAL');
+    assert.strictEqual(lastRegion(), 'pal');
+    assert.strictEqual(env.get('nes').frameRate, PAL_FRAME_RATE);
+
+    env.click('btn-region');   // PAL -> AUTO: the stored choice is removed
+    assert.strictEqual(env.localStorage.getItem('nes_region_' + hashA), null);
+    assert.ok(env.localStorage.removed.includes('nes_region_' + hashA));
+    env.load(romA, 'a.nes');
+    assert.strictEqual(label(), 'REGION: AUTO');
+});
+
+test('region: storage errors do not stop a ROM from loading', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.localStorage.getItem = () => { throw new Error('storage disabled'); };
+    env.localStorage.setItem = () => { throw new Error('storage disabled'); };
+    env.load(makeRom(19, false));
+    assert.strictEqual(env.get('nes').running, true);
+    assert.match(env.status().textContent, /^Running: /);
+    env.click('btn-region');   // choice is kept in memory even if it cannot be stored
+    assert.strictEqual(env.document.getElementById('btn-region').textContent, 'REGION: NTSC');
 });
 
 // ----------------------------------------------------------------------------

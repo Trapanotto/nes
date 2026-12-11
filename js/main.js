@@ -4,7 +4,7 @@
 // battery saves and status messages. Plain functions, no framework.
 // ============================================================================
 
-const NES_FRAME_MS = 1000 / 60.0988;     // NTSC frame time
+const DEFAULT_FRAME_RATE = 60.0988;      // NTSC frames per second, fallback when the core reports none
 const MAX_FRAME_DELTA_MS = 100;          // clamp so a background tab cannot cause a burst
 const MAX_FRAMES_PER_CALLBACK = 3;
 const SRAM_CHECK_INTERVAL_MS = 2000;
@@ -12,6 +12,11 @@ const SRAM_SIZE = 8192;
 
 // NES button bit indices
 const BTN = { A: 0, B: 1, SELECT: 2, START: 3, UP: 4, DOWN: 5, LEFT: 6, RIGHT: 7 };
+
+// Player index: 0 = player 1 (controller1), 1 = player 2 (controller2)
+const P1 = 0;
+const P2 = 1;
+const PLAYER_COUNT = 2;
 
 const KEY_MAP = {
     KeyX: BTN.A,
@@ -23,6 +28,18 @@ const KEY_MAP = {
     ArrowDown: BTN.DOWN,
     ArrowLeft: BTN.LEFT,
     ArrowRight: BTN.RIGHT
+};
+
+// Player 2 keyboard keys (must not collide with KEY_MAP or the action keys)
+const KEY_MAP_P2 = {
+    KeyI: BTN.UP,
+    KeyK: BTN.DOWN,
+    KeyJ: BTN.LEFT,
+    KeyL: BTN.RIGHT,
+    KeyG: BTN.B,
+    KeyH: BTN.A,
+    KeyY: BTN.SELECT,
+    KeyT: BTN.START
 };
 
 const TOUCH_MAP = {
@@ -49,25 +66,35 @@ const PAD_BUTTON_MAP = [
 ];
 const STICK_DEAD_ZONE = 0.5;
 
-const ROM_BUTTON_IDS = ['btn-pause', 'btn-reset', 'btn-save', 'btn-load', 'btn-save-mobile', 'btn-load-mobile'];
+const ROM_BUTTON_IDS = ['btn-pause', 'btn-reset', 'btn-save', 'btn-load', 'btn-save-mobile', 'btn-load-mobile', 'btn-region'];
+
+// Region choice cycles AUTO -> NTSC -> PAL -> AUTO
+const REGION_CHOICES = ['auto', 'ntsc', 'pal'];
 
 // One emulator instance, reused for every ROM that is loaded
 let nes = null;
 let romName = '';
 let romHash = '';            // FNV-1a hash of the ROM bytes, used in all per-game storage keys
+let lastRom = null;          // {name, buffer} of the last ROM loaded, reloaded when the region changes
+let regionChoice = 'auto';   // 'auto' | 'ntsc' | 'pal', per ROM
 let canvas = null;
 let ctx = null;
 let imageData = null;
 let frameView = null;        // Uint32Array view on imageData, created once
 
-// Button bitmasks per input source; combined every frame
-const inputs = { keyboard: 0, touch: 0, gamepad: 0 };
+// Button bitmasks per player and input source; combined every frame.
+// Touch controls only ever write to player 1.
+const inputs = [
+    { keyboard: 0, touch: 0, gamepad: 0 },   // player 1
+    { keyboard: 0, touch: 0, gamepad: 0 }    // player 2
+];
 
 let muted = false;
 let autoPaused = false;      // paused because the tab was hidden (resumes when visible again)
 let dragDepth = 0;
 
 // Frame pacing and statistics
+let frameMs = 1000 / DEFAULT_FRAME_RATE;   // milliseconds per NES frame of the current region
 let lastFrameTime = null;
 let accumulator = 0;
 let frameCount = 0;
@@ -99,10 +126,12 @@ function init() {
     $('btn-load-mobile').addEventListener('click', loadState);
     $('btn-mute').addEventListener('click', toggleMute);
     $('btn-fullscreen').addEventListener('click', toggleFullscreen);
+    $('btn-region').addEventListener('click', cycleRegion);
     canvas.addEventListener('dblclick', toggleFullscreen);
 
     setRomButtonsEnabled(false);
     updateMuteButton();
+    updateRegionButton();
 
     for (const [id, bit] of Object.entries(TOUCH_MAP)) {
         setupTouchButton($(id), bit);
@@ -110,7 +139,7 @@ function init() {
 
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', () => { inputs.keyboard = 0; });
+    window.addEventListener('blur', releaseKeyboard);
 
     // Browsers only allow audio after a user gesture
     document.addEventListener('pointerdown', resumeAudio);
@@ -149,12 +178,12 @@ function onAnimationFrame(now) {
     // game speed does not depend on the monitor refresh rate
     accumulator += elapsed;
     let frames = 0;
-    while (accumulator >= NES_FRAME_MS && frames < MAX_FRAMES_PER_CALLBACK) {
+    while (accumulator >= frameMs && frames < MAX_FRAMES_PER_CALLBACK) {
         runFrame();
-        accumulator -= NES_FRAME_MS;
+        accumulator -= frameMs;
         frames++;
     }
-    accumulator = Math.min(accumulator, NES_FRAME_MS * MAX_FRAMES_PER_CALLBACK);
+    accumulator = Math.min(accumulator, frameMs * MAX_FRAMES_PER_CALLBACK);
 
     if (frames > 0) drawFrame();
 
@@ -172,9 +201,17 @@ function onAnimationFrame(now) {
 }
 
 function runFrame() {
-    nes.controller1.setButtons(combinedButtons());
+    nes.controller1.setButtons(combinedButtons(P1));
+    nes.controller2.setButtons(combinedButtons(P2));
     nes.stepFrame();
     frameCount++;
+}
+
+// Frame time of the current region; read after a ROM load and after a region change
+function refreshFrameMs() {
+    const rate = nes ? nes.frameRate : undefined;
+    const valid = typeof rate === 'number' && isFinite(rate) && rate > 0;
+    frameMs = 1000 / (valid ? rate : DEFAULT_FRAME_RATE);
 }
 
 function drawFrame() {
@@ -186,13 +223,15 @@ function drawFrame() {
 // ----------------------------------------------------------------------------
 // Input: one setButton() shared by keyboard, touch and gamepad
 // ----------------------------------------------------------------------------
-function setButton(bit, pressed, source) {
+function setButton(player, bit, pressed, source) {
     const mask = 1 << bit;
-    inputs[source] = pressed ? (inputs[source] | mask) : (inputs[source] & ~mask);
+    const input = inputs[player];
+    input[source] = pressed ? (input[source] | mask) : (input[source] & ~mask);
 }
 
-function combinedButtons() {
-    let bits = inputs.keyboard | inputs.touch | inputs.gamepad;
+function combinedButtons(player) {
+    const input = inputs[player];
+    let bits = input.keyboard | input.touch | input.gamepad;
     // Real D-pads cannot press opposite directions; some games glitch if they do
     const leftRight = (1 << BTN.LEFT) | (1 << BTN.RIGHT);
     const upDown = (1 << BTN.UP) | (1 << BTN.DOWN);
@@ -201,16 +240,27 @@ function combinedButtons() {
     return bits;
 }
 
+function releaseKeyboard() {
+    for (const input of inputs) input.keyboard = 0;
+}
+
 function isTextField(el) {
     return !!el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+}
+
+// Returns {player, bit} for a game key, or null for any other key
+function keyBinding(code) {
+    if (KEY_MAP[code] !== undefined) return { player: P1, bit: KEY_MAP[code] };
+    if (KEY_MAP_P2[code] !== undefined) return { player: P2, bit: KEY_MAP_P2[code] };
+    return null;
 }
 
 function onKeyDown(e) {
     if (isTextField(e.target) || e.ctrlKey || e.altKey || e.metaKey) return;
 
-    const bit = KEY_MAP[e.code];
-    if (bit !== undefined) {
-        setButton(bit, true, 'keyboard');
+    const binding = keyBinding(e.code);
+    if (binding) {
+        setButton(binding.player, binding.bit, true, 'keyboard');
         e.preventDefault();
         return;
     }
@@ -228,9 +278,9 @@ function onKeyDown(e) {
 }
 
 function onKeyUp(e) {
-    const bit = KEY_MAP[e.code];
-    if (bit !== undefined) {
-        setButton(bit, false, 'keyboard');
+    const binding = keyBinding(e.code);
+    if (binding) {
+        setButton(binding.player, binding.bit, false, 'keyboard');
         e.preventDefault();
     }
 }
@@ -248,14 +298,14 @@ function setupTouchButton(el, bit) {
         }
         pointers.add(e.pointerId);
         el.classList.add('active');
-        setButton(bit, true, 'touch');
+        setButton(P1, bit, true, 'touch');
     };
 
     const release = (e) => {
         pointers.delete(e.pointerId);
         const held = pointers.size > 0;
         el.classList.toggle('active', held);
-        setButton(bit, held, 'touch');
+        setButton(P1, bit, held, 'touch');
     };
 
     el.addEventListener('pointerdown', press);
@@ -265,23 +315,31 @@ function setupTouchButton(el, bit) {
     el.addEventListener('contextmenu', (e) => e.preventDefault());
 }
 
-function pollGamepads() {
-    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+// Button mask of one gamepad (standard mapping)
+function gamepadMask(pad) {
     let mask = 0;
-    for (const pad of pads) {
-        if (!pad) continue;
-        for (const [index, bit] of PAD_BUTTON_MAP) {
-            if (pad.buttons[index] && pad.buttons[index].pressed) mask |= 1 << bit;
-        }
-        const x = pad.axes[0] || 0;
-        const y = pad.axes[1] || 0;
-        if (x < -STICK_DEAD_ZONE) mask |= 1 << BTN.LEFT;
-        if (x > STICK_DEAD_ZONE) mask |= 1 << BTN.RIGHT;
-        if (y < -STICK_DEAD_ZONE) mask |= 1 << BTN.UP;
-        if (y > STICK_DEAD_ZONE) mask |= 1 << BTN.DOWN;
+    for (const [index, bit] of PAD_BUTTON_MAP) {
+        if (pad.buttons[index] && pad.buttons[index].pressed) mask |= 1 << bit;
     }
-    for (let bit = 0; bit < 8; bit++) {
-        setButton(bit, (mask & (1 << bit)) !== 0, 'gamepad');
+    const x = pad.axes[0] || 0;
+    const y = pad.axes[1] || 0;
+    if (x < -STICK_DEAD_ZONE) mask |= 1 << BTN.LEFT;
+    if (x > STICK_DEAD_ZONE) mask |= 1 << BTN.RIGHT;
+    if (y < -STICK_DEAD_ZONE) mask |= 1 << BTN.UP;
+    if (y > STICK_DEAD_ZONE) mask |= 1 << BTN.DOWN;
+    return mask;
+}
+
+// The first connected gamepad controls player 1, the second one player 2.
+// A player without a gamepad keeps using the keyboard only.
+function pollGamepads() {
+    const all = navigator.getGamepads ? navigator.getGamepads() : [];
+    const pads = Array.from(all).filter(Boolean);
+    for (let player = 0; player < PLAYER_COUNT; player++) {
+        const mask = pads[player] ? gamepadMask(pads[player]) : 0;
+        for (let bit = 0; bit < 8; bit++) {
+            setButton(player, bit, (mask & (1 << bit)) !== 0, 'gamepad');
+        }
     }
 }
 
@@ -334,9 +392,12 @@ function loadRomData(name, buffer) {
     saveSram();                  // keep the previous game's battery RAM before switching
     if (!nes) nes = new NES();
 
+    const hash = fnv1a32(new Uint8Array(buffer));
+    const region = readRegionChoice(hash);
+
     let info;
     try {
-        info = nes.loadROM(buffer);
+        info = nes.loadROM(buffer, { region });
     } catch (err) {
         console.error(err);
         setStatus('Could not load ' + name + ': ' + err.message, true);
@@ -344,7 +405,11 @@ function loadRomData(name, buffer) {
     }
 
     romName = name;
-    romHash = fnv1a32(new Uint8Array(buffer));
+    romHash = hash;
+    regionChoice = region;
+    lastRom = { name, buffer };
+    updateRegionButton();
+    refreshFrameMs();
 
     nes.apu.initAudio();         // idempotent
     restoreSram();               // must happen before the first stepFrame
@@ -365,6 +430,54 @@ function loadRomData(name, buffer) {
     updatePauseButton();
     setFpsText('-');
     setStatus(`Running: ${name} (PRG: ${info.prgSize / 1024}KB, CHR: ${info.chrSize / 1024}KB, Mapper: ${info.mapper}, ${info.mirroring})`);
+}
+
+// ----------------------------------------------------------------------------
+// Region (NTSC / PAL), chosen per ROM and remembered in localStorage
+// ----------------------------------------------------------------------------
+function regionKey(hash) {
+    return 'nes_region_' + hash;
+}
+
+// Stored choice of a ROM; AUTO when nothing (or nothing usable) is stored
+function readRegionChoice(hash) {
+    try {
+        const stored = localStorage.getItem(regionKey(hash));
+        return stored === 'ntsc' || stored === 'pal' ? stored : 'auto';
+    } catch (err) {
+        return 'auto';
+    }
+}
+
+// AUTO is the default, so only NTSC/PAL are stored
+function writeRegionChoice() {
+    try {
+        if (regionChoice === 'auto') {
+            localStorage.removeItem(regionKey(romHash));
+        } else {
+            localStorage.setItem(regionKey(romHash), regionChoice);
+        }
+    } catch (err) {
+        console.warn('Region choice not stored', err);
+    }
+}
+
+// Advances the region choice; applies it to the running game right away
+function cycleRegion() {
+    if (!lastRom) return;
+    const index = REGION_CHOICES.indexOf(regionChoice);
+    regionChoice = REGION_CHOICES[(index + 1) % REGION_CHOICES.length];
+    writeRegionChoice();
+    updateRegionButton();
+
+    if (regionChoice === 'auto') {
+        // Re-detect the region by loading the ROM again (also restores battery RAM)
+        loadRomData(lastRom.name, lastRom.buffer);
+    } else {
+        nes.setRegion(regionChoice);
+        nes.reset();
+        refreshFrameMs();
+    }
 }
 
 // FNV-1a 32-bit hash, returned as 8 hex digits
@@ -527,7 +640,7 @@ function resumeAudio() {
 function onVisibilityChange() {
     if (document.hidden) {
         saveSram();
-        inputs.keyboard = 0;
+        releaseKeyboard();
         if (nes && nes.running && !nes.paused) {
             autoPaused = true;
             setPaused(true);
@@ -588,6 +701,10 @@ function updateMuteButton() {
     const btn = $('btn-mute');
     btn.textContent = muted ? 'UNMUTE' : 'MUTE';
     btn.classList.toggle('muted', muted);
+}
+
+function updateRegionButton() {
+    $('btn-region').textContent = 'REGION: ' + regionChoice.toUpperCase();
 }
 
 // Initialize on load
