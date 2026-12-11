@@ -169,6 +169,9 @@ class NES {
         this.mapper.battery = !!(flags6 & 0x02);
         // Optional per-instruction hook for mappers with CPU-cycle IRQ counters
         this.mapperClock = typeof this.mapper.cpuClock === 'function';
+        // Optional expansion audio (VRC6, Sunsoft 5B): the APU adds mapper.audioOutput() to its mix
+        this.apu.expAudio = typeof this.mapper.audioOutput === 'function' ? this.mapper : null;
+        this.apu.expLast = 0;
         // Optional PPU A12 hook (MMC3 IRQ counter)
         this.ppu.setA12Hook(typeof this.mapper.a12Rise === 'function' ? this.mapper : null);
         const name = opts && opts.name;
