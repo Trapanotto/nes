@@ -1709,6 +1709,267 @@ class Mapper19 extends Mapper {
 }
 
 // ----------------------------------------------------------------------------
+// VRC7 audio: 6 channels of 2-operator FM, the YM2413 (OPLL) subset described
+// on the NESdev wiki page "VRC7 audio".  $9010 selects a register, $9030 writes
+// it:  $00-$07 custom patch (instrument 0): $00/$01 mod/car TVSK MMMM (tremolo,
+// vibrato, sustained envelope, key rate scaling, multiplier), $02 mod KSL(2)
+// TL(6), $03 car KSL(2) - car half-sine, mod half-sine, feedback(3), $04/$05
+// AR DR, $06/$07 SL RR;  $10+c F-number bits 0-7, $20+c --ST OOOH (channel
+// sustain, key, octave, F-number bit 8), $30+c instrument(4) volume(4).
+// Instruments 1-15 are the fixed VRC7 patches from the wiki.  The chip makes
+// one output sample per 72 clocks of its 3.58 MHz oscillator = 49716 Hz, i.e.
+// one sample every 36 CPU cycles (NTSC; the oscillator is 2x the NTSC CPU
+// clock, the 36 is kept on PAL).  Carrier pitch: f = 49716 * F * mul /
+// 2^(19 - octave), multiplier table 1/2,1..10,10,12,12,15,15.
+// This core (written for this emulator, compact, not cycle exact):
+//  - phase generator: 19-bit phase per operator, increment F * 2^octave * mul;
+//    10-bit sine index = phase >> 9; vibrato multiplies the increment
+//    (8-step triangle, 1024 samples per step = 6.07 Hz, +-13.75 cents).
+//  - operators: OPL-style log-sin (256-entry quarter wave) and exp tables;
+//    attenuation in 0.375 dB envelope units (TL 0.75 dB, volume 3 dB, sustain
+//    level 3 dB, KSL 0/1.5/3/6 dB per octave from the OPL KSL table, tremolo
+//    0..13 units = 4.875 dB triangle at 3.7 Hz); half-sine waveform option.
+//  - modulation: modulator output (+-4096 full scale) is added to the
+//    carrier's 10-bit phase index (8 pi at full scale); feedback adds
+//    (out[n-1] + out[n-2]) >> (9 - FB), i.e. the wiki's 0..4 pi table.
+//  - envelope: attack (exponential) / decay / sustain / release, rate =
+//    4 * R + key scaling (KSR: octave*2 + F bit 8, else octave/2), R = 0 halts
+//    the stage, rates >= 60 attack instantly; per sample the attenuation moves
+//    by (4 + (rate & 3)) * 2^(rate >> 2) / 32768 units (OPL rate structure in
+//    a continuous form, not the hardware's counter pattern).  Release rate:
+//    5 if the channel sustain bit is set, else RR for sustained patches,
+//    else 7; non-sustained patches keep decaying at RR after reaching SL.
+//    Key-on restarts the phase and attacks from silence; key-off releases the
+//    carrier and (unless its envelope type is "sustained") the modulator.
+//  - ignored: rhythm mode / test register ($0E/$0F), the write delays.
+// $E000 bit 6 (handled by Mapper85): silences the audio, clears its
+// registers and the tremolo LFO (the vibrato LFO keeps its phase); register
+// writes are ignored while it is set.
+// Mixing level (not documented on the wiki; chosen here): a full-scale single
+// channel sine (+-4096) is +-1 APU square level, i.e. twice the peak-to-peak
+// of the loudest APU square.
+// ----------------------------------------------------------------------------
+const VRC7_PATCHES = [
+    null,
+    [0x03, 0x21, 0x05, 0x06, 0xE8, 0x81, 0x42, 0x27],   // 1 Buzzy Bell
+    [0x13, 0x41, 0x14, 0x0D, 0xD8, 0xF6, 0x23, 0x12],   // 2 Guitar
+    [0x11, 0x11, 0x08, 0x08, 0xFA, 0xB2, 0x20, 0x12],   // 3 Wurly
+    [0x31, 0x61, 0x0C, 0x07, 0xA8, 0x64, 0x61, 0x27],   // 4 Flute
+    [0x32, 0x21, 0x1E, 0x06, 0xE1, 0x76, 0x01, 0x28],   // 5 Clarinet
+    [0x02, 0x01, 0x06, 0x00, 0xA3, 0xE2, 0xF4, 0xF4],   // 6 Synth
+    [0x21, 0x61, 0x1D, 0x07, 0x82, 0x81, 0x11, 0x07],   // 7 Trumpet
+    [0x23, 0x21, 0x22, 0x17, 0xA2, 0x72, 0x01, 0x17],   // 8 Organ
+    [0x35, 0x11, 0x25, 0x00, 0x40, 0x73, 0x72, 0x01],   // 9 Bells
+    [0xB5, 0x01, 0x0F, 0x0F, 0xA8, 0xA5, 0x51, 0x02],   // A Vibes
+    [0x17, 0xC1, 0x24, 0x07, 0xF8, 0xF8, 0x22, 0x12],   // B Vibraphone
+    [0x71, 0x23, 0x11, 0x06, 0x65, 0x74, 0x18, 0x16],   // C Tutti
+    [0x01, 0x02, 0xD3, 0x05, 0xC9, 0x95, 0x03, 0x02],   // D Fretless
+    [0x61, 0x63, 0x0C, 0x00, 0x94, 0xC0, 0x33, 0xF6],   // E Synth Bass
+    [0x21, 0x72, 0x0D, 0x00, 0xC1, 0xD5, 0x56, 0x06]    // F Sweep
+];
+const OPLL_MUL2 = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30];   // 2 x multiplier
+const OPLL_KSL = [0, 9, 12, 13.875, 15, 16.125, 16.875, 17.625, 18, 18.75, 19.125, 19.5, 19.875, 20.25, 20.625, 21]; // dB, octave 7, 3 dB/oct
+const OPLL_KSL_SCALE = [0, 0.5, 1, 2];
+const OPLL_LOGSIN = new Uint16Array(256);
+const OPLL_EXP = new Uint16Array(256);
+const OPLL_RATE = new Float64Array(64);
+for (let i = 0; i < 256; i++) {
+    OPLL_LOGSIN[i] = Math.round(-Math.log2(Math.sin((i + 0.5) * Math.PI / 512)) * 256);   // 1/256 octave units
+    OPLL_EXP[i] = Math.round(4096 * Math.pow(2, -i / 256));
+}
+for (let r = 4; r < 64; r++) OPLL_RATE[r] = (4 + (r & 3)) * Math.pow(2, r >> 2) / 32768;
+const OPLL_PM = [0, 1, 2, 1, 0, -1, -2, -1];
+const OPLL_PM_UNIT = (Math.pow(2, 13.75 / 1200) - 1) / 2;
+const VRC7_UNIT = APU_SQUARE_LEVEL / 4096;
+const EG_ATTACK = 0, EG_DECAY = 1, EG_SUSTAIN = 2, EG_RELEASE = 3, EG_OFF = 4;
+
+class Vrc7Audio {
+    constructor() {
+        this.regs = new Uint8Array(0x40);
+        // per operator (2*channel = modulator, 2*channel+1 = carrier)
+        this.phase = new Float64Array(12);
+        this.env = new Float64Array(12);
+        this.stage = new Uint8Array(12);
+        // derived from the registers (refresh)
+        this.inc = new Float64Array(12);
+        this.base = new Int32Array(12);        // TL / volume + KSL attenuation (envelope units)
+        this.ar = new Uint8Array(12); this.dr = new Uint8Array(12); this.rr = new Uint8Array(12);
+        this.rel = new Uint8Array(12);         // effective release rate
+        this.sl = new Uint8Array(12);
+        this.flags = new Uint8Array(12);       // 1 tremolo, 2 vibrato, 4 sustained EG, 8 half-sine
+        this.fbShift = new Uint8Array(6);
+        this.fb1 = new Int32Array(6); this.fb2 = new Int32Array(6);
+        this.pmCnt = 0;
+        this.reset();
+    }
+
+    // Power-on / $E000 bit 6: registers, operators and the tremolo LFO cleared.
+    reset() {
+        this.regs.fill(0);
+        this.sel = 0;
+        this.phase.fill(0); this.env.fill(127); this.stage.fill(EG_OFF);
+        this.fb1.fill(0); this.fb2.fill(0);
+        this.amCnt = 0;
+        this.div = 36;
+        this.level = 0;
+        for (let c = 0; c < 6; c++) this.refresh(c);
+    }
+
+    refresh(c) {
+        const g = this.regs;
+        const inst = g[0x30 + c] >> 4;
+        const p = inst ? VRC7_PATCHES[inst] : g;
+        const fnum = g[0x10 + c] | ((g[0x20 + c] & 1) << 8);
+        const block = (g[0x20 + c] >> 1) & 7;
+        const sus = (g[0x20 + c] & 0x20) !== 0;
+        this.fbShift[c] = (p[3] & 7) ? 9 - (p[3] & 7) : 0;
+        const kslDb = Math.max(0, OPLL_KSL[fnum >> 5] - 3 * (7 - block));
+        for (let k = 0; k < 2; k++) {
+            const o = 2 * c + k, b0 = p[k];
+            this.inc[o] = (fnum << block) * OPLL_MUL2[b0 & 15] / 2;
+            const rks = (b0 & 0x10) ? (block << 1) | (fnum >> 8) : block >> 1;
+            const eff = R => R ? Math.min(63, R * 4 + rks) : 0;
+            this.ar[o] = eff(p[4 + k] >> 4);
+            this.dr[o] = eff(p[4 + k] & 15);
+            this.rr[o] = eff(p[6 + k] & 15);
+            this.sl[o] = (p[6 + k] >> 4) * 8;
+            const sustained = (b0 & 0x20) !== 0;
+            this.rel[o] = eff(sus ? 5 : sustained ? (p[6 + k] & 15) : 7);
+            this.flags[o] = (b0 & 0x80 ? 1 : 0) | (b0 & 0x40 ? 2 : 0) | (sustained ? 4 : 0) |
+                ((k === 0 ? p[3] & 0x08 : p[3] & 0x10) ? 8 : 0);
+            const kslSel = k === 0 ? p[2] >> 6 : p[3] >> 6;
+            const ksl = Math.floor(kslDb * OPLL_KSL_SCALE[kslSel] / 0.375);
+            this.base[o] = (k === 0 ? (p[2] & 63) * 2 : (g[0x30 + c] & 15) * 8) + ksl;
+        }
+    }
+
+    write(val) {
+        const r = this.sel;
+        if (r < 8) {
+            this.regs[r] = val;
+            for (let c = 0; c < 6; c++) if ((this.regs[0x30 + c] >> 4) === 0) this.refresh(c);
+            return;
+        }
+        const c = r & 15;
+        if (c > 5 || r < 0x10 || r > 0x35) return;     // only channels 0-5; rhythm/test registers ignored
+        const old = this.regs[r];
+        this.regs[r] = val;
+        this.refresh(c);
+        if ((r & 0xF0) === 0x20 && ((old ^ val) & 0x10)) {
+            if (val & 0x10) this.keyOn(c); else this.keyOff(c);
+        }
+    }
+
+    keyOn(c) {
+        for (let o = 2 * c; o < 2 * c + 2; o++) { this.stage[o] = EG_ATTACK; this.env[o] = 127; this.phase[o] = 0; }
+        this.fb1[c] = 0; this.fb2[c] = 0;
+    }
+
+    keyOff(c) {
+        const m = 2 * c, car = m + 1;
+        if (this.stage[car] !== EG_OFF) this.stage[car] = EG_RELEASE;
+        if (!(this.flags[m] & 4) && this.stage[m] !== EG_OFF) this.stage[m] = EG_RELEASE;
+    }
+
+    envStep(o) {
+        let e = this.env[o];
+        switch (this.stage[o]) {
+            case EG_ATTACK: {
+                const r = this.ar[o];
+                if (r >= 60) e = 0;
+                else if (r) e -= (e + 1) * OPLL_RATE[r] / 8;
+                if (e <= 0) { e = 0; this.stage[o] = EG_DECAY; }
+                break;
+            }
+            case EG_DECAY:
+                e += OPLL_RATE[this.dr[o]];
+                if (e >= this.sl[o]) { e = this.sl[o]; this.stage[o] = EG_SUSTAIN; }
+                break;
+            case EG_SUSTAIN:
+                if (!(this.flags[o] & 4)) e += OPLL_RATE[this.rr[o]];
+                break;
+            case EG_RELEASE:
+                e += OPLL_RATE[this.rel[o]];
+                break;
+            default:
+                return;
+        }
+        if (e >= 127) { e = 127; if (this.stage[o] !== EG_DECAY) this.stage[o] = EG_OFF; }
+        this.env[o] = e;
+    }
+
+    opOut(o, idx, am) {
+        if (this.stage[o] === EG_OFF) return 0;
+        const f = this.flags[o];
+        let att = (this.env[o] | 0) + this.base[o] + ((f & 1) ? am : 0);
+        if (att > 127) att = 127;
+        const i = idx & 1023;
+        if ((i & 512) && (f & 8)) return 0;
+        const q = (i & 256) ? 255 - (i & 255) : i & 255;
+        const x = OPLL_LOGSIN[q] + (att << 4);
+        const v = OPLL_EXP[x & 255] >> (x >> 8);
+        return (i & 512) ? -v : v;
+    }
+
+    sample() {
+        this.amCnt = this.amCnt >= 13439 ? 0 : this.amCnt + 1;
+        const amStep = this.amCnt >> 6;                              // 0..209, 64 samples per step (3.7 Hz)
+        const am = (amStep < 105 ? amStep : 209 - amStep) >> 3;       // 0..13
+        this.pmCnt = (this.pmCnt + 1) & 8191;
+        const pm = 1 + OPLL_PM[this.pmCnt >> 10] * OPLL_PM_UNIT;
+        let sum = 0;
+        for (let c = 0; c < 6; c++) {
+            const m = 2 * c, car = m + 1;
+            if (this.stage[m] === EG_OFF && this.stage[car] === EG_OFF) continue;
+            this.envStep(m); this.envStep(car);
+            let pm1 = this.phase[m] + ((this.flags[m] & 2) ? this.inc[m] * pm : this.inc[m]);
+            if (pm1 >= 524288) pm1 -= 524288 * Math.floor(pm1 / 524288);
+            this.phase[m] = pm1;
+            let pc = this.phase[car] + ((this.flags[car] & 2) ? this.inc[car] * pm : this.inc[car]);
+            if (pc >= 524288) pc -= 524288 * Math.floor(pc / 524288);
+            this.phase[car] = pc;
+            const sh = this.fbShift[c];
+            const fb = sh ? (this.fb1[c] + this.fb2[c]) >> sh : 0;
+            const mo = this.opOut(m, (pm1 >> 9) + fb, am);
+            this.fb2[c] = this.fb1[c]; this.fb1[c] = mo;
+            sum += this.opOut(car, (pc >> 9) + mo, am);
+        }
+        this.level = sum * VRC7_UNIT;
+    }
+
+    clock(n) {
+        let d = this.div - n;
+        while (d <= 0) { this.sample(); d += 36; }
+        this.div = d;
+    }
+
+    save() {
+        return { regs: Array.from(this.regs), sel: this.sel, phase: Array.from(this.phase), env: Array.from(this.env),
+            stage: Array.from(this.stage), fb1: Array.from(this.fb1), fb2: Array.from(this.fb2),
+            amCnt: this.amCnt, pmCnt: this.pmCnt, div: this.div, level: this.level };
+    }
+
+    load(s) {
+        this.reset();
+        if (!s) return;
+        for (let i = 0; i < 0x40; i++) this.regs[i] = (s.regs && s.regs[i]) & 0xFF;
+        this.sel = s.sel & 0xFF;
+        for (let o = 0; o < 12; o++) {
+            this.phase[o] = Math.min(524287, Math.max(0, +(s.phase && s.phase[o]) || 0));
+            const e = +(s.env && s.env[o]);
+            this.env[o] = e >= 0 && e <= 127 ? e : 127;
+            const st = s.stage && s.stage[o];
+            this.stage[o] = st >= 0 && st <= EG_OFF ? st : EG_OFF;
+        }
+        for (let c = 0; c < 6; c++) { this.fb1[c] = (s.fb1 && s.fb1[c]) | 0; this.fb2[c] = (s.fb2 && s.fb2[c]) | 0; this.refresh(c); }
+        this.amCnt = (s.amCnt >= 0 && s.amCnt < 13440) ? s.amCnt | 0 : 0;
+        this.pmCnt = (s.pmCnt | 0) & 8191;
+        this.div = (s.div >= 1 && s.div <= 36) ? s.div | 0 : 36;
+        this.level = +s.level || 0;
+    }
+}
+
+// ----------------------------------------------------------------------------
 // Mapper 85 - Konami VRC7 (NESdev wiki "VRC7", "VRC IRQ").  Registers (the
 // second register of each pair is selected by A4 on VRC7a / submapper 2 and by
 // A3 on VRC7b / submapper 1; submapper 0 accepts either line, i.e. A3 | A4):
@@ -1730,6 +1991,7 @@ class Mapper85 extends Mapper {
         this.chrReg = new Uint8Array(8);
         this.ctrl = 0;
         this.irq = new VrcIrq(this);
+        this.audio = new Vrc7Audio();
     }
 
     reset() {
@@ -1738,6 +2000,7 @@ class Mapper85 extends Mapper {
         this.prgRamEnabled = false;
         this.irq.reset();
         this.irq.setLine(false);
+        this.audio.reset();
     }
 
     updateBanks() {
@@ -1750,6 +2013,11 @@ class Mapper85 extends Mapper {
         this.ctrl = val;
         if (!this.fourScreen) this.mirroring = [1, 0, 2, 3][val & 3];
         this.prgRamEnabled = (val & 0x80) !== 0;
+        if (val & 0x40) {                         // audio silence + reset (held while set)
+            const pm = this.audio.pmCnt;
+            this.audio.reset();
+            this.audio.pmCnt = pm;                // the vibrato LFO is not reset (wiki)
+        }
     }
 
     writeRegister(addr, val) {
@@ -1768,12 +2036,19 @@ class Mapper85 extends Mapper {
         }
     }
 
-    writeAudio(addr, val) {}
+    writeAudio(addr, val) {
+        if (this.ctrl & 0x40) return;             // ignored while silenced
+        if (addr & 0x20) this.audio.write(val); else this.audio.sel = val;
+    }
 
-    cpuClock(cycles) { this.irq.clock(cycles); }
+    audioClock(n) { if (!(this.ctrl & 0x40)) this.audio.clock(n); }
+    audioOutput() { return this.audio.level; }
+
+    cpuClock(cycles) { this.irq.clock(cycles); this.audioClock(cycles); }
 
     saveRegs() {
-        return { prgReg: Array.from(this.prgReg), chrReg: Array.from(this.chrReg), ctrl: this.ctrl, irq: this.irq.save() };
+        return { prgReg: Array.from(this.prgReg), chrReg: Array.from(this.chrReg), ctrl: this.ctrl, irq: this.irq.save(),
+            audio: this.audio.save() };
     }
 
     loadRegs(r) {
@@ -1782,6 +2057,8 @@ class Mapper85 extends Mapper {
         this.ctrl = r.ctrl & 0xFF;                // mirroring itself is restored by loadBase
         this.prgRamEnabled = (this.ctrl & 0x80) !== 0;
         this.irq.load(r.irq);
+        this.audio.load(r.audio);
+        if (this.ctrl & 0x40) this.audio.level = 0;
     }
 }
 

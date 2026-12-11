@@ -530,9 +530,217 @@ function vrc7SaveState() {
     h2.loadState(JSON.parse(JSON.stringify(h.saveState()))); eq(h2.mirroring, 0, 'VRC7 header mirroring survives state');
 }
 
+// ---- VRC7 audio ----
+const OPLL_HZ = 49716;                          // 3579545 / 72; one sample per 36 CPU cycles
+function opll(m, reg, val) { m.cpuWrite(0x9010, reg); m.cpuWrite(0x9030, val); }
+// custom patch: modulator silent (TL 63, AR 0 -> never leaves full attenuation), carrier sine with multiplier `mul`
+function pureCustom(m, mul, opts) {
+    opts = opts || {};
+    opll(m, 0x00, 0x20);                       // mod: sustained, mul 1/2
+    opll(m, 0x01, 0x20 | (mul & 15));          // car: sustained EG, multiplier
+    opll(m, 0x02, 0x3F);                       // mod TL 63
+    opll(m, 0x03, opts.halfSine ? 0x10 : 0x00);
+    opll(m, 0x04, 0x00);                       // mod AR 0
+    opll(m, 0x05, 0xF0);                       // car AR 15, DR 0
+    opll(m, 0x06, 0x00);
+    opll(m, 0x07, (opts.sl || 0) << 4 | (opts.rr === undefined ? 15 : opts.rr));
+}
+function keyOn(m, ch, fnum, block, inst, vol, sus) {
+    opll(m, 0x10 + ch, fnum & 0xFF);
+    opll(m, 0x30 + ch, (inst << 4) | vol);
+    opll(m, 0x20 + ch, (sus ? 0x20 : 0) | 0x10 | (block << 1) | (fnum >> 8));
+}
+// one value per OPLL sample (36 CPU cycles)
+function render(m, samples) {
+    const out = new Float64Array(samples);
+    for (let i = 0; i < samples; i++) { m.cpuClock(36); out[i] = m.audioOutput(); }
+    return out;
+}
+// fundamental frequency (Hz) from interpolated rising zero crossings of the DC-free signal
+function fundamental(x) {
+    let mean = 0; for (const v of x) mean += v; mean /= x.length;
+    let first = -1, last = -1, n = 0;
+    for (let i = 1; i < x.length; i++) {
+        const a = x[i - 1] - mean, b = x[i] - mean;
+        if (a < 0 && b >= 0) {
+            const t = i - 1 + a / (a - b);
+            if (first < 0) first = t; last = t; n++;
+        }
+    }
+    return n > 1 ? OPLL_HZ * (n - 1) / (last - first) : -1;
+}
+const peak = x => { let p = 0; for (const v of x) p = Math.max(p, Math.abs(v)); return p; };
+
+function vrc7Pitch() {
+    const t = make('Mapper85', 128, 128, 2), m = t.m;
+    pureCustom(m, 1);
+    for (const [fnum, block] of [[0x16B, 4], [0x100, 3], [0x1FF, 5], [0x0AC, 2], [0x123, 6], [0x181, 1]]) {
+        keyOn(m, 0, fnum, block, 0, 0);
+        const exp = OPLL_HZ * fnum / Math.pow(2, 19 - block);
+        const x = render(m, Math.max(20000, Math.round(OPLL_HZ / exp * 60)));
+        near(fundamental(x.subarray(500)), exp, 0.01, `VRC7 pitch F=${fnum} oct=${block}`);
+        opll(m, 0x20, 0);
+    }
+    // multiplier table: 1/2, 1, 2, ... 10, 10, 12, 12, 15, 15
+    const MUL = [0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 12, 12, 15, 15];
+    for (const mul of [0, 2, 7, 10, 11, 12, 15]) {
+        pureCustom(m, mul);
+        keyOn(m, 1, 0x100, 2, 0, 0);
+        const exp = OPLL_HZ * 0x100 * MUL[mul] / Math.pow(2, 17);
+        near(fundamental(render(m, 30000).subarray(500)), exp, 0.01, `VRC7 multiplier ${mul}`);
+        opll(m, 0x21, 0);
+        render(m, 200);
+    }
+    // a built-in patch (Flute: carrier multiplier 1) still plays at the F-number pitch
+    keyOn(m, 2, 0x16B, 4, 4, 0);
+    near(fundamental(render(m, 40000).subarray(4000)), OPLL_HZ * 0x16B / Math.pow(2, 15), 0.01, 'VRC7 Flute pitch');
+    opll(m, 0x22, 0);
+    // all six channels respond, two channels sum
+    for (let ch = 0; ch < 6; ch++) {
+        const u = make('Mapper85', 128, 128, 0);
+        pureCustom(u.m, 1);
+        keyOn(u.m, ch, 0x100, 4, 0, 0);
+        near(fundamental(render(u.m, 20000).subarray(500)), OPLL_HZ * 0x100 / Math.pow(2, 15), 0.01, `VRC7 channel ${ch}`);
+    }
+    // sample rate: the output changes at most once per 36 CPU cycles
+    const u = make('Mapper85', 128, 128, 0); pureCustom(u.m, 1); keyOn(u.m, 0, 0x1FF, 7, 0, 0);
+    let changes = 0, prev = u.m.audioOutput();
+    for (let i = 0; i < 36 * 500; i++) { u.m.cpuClock(1); const v = u.m.audioOutput(); if (v !== prev) changes++; prev = v; }
+    ok(changes <= 500 && changes >= 400, `VRC7 one sample per 36 CPU cycles (${changes} changes in 500 samples)`);
+}
+
+function vrc7Envelope() {
+    let t = make('Mapper85', 128, 128, 0), m = t.m;
+    pureCustom(m, 1, { rr: 4 });
+    keyOn(m, 0, 0x100, 4, 0, 0);
+    render(m, 2000);
+    const held = [peak(render(m, 2000)), peak(render(m, 2000))];
+    ok(held[0] > 0, 'VRC7 note sounds');
+    near(held[1], held[0], 0.02, 'VRC7 sustained envelope holds while keyed');
+    // volume: 4 steps of 3 dB = 12 dB -> amplitude ratio 10^(-12/20)
+    keyOn(m, 0, 0x100, 4, 0, 4);
+    render(m, 2000);
+    near(peak(render(m, 2000)) / held[0], Math.pow(10, -12 / 20), 0.03, 'VRC7 volume 4 = -12 dB');
+    // key off: carrier releases at RR 4 -> decays monotonically to silence
+    keyOn(m, 0, 0x100, 4, 0, 0); render(m, 2000);
+    opll(m, 0x20, (4 << 1) | 1);               // key bit cleared, same octave / F-number
+    const win = [];
+    for (let k = 0; k < 12; k++) win.push(peak(render(m, 4000)));
+    let mono = true;
+    for (let k = 1; k < win.length; k++) if (!(win[k] < win[k - 1] || win[k] === 0)) mono = false;
+    ok(mono, `VRC7 key-off decays monotonically (${win.map(v => v.toFixed(4)).join(' ')})`);
+    ok(win[1] < held[0] * 0.9, 'VRC7 decay started');
+    let silentAt = -1;
+    for (let k = 0; k < 400 && silentAt < 0; k++) if (peak(render(m, 4000)) === 0) silentAt = k;
+    ok(silentAt >= 0, 'VRC7 released note reaches silence');
+    // faster release rate = faster decay; channel sustain bit forces release rate 5 (slower than RR 15)
+    const decayAfter = (rr, sus) => {
+        const u = make('Mapper85', 128, 128, 0);
+        pureCustom(u.m, 1, { rr });
+        keyOn(u.m, 0, 0x100, 4, 0, 0, sus); render(u.m, 2000);
+        const before = peak(render(u.m, 1000));
+        opll(u.m, 0x20, (sus ? 0x20 : 0) | (4 << 1) | 1);
+        render(u.m, 300);
+        return peak(render(u.m, 300)) / before;
+    };
+    ok(decayAfter(15, false) < decayAfter(8, false), 'VRC7 RR 15 decays faster than RR 8');
+    ok(decayAfter(8, false) < decayAfter(4, false), 'VRC7 RR 8 decays faster than RR 4');
+    ok(decayAfter(15, true) > decayAfter(15, false), 'VRC7 channel sustain (rate 5) decays slower than RR 15');
+    near(decayAfter(15, true), decayAfter(5, false), 0.05, 'VRC7 channel sustain = release rate 5');
+    // non-sustained (percussive) patch keeps decaying while the key is held
+    t = make('Mapper85', 128, 128, 0); m = t.m;
+    pureCustom(m, 1, { rr: 6 }); opll(m, 0x01, 0x01);   // carrier EG type percussive
+    keyOn(m, 0, 0x100, 4, 0, 0); render(m, 500);
+    const p1 = peak(render(m, 2000)); render(m, 6000); const p2 = peak(render(m, 2000));
+    ok(p2 < p1 * 0.8, 'VRC7 percussive envelope decays while keyed');
+    // decay to sustain level: SL 4 = 12 dB below the attack peak (DR 15 reaches it quickly)
+    t = make('Mapper85', 128, 128, 0); m = t.m;
+    pureCustom(m, 1, { sl: 4 }); opll(m, 0x05, 0xFF);
+    keyOn(m, 0, 0x100, 4, 0, 0); render(m, 3000);
+    near(peak(render(m, 2000)) / held[0], Math.pow(10, -12 / 20), 0.03, 'VRC7 sustain level 4 = -12 dB');
+    // half-sine carrier: no negative half
+    t = make('Mapper85', 128, 128, 0); m = t.m;
+    pureCustom(m, 1, { halfSine: true }); keyOn(m, 0, 0x100, 4, 0, 0);
+    const hs = render(m, 4000).subarray(100);
+    ok(Math.min(...hs) >= 0 && Math.max(...hs) > 0, 'VRC7 half-sine carrier');
+}
+
+function vrc7Silence() {
+    const t = make('Mapper85', 128, 128, 0), m = t.m;
+    pureCustom(m, 1); keyOn(m, 0, 0x100, 4, 0, 0);
+    render(m, 1000); ok(peak(render(m, 500)) > 0, 'VRC7 playing');
+    m.cpuWrite(0xE000, 0x40);
+    eq(m.audioOutput(), 0, 'VRC7 $E000 bit 6 silences at once');
+    eq(peak(render(m, 1000)), 0, 'VRC7 stays silent');
+    keyOn(m, 0, 0x100, 4, 0, 0);
+    m.cpuWrite(0xE000, 0x00);
+    eq(peak(render(m, 1000)), 0, 'VRC7 writes while silenced are ignored, registers were cleared');
+    pureCustom(m, 1); keyOn(m, 0, 0x100, 4, 0, 0);
+    ok(peak(render(m, 1000)) > 0, 'VRC7 plays again after the reset bit is cleared');
+    // bit 6 does not affect banking/mirroring/PRG RAM
+    m.cpuWrite(0xE000, 0xC1); eq(m.mirroring, 0, 'VRC7 $E000 bit 6 with mirroring'); m.cpuWrite(0x6000, 0x31); eq(m.cpuRead(0x6000), 0x31, 'VRC7 $E000 bit 6 with PRG RAM');
+}
+
+function vrc7AudioState() {
+    const t = make('Mapper85', 128, 128, 0), m = t.m;
+    pureCustom(m, 3, { rr: 5 }); opll(m, 0x00, 0xE1); opll(m, 0x02, 0x10); opll(m, 0x03, 0x05); opll(m, 0x04, 0xF2);
+    keyOn(m, 0, 0x16B, 4, 0, 2);
+    keyOn(m, 1, 0x101, 3, 4, 0);                 // Flute (vibrato on carrier)
+    keyOn(m, 2, 0x0F0, 5, 12, 1, true);
+    render(m, 3333);
+    opll(m, 0x21, 0x06);                          // channel 1 released mid-state
+    m.cpuClock(17);                               // between two samples
+    const st = JSON.parse(JSON.stringify(m.saveState()));
+    const u = make('Mapper85', 128, 128, 0);
+    ok(u.m.loadState(st), 'VRC7 audio state loads');
+    eq(u.m.audioOutput(), m.audioOutput(), 'VRC7 output level restored');
+    const a = render(m, 20000), b = render(u.m, 20000);
+    let same = true;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { same = false; break; }
+    ok(same, 'VRC7 audio continues sample-identically after a savestate round trip');
+    ok(peak(a) > 0, 'VRC7 state test is audible');
+    // states without audio (from before VRC7 audio) still load: silent audio
+    const old = JSON.parse(JSON.stringify(st)); delete old.regs.audio;
+    const v = make('Mapper85', 128, 128, 0); ok(v.m.loadState(old), 'VRC7 state without audio loads');
+    eq(peak(render(v.m, 1000)), 0, 'VRC7 state without audio is silent');
+}
+
+// Full core: header submapper reaches the mapper, audio is clocked by NES.stepFrame and mixed by the APU.
+function vrc7FullCore() {
+    const code = loadJsSource();
+    const loop = prg => {
+        const last = prg.length - 8192;
+        prg[last] = 0x4C; prg[last + 1] = 0x00; prg[last + 2] = 0xE0;
+        prg[prg.length - 4] = 0x00; prg[prg.length - 3] = 0xE0;
+    };
+    for (const sub of [0, 1, 2]) {
+        const nes = newNES(code);
+        const info = nes.loadROM(buildRom(85, 128, 128, sub, () => {}, loop).buffer, { name: 'vrc7test.nes' });
+        eq(info.mapper, 85, 'VRC7 rom mapper 85');
+        eq(nes.mapper.submapper, sub, `VRC7 NES 2.0 submapper ${sub} passed to the mapper`);
+        eq(nes.apu.expAudio, nes.mapper, 'VRC7 expansion audio hooked into the APU');
+    }
+    const nes = newNES(code);
+    nes.loadROM(buildRom(85, 128, 128, 0, () => {}, loop).buffer, { name: 'vrc7test.nes' });
+    const w = (a, v) => { nes.cpu.cycles += 4; nes.cpuWrite(a, v); };
+    const o = (r, v) => { w(0x9010, r); w(0x9030, v); };
+    o(0x30, 0x40); o(0x10, 0x6B); o(0x20, 0x19);              // Flute, F=$16B, octave 4, key on
+    let peakLevel = 0;
+    for (let f = 0; f < 10; f++) { nes.stepFrame(); peakLevel = Math.max(peakLevel, Math.abs(nes.mapper.audioOutput())); }
+    ok(peakLevel > 0.01, `VRC7 audio runs through NES.stepFrame (peak ${peakLevel.toFixed(4)})`);
+    eq(nes.apu.expLast, nes.mapper.audioOutput(), 'APU tracks the VRC7 level');
+    const n2 = newNES(code);
+    n2.loadROM(buildRom(19, 128, 128, 4, () => {}, loop).buffer, { name: 'n163test.nes' });
+    eq(n2.mapper.submapper, 4, 'N163 submapper passed'); eq(n2.apu.expAudio, n2.mapper, 'N163 expansion audio hooked into the APU');
+    eq(n2.mapperReadLow, true, 'N163 $4020-$5FFF read hook enabled');
+    n2.cpuWrite(0xF800, 0x80); n2.cpuWrite(0x4800, 0x5A); n2.cpuWrite(0xF800, 0x00);
+    n2.cpu.cycles += 4; eq(n2.cpuRead(0x4800), 0x5A, 'N163 $4800 readable through the CPU bus');
+    eq(n2.cpuRead(0x4400), n2.cpu.bus, 'N163 $4400 open bus');
+}
+
 // ============================ run ===========================================
 const tests = [n163Banking, n163PrgRam, n163Irq, n163RamPort, n163Sound, n163SaveState, n163Ppu,
-    vrc7Banking, vrc7Irq, vrc7SaveState];
+    vrc7Banking, vrc7Irq, vrc7SaveState, vrc7Pitch, vrc7Envelope, vrc7Silence, vrc7AudioState, vrc7FullCore];
 for (const f of tests) {
     try { f(); } catch (e) { failures++; console.log(`FAIL ${f.name} threw: ${e.stack}`); }
 }
