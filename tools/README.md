@@ -23,3 +23,14 @@ changes (bug fixes) require re-recording.
 
 Other tools: `node tools/mapper-selftest.js` (mapper spec + differential test against `mappers.orig.js`),
 `node tools/ui-selftest.js` (front-end logic with a fake core), `node tools/audio-dump.js --rom <file.nes> --out x.wav`.
+
+## Mapper self-test coverage for the added mappers (10, 21-26, 69)
+`node tools/mapper-selftest.js` also contains synthetic, spec-driven tests (fake ROMs with random bytes, expectations
+written out independently of the implementation) for MMC4 (10), VRC2/VRC4 (21/22/23/25, every address-line variant),
+VRC6 (24/26) and Sunsoft FME-7 (69): PRG/CHR mapping per register and mode, mirroring, PRG RAM, non-power-of-two bank
+counts, IRQ timing in exact CPU cycles (VRC cycle mode `256-latch`, scanline mode `ceil(341*(256-latch)/3)`, FME-7 `N+1`),
+acknowledge/enable semantics, and savestate round trips / foreign-state rejection.
+Mapper 22 can additionally be checked with the public test ROM (not in the repo):
+`node tools/headless.js --rom-dir <test-roms/suite/m22chrbankingtest> --dump-frame 200 --out <dir> --fb-format abgr`
+shows the CHR bank number currently mapped at $0400 (frame 200 -> 012, frame 600 -> 037, i.e. the VRC2a `>> 1`).
+Known gaps: VRC6 / Sunsoft 5B expansion audio, VRC6 CHR modes 1-3, VRC2 1-bit $6000 latch (plain RAM instead), MMC5.

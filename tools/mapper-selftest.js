@@ -10,7 +10,8 @@ const path = require('path');
 const vm = require('vm');
 
 const NAMES = ['Mapper', 'Mapper1', 'Mapper2', 'Mapper3', 'Mapper4', 'Mapper7', 'Mapper9', 'Mapper66', 'Mapper71',
-    'Mapper11', 'Mapper34', 'Mapper87', 'Mapper206'];
+    'Mapper11', 'Mapper34', 'Mapper87', 'Mapper206',
+    'Mapper10', 'Mapper21', 'Mapper22', 'Mapper23', 'Mapper24', 'Mapper25', 'Mapper26', 'Mapper69'];
 
 function loadClasses(file) {
     const ctx = vm.createContext({ IRQ_MAPPER: 4, console });
@@ -326,11 +327,372 @@ function testExtras() {
     t.m.scanlineClock(); eq(t.nes.cpu.irqLine, 0, 'DxROM no irq');
 }
 
+// ======================= MMC4 / VRC2/4 / VRC6 / FME-7 =======================
+const irqOn = t => (t.nes.cpu.irqLine & 4) !== 0;
+// number of CPU cycles (single-cycle cpuClock calls) until the IRQ line asserts
+function cyclesToIrq(t, limit) {
+    for (let i = 1; i <= limit; i++) { t.m.cpuClock(1); if (irqOn(t)) return i; }
+    return -1;
+}
+const MIRR = { V: 1, H: 0, LOW: 2, UP: 3 };
+
+function testMMC4() {
+    const t = make(NEW, 'Mapper10', 128, 128, 1); // 8 x 16K PRG, 32 x 4K CHR
+    const m = t.m, w = (a, v) => m.cpuWrite(a, v);
+    eq(m.id, 10, 'MMC4 id');
+    checkPrg(t, [0, 1, 14, 15], 'MMC4 power-on prg (16K bank 0 + last 16K)');
+    eq(m.mirroring, 1, 'MMC4 header mirroring');
+    w(0xA000, 3); checkPrg(t, [6, 7, 14, 15], 'MMC4 16K prg bank 3');
+    w(0xA000, 0xF5); checkPrg(t, [10, 11, 14, 15], 'MMC4 prg reg 4 bits (0xF5 -> 5)');
+    w(0xB000, 1); w(0xC000, 2); w(0xD000, 3); w(0xE000, 4);
+    // power-on latches: both $FE (undocumented; our choice)
+    checkChr(t, [8, 9, 10, 11, 16, 17, 18, 19], 'MMC4 power-on latches FE');
+    // left triggers: every address in $0FD8-$0FDF / $0FE8-$0FEF
+    for (let a = 0; a < 8; a++) {
+        t.m.ppuRead(0x0FD8 + a); checkChr(t, [4, 5, 6, 7, 16, 17, 18, 19], `MMC4 left FD via $0FD${8 + a}`);
+        t.m.ppuRead(0x0FE8 + a); checkChr(t, [8, 9, 10, 11, 16, 17, 18, 19], `MMC4 left FE via $0FE${8 + a}`);
+    }
+    for (const a of [0x0FD7, 0x0FE7, 0x0FE0, 0x0FF0, 0x0FD0]) { // outside the ranges
+        t.m.ppuRead(0x0FD8); t.m.ppuRead(a);
+        checkChr(t, [4, 5, 6, 7, 16, 17, 18, 19], `MMC4 $${a.toString(16)} is no trigger`);
+    }
+    t.m.ppuRead(0x0FE8);   // left latch back to FE
+    for (let a = 0; a < 8; a++) {
+        t.m.ppuRead(0x1FD8 + a); checkChr(t, [8, 9, 10, 11, 12, 13, 14, 15], `MMC4 right FD via $1FD${8 + a}`);
+        t.m.ppuRead(0x1FE8 + a); checkChr(t, [8, 9, 10, 11, 16, 17, 18, 19], `MMC4 right FE via $1FE${8 + a}`);
+    }
+    // the triggering fetch itself still uses the old bank
+    t.m.ppuRead(0x0FE8);
+    eq(m.ppuRead(0x0FD8), t.chr[2 * 4096 + 0xFD8], 'MMC4 trigger fetch uses old bank');
+    eq(m.ppuRead(0x0010), t.chr[1 * 4096 + 0x10], 'MMC4 after FD uses FD bank');
+    // mirroring
+    w(0xF000, 0); eq(m.mirroring, 1, 'MMC4 $F000=0 vertical'); w(0xF000, 1); eq(m.mirroring, 0, 'MMC4 $F000=1 horizontal');
+    w(0xFFFF, 2); eq(m.mirroring, 1, 'MMC4 only bit 0 of mirroring');
+    // PRG RAM (battery in Fire Emblem)
+    w(0x6000, 0x5A); w(0x7FFF, 0xA5);
+    eq(m.cpuRead(0x6000), 0x5A, 'MMC4 prgram'); eq(m.cpuRead(0x7FFF), 0xA5, 'MMC4 prgram end');
+    ok(m.prgRam.length === 8192, 'MMC4 prgRam 8K');
+    // non power-of-two PRG: 96K = 6 x 16K, last = 5, bank 7 -> 1
+    const n = make(NEW, 'Mapper10', 96, 64, 0);
+    n.m.cpuWrite(0xA000, 7); checkPrg(n, [2, 3, 10, 11], 'MMC4 non-pow2 prg wrap');
+    n.m.cpuWrite(0xB000, 0x1F); n.m.ppuRead(0x0FD8); // 16 x 4K chr: 31 % 16 = 15
+    checkChr(n, [60, 61, 62, 63, 0, 1, 2, 3], 'MMC4 non-pow2 chr wrap (31 % 16 = 15)');
+}
+
+// ---- VRC2 / VRC4 ----
+// CPU address bit positions feeding the chip's A0 / A1 (NESdev table), per variant
+const VRC24 = {
+    Mapper21: { vrc4: true, variants: { VRC4a: [1, 2], VRC4c: [6, 7] } },
+    Mapper22: { vrc4: false, variants: { VRC2a: [1, 0] } },
+    Mapper23: { vrc4: true, variants: { 'VRC2b/VRC4f': [0, 1], VRC4e: [2, 3] } },
+    Mapper25: { vrc4: true, variants: { 'VRC2c/VRC4b': [1, 0], VRC4d: [3, 2] } }
+};
+const regAddr = (base, idx, [a0, a1]) => base | ((idx & 1) ? 1 << a0 : 0) | ((idx & 2) ? 1 << a1 : 0);
+
+function testVRC24() {
+    for (const name of Object.keys(VRC24)) {
+        const cfg = VRC24[name], shift = name === 'Mapper22' ? 1 : 0;
+        for (const vname of Object.keys(cfg.variants)) {
+            const lines = cfg.variants[vname];
+            const tag = `${name}/${vname}`;
+            const t = make(NEW, name, 256, 256, 1); // 32 x 8K PRG, 256 x 1K CHR
+            const m = t.m, w = (a, v) => m.cpuWrite(a, v), R = (b, i) => regAddr(b, i, lines);
+            const n = 32;
+            eq(m.id, +name.slice(6), `${tag} id`);
+            checkPrg(t, [0, 0, n - 2, n - 1], `${tag} power-on prg`);
+            checkChr(t, [0, 0, 0, 0, 0, 0, 0, 0], `${tag} power-on chr`);
+            eq(m.mirroring, 1, `${tag} header mirroring kept`);
+            // PRG: $8000 and $A000 (any of the 4 mirrored regs)
+            const pm = cfg.vrc4 ? 0x1F : 0x0F;
+            for (let i = 0; i < 4; i++) {
+                w(R(0x8000, i), 9 + i); w(R(0xA000, i), 20 - i);
+                checkPrg(t, [(9 + i) & pm, (20 - i) & pm, n - 2, n - 1],`${tag} prg regs via idx ${i}`);
+            }
+            w(R(0x8000, 0), 0xFF); w(R(0xA000, 0), 0xFF);
+            checkPrg(t, [0xFF & pm, 0xFF & pm, n - 2, n - 1], `${tag} prg reg width`);
+            w(R(0x8000, 0), 6); w(R(0xA000, 0), 7);
+            // CHR: low nibble at even reg, high at odd reg; register pairs per 1K bank
+            const bases = [0xB000, 0xB000, 0xC000, 0xC000, 0xD000, 0xD000, 0xE000, 0xE000];
+            const expectChr = [0, 0, 0, 0, 0, 0, 0, 0];
+            for (let b = 0; b < 8; b++) {
+                const lo = (b * 5 + 3) & 0xF, hi = (b * 3 + 1) & (cfg.vrc4 ? 0x1F : 0x0F);
+                w(R(bases[b], (b & 1) * 2), lo);
+                w(R(bases[b], (b & 1) * 2 + 1), hi);
+                expectChr[b] = (((hi << 4) | lo) >> shift);
+            }
+            checkChr(t, expectChr, `${tag} chr banks`);
+            // high register written with unused bit 4 on VRC2
+            w(R(0xB000, 1), 0x1F);
+            const hi0 = cfg.vrc4 ? 0x1F : 0x0F;      // VRC4: 5 high bits, VRC2: 4
+            expectChr[0] = (((hi0 << 4) | 3) >> shift);
+            checkChr(t, expectChr, `${tag} chr high width`);
+            w(R(0xB000, 0), 0xF7);  // upper nibble of the low reg ignored
+            expectChr[0] = (((hi0 << 4) | 7) >> shift);
+            checkChr(t, expectChr, `${tag} chr low nibble only`);
+            // mirroring
+            if (cfg.vrc4) {
+                for (const [v, e] of [[0, 1], [1, 0], [2, 2], [3, 3]]) { w(R(0x9000, 0), v); eq(m.mirroring, e, `${tag} mirroring ${v}`); }
+                w(R(0x9000, 0), 0xFC); eq(m.mirroring, 1, `${tag} mirroring uses 2 bits`);
+            } else {
+                w(R(0x9000, 0), 1); eq(m.mirroring, 0, `${tag} VRC2 horizontal`);
+                w(R(0x9000, 0), 0); eq(m.mirroring, 1, `${tag} VRC2 vertical`);
+                w(R(0x9000, 0), 2); eq(m.mirroring, 1, `${tag} VRC2 ignores bit 1`);
+                w(R(0x9000, 0), 3); eq(m.mirroring, 0, `${tag} VRC2 bit 0 only`);
+            }
+            // PRG swap mode / WRAM (VRC4 only)
+            if (cfg.vrc4) {
+                w(R(0x9000, 2), 0x02);
+                checkPrg(t, [n - 2, 7, 6, n - 1], `${tag} swap mode`);
+                w(R(0x9000, 2), 0x00);
+                checkPrg(t, [6, 7, n - 2, n - 1], `${tag} swap mode off`);
+                w(R(0x9000, 2), 0x03); checkPrg(t, [n - 2, 7, 6, n - 1], `${tag} swap mode again`);
+                w(R(0x9000, 2), 0x00);
+                eq(m.cpuRead(0x6000), 0, 'ram off after $9002 bit0 = 0');
+                w(0x6000, 0x99); eq(m.cpuRead(0x6000), 0, `${tag} wram disabled blocks write`);
+                w(R(0x9000, 2), 0x01); eq(m.cpuRead(0x6000), 0, `${tag} wram re-enabled, disabled write was lost`);
+                w(0x6000, 0x99); eq(m.cpuRead(0x6000), 0x99, `${tag} wram`);
+                w(R(0x9000, 2), 0x00); w(R(0x9000, 2), 0x01); eq(m.cpuRead(0x6000), 0x99, `${tag} wram keeps data`);
+            } else {
+                w(R(0x9000, 2), 0x02); checkPrg(t, [6, 7, n - 2, n - 1], `${tag} VRC2 has no swap mode`);
+                eq(typeof m.cpuClock, 'undefined', `${tag} no cpuClock on VRC2`);
+                w(R(0xF000, 2), 0x06); w(R(0xF000, 0), 0); // no IRQ
+                eq(t.nes.cpu.irqLine, 0, `${tag} VRC2 no irq`);
+                w(0x6001, 0x42); eq(m.cpuRead(0x6001), 0x42, `${tag} plain RAM`);
+            }
+            // a read of the register area never changes anything
+            m.cpuRead(0x8000); m.cpuRead(R(0x9000, 3));
+            checkPrg(t, cfg.vrc4 ? [6, 7, n - 2, n - 1] : [6, 7, n - 2, n - 1], `${tag} reads harmless`);
+        }
+    }
+    // mapper 22 (VRC2a): CHR bank >> 1, exact values.  low reg $B000, high $B002 (A1 = idx bit 0)
+    {
+        const t = make(NEW, 'Mapper22', 128, 128, 0), m = t.m;
+        m.cpuWrite(0xB000, 0x05); m.cpuWrite(0xB002, 0x00);   // CHR0 low=5 high=0? $B002 = A1 -> idx 1 on VRC2a
+        // VRC2a: $B000 idx0 low CHR0; $B002 -> pin A0=CPU A1 -> idx 1 = high CHR0
+        checkChr(t, [2, 0, 0, 0, 0, 0, 0, 0], 'M22 bank 5 >> 1 = 2');
+        m.cpuWrite(0xB002, 0x03); // 0x35 >> 1 = 26
+        checkChr(t, [26, 0, 0, 0, 0, 0, 0, 0], 'M22 bank 0x35 >> 1');
+        m.cpuWrite(0xB001, 0x0F); m.cpuWrite(0xB003, 0x07); // CHR1 = 0x7F >> 1 = 63
+        checkChr(t, [26, 63, 0, 0, 0, 0, 0, 0], 'M22 CHR1 via $B001/$B003');
+    }
+    // non power-of-two sizes: 96K PRG = 12 x 8K, 96K CHR
+    {
+        const t = make(NEW, 'Mapper23', 96, 96, 0), m = t.m;
+        m.cpuWrite(0x8000, 13); m.cpuWrite(0xA000, 25);
+        checkPrg(t, [1, 1, 10, 11], 'VRC4 non-pow2 prg');
+        m.cpuWrite(0xB000, 0x0F); m.cpuWrite(0xB001, 0x07); // 0x7F = 127 % 96
+        checkChr(t, [31, 0, 0, 0, 0, 0, 0, 0], 'VRC4 non-pow2 chr');
+    }
+    testVRC4Irq();
+}
+
+function ceilDiv(a, b) { return Math.floor((a + b - 1) / b); }
+
+function testVRC4Irq() {
+    // mapper 21, VRC4a lines: A1 -> idx bit0, A2 -> idx bit1  ($F000,$F002,$F004,$F006)
+    const ra = i => regAddr(0xF000, i, [1, 2]);
+    const mk = () => make(NEW, 'Mapper21', 128, 64, 0);
+    const setLatch = (t, L) => { t.m.cpuWrite(ra(0), L & 0xF); t.m.cpuWrite(ra(1), L >> 4); };
+    for (const L of [0xFF, 0xFE, 0xFD, 0xFC, 0xF0, 0x80, 0x01, 0x00]) {
+        // cycle mode (M=1, E=1): fires after 256-L cycles
+        let t = mk(); setLatch(t, L);
+        t.m.cpuWrite(ra(2), 0x06);
+        eq(cyclesToIrq(t, 400), 256 - L, `VRC4 cycle mode latch ${L}`);
+        // scanline mode (M=0): clock k at cycle ceil(341*k/3), k = 256-L
+        t = mk(); setLatch(t, L);
+        t.m.cpuWrite(ra(2), 0x02);
+        eq(cyclesToIrq(t, 40000), ceilDiv(341 * (256 - L), 3), `VRC4 scanline mode latch ${L}`);
+    }
+    // hand-derived scanline values (114,114,113 pattern)
+    let t = mk(); setLatch(t, 0xFF); t.m.cpuWrite(ra(2), 2); eq(cyclesToIrq(t, 500), 114, 'VRC4 scanline latch FF = 114 cycles');
+    t = mk(); setLatch(t, 0xFE); t.m.cpuWrite(ra(2), 2); eq(cyclesToIrq(t, 500), 228, 'VRC4 scanline latch FE = 228 cycles');
+    t = mk(); setLatch(t, 0xFD); t.m.cpuWrite(ra(2), 2); eq(cyclesToIrq(t, 500), 341, 'VRC4 scanline latch FD = 341 cycles');
+    // nothing happens while E = 0
+    t = mk(); setLatch(t, 0xFF); t.m.cpuWrite(ra(2), 0x04);
+    eq(cyclesToIrq(t, 2000), -1, 'VRC4 E=0 no irq');
+    // granularity: multi-cycle chunks assert in the chunk containing the cycle
+    t = mk(); setLatch(t, 0xF0); t.m.cpuWrite(ra(2), 0x06);
+    t.m.cpuClock(15); eq(irqOn(t), false, 'VRC4 chunk before'); t.m.cpuClock(1); eq(irqOn(t), true, 'VRC4 chunk exact 16');
+    t = mk(); setLatch(t, 0xF0); t.m.cpuWrite(ra(2), 0x06); t.m.cpuClock(7); t.m.cpuClock(7); t.m.cpuClock(7);
+    eq(irqOn(t), true, 'VRC4 chunk of 7s crosses 16');
+    t = mk(); setLatch(t, 0xFD); t.m.cpuWrite(ra(2), 0x02);
+    for (let i = 0; i < 80; i++) t.m.cpuClock(7);   // 560 cycles: 4 counter clocks happened in between
+    eq(irqOn(t), true, 'VRC4 scanline chunks');
+    // reload continues counting: second IRQ after another 256-L cycles (A=1, ack keeps enabled)
+    t = mk(); setLatch(t, 0xF0); t.m.cpuWrite(ra(2), 0x07);
+    eq(cyclesToIrq(t, 100), 16, 'VRC4 first irq');
+    t.m.cpuWrite(ra(3), 0); eq(irqOn(t), false, 'VRC4 acknowledge clears line');
+    eq(m4enabled(t), true, 'VRC4 A=1: enabled after ack');
+    eq(cyclesToIrq(t, 100), 16, 'VRC4 second irq 16 cycles after the reload');
+    // A=0: acknowledge disables
+    t = mk(); setLatch(t, 0xF0); t.m.cpuWrite(ra(2), 0x06);
+    cyclesToIrq(t, 100); t.m.cpuWrite(ra(3), 0);
+    eq(irqOn(t), false, 'VRC4 ack clears (A=0)'); eq(cyclesToIrq(t, 600), -1, 'VRC4 A=0: disabled after ack');
+    // writing control acknowledges and restarts from the latch
+    t = mk(); setLatch(t, 0xF0); t.m.cpuWrite(ra(2), 0x06); cyclesToIrq(t, 100);
+    t.m.cpuWrite(ra(2), 0x06); eq(irqOn(t), false, 'VRC4 control write acknowledges');
+    eq(cyclesToIrq(t, 100), 16, 'VRC4 control write reloads counter');
+    t.m.cpuWrite(ra(2), 0x00); eq(irqOn(t), false, 'VRC4 control E=0 clears');
+    // latch written between enable and fire does not affect the running counter until reload
+    t = mk(); setLatch(t, 0xF0); t.m.cpuWrite(ra(2), 0x06); t.m.cpuClock(5); setLatch(t, 0xFF);
+    eq(cyclesToIrq(t, 100), 11, 'VRC4 latch change does not alter current count');
+    // latch nibble writes are independent
+    t = mk(); t.m.cpuWrite(ra(0), 0x0A); t.m.cpuWrite(ra(1), 0x05); eq(t.m.irq.latch, 0x5A, 'VRC4 latch nibbles');
+    t.m.cpuWrite(ra(0), 0xFB); eq(t.m.irq.latch, 0x5B, 'VRC4 latch low nibble masked');
+    // other address-line variants of mapper 21 (VRC4c: A6/A7) and 23 / 25 reach the IRQ regs too
+    for (const [nm, lines] of [['Mapper21', [6, 7]], ['Mapper23', [0, 1]], ['Mapper23', [2, 3]], ['Mapper25', [1, 0]], ['Mapper25', [3, 2]]]) {
+        const u = make(NEW, nm, 128, 64, 0);
+        u.m.cpuWrite(regAddr(0xF000, 0, lines), 0x00); u.m.cpuWrite(regAddr(0xF000, 1, lines), 0x0F);
+        u.m.cpuWrite(regAddr(0xF000, 2, lines), 0x06);
+        eq(cyclesToIrq(u, 100), 16, `${nm} ${lines} irq regs`);
+    }
+    // reset / power on clears the line; savestate in the middle of a count
+    t = mk(); setLatch(t, 0xC0); t.m.cpuWrite(ra(2), 0x02); t.m.cpuClock(1000);
+    const st = JSON.parse(JSON.stringify(t.m.saveState()));
+    const c1 = cyclesToIrq(t, 20000);
+    const u = mk(); ok(u.m.loadState(st), 'VRC4 irq state loads');
+    eq(cyclesToIrq(u, 20000), c1, 'VRC4 irq timing survives savestate');
+}
+function m4enabled(t) { return t.m.irq.enabled; }
+
+// ---- VRC6 ----
+function testVRC6() {
+    for (const [name, swap] of [['Mapper24', false], ['Mapper26', true]]) {
+        // independent address mapping: mapper 26 swaps A0 and A1
+        const R = (base, i) => base | (swap ? ((i & 1) << 1) | (i >> 1) : i);
+        const t = make(NEW, name, 256, 256, 0); // 16 x 16K / 32 x 8K PRG; 256 x 1K CHR
+        const m = t.m, w = (a, v) => m.cpuWrite(a, v);
+        const n = 32;
+        eq(m.id, +name.slice(6), `${name} id`);
+        checkPrg(t, [0, 1, 0, n - 1], `${name} power-on prg`);
+        eq(m.mirroring, 0, `${name} header mirroring`);
+        eq(m.cpuRead(0x6000), 0, `${name} prg ram off at power-on`);
+        w(R(0x8000, 0), 5); checkPrg(t, [10, 11, 0, n - 1], `${name} 16K bank 5`);
+        w(R(0x8000, 3), 0xF3); checkPrg(t, [6, 7, 0, n - 1], `${name} 16K bank 4 bits (0xF3 -> 3)`);
+        for (let i = 0; i < 4; i++) { w(R(0xC000, i), 7 + i); checkPrg(t, [6, 7, 7 + i, n - 1], `${name} 8K bank via idx ${i}`); }
+        w(R(0xC000, 0), 0xFF); checkPrg(t, [6, 7, 31, n - 1], `${name} 8K bank 5 bits`);
+        // CHR mode 0: R0-R3 at $D000-$D003, R4-R7 at $E000-$E003
+        for (let i = 0; i < 4; i++) { w(R(0xD000, i), 100 + i); w(R(0xE000, i), 200 + i); }
+        checkChr(t, [100, 101, 102, 103, 200, 201, 202, 203], `${name} chr mode 0`);
+        w(R(0xD000, 2), 0xFF); checkChr(t, [100, 101, 255, 103, 200, 201, 202, 203], `${name} chr 8 bit`);
+        // $B003: PRG RAM enable and mirroring
+        w(R(0xB000, 3), 0x80); eq(m.mirroring, 1, `${name} MM=0 vertical`);
+        w(0x6000, 0x3C); eq(m.cpuRead(0x6000), 0x3C, `${name} prg ram enabled`);
+        w(R(0xB000, 3), 0x04); eq(m.mirroring, 0, `${name} MM=1 horizontal`);
+        eq(m.cpuRead(0x6000), 0, `${name} prg ram disabled again`);
+        w(0x6000, 0x11); w(R(0xB000, 3), 0x88); eq(m.mirroring, 2, `${name} MM=2 single lower`);
+        eq(m.cpuRead(0x6000), 0x3C, `${name} ram data kept, disabled write lost`);
+        w(R(0xB000, 3), 0x0C); eq(m.mirroring, 3, `${name} MM=3 single upper`);
+        // audio registers are accepted and ignored
+        const before = JSON.stringify(m.saveRegs());
+        for (const b of [0x9000, 0xA000, 0xB000]) for (let i = 0; i < (b === 0x9000 ? 4 : 3); i++) w(R(b, i), 0xFF);
+        eq(JSON.stringify(m.saveRegs()), before, `${name} audio writes ignored`);
+        checkPrg(t, [6, 7, 31, n - 1], `${name} prg unchanged by audio writes`);
+        // IRQ: 8-bit latch at $F000, control $F001, ack $F002
+        const mk = () => make(NEW, name, 128, 64, 0);
+        for (const L of [0xFF, 0xFD, 0xF0, 0x40, 0x00]) {
+            let u = mk(); u.m.cpuWrite(R(0xF000, 0), L); u.m.cpuWrite(R(0xF000, 1), 0x06);
+            eq(cyclesToIrq(u, 400), 256 - L, `${name} cycle mode latch ${L}`);
+            u = mk(); u.m.cpuWrite(R(0xF000, 0), L); u.m.cpuWrite(R(0xF000, 1), 0x02);
+            eq(cyclesToIrq(u, 40000), ceilDiv(341 * (256 - L), 3), `${name} scanline mode latch ${L}`);
+        }
+        let u = mk(); u.m.cpuWrite(R(0xF000, 0), 0xF0); u.m.cpuWrite(R(0xF000, 1), 0x07);
+        eq(cyclesToIrq(u, 100), 16, `${name} irq`);
+        u.m.cpuWrite(R(0xF000, 2), 0); eq(irqOn(u), false, `${name} ack`);
+        eq(cyclesToIrq(u, 100), 16, `${name} A=1 keeps running after ack`);
+        u.m.cpuWrite(R(0xF000, 1), 0x00); eq(irqOn(u), false, `${name} disable clears`);
+        u = mk(); u.m.cpuWrite(R(0xF000, 0), 0xF0); u.m.cpuWrite(R(0xF000, 1), 0x06); cyclesToIrq(u, 100);
+        u.m.cpuWrite(R(0xF000, 2), 0); eq(cyclesToIrq(u, 600), -1, `${name} A=0 disabled after ack`);
+        // non power-of-two PRG: 96K = 6 16K / 12 8K banks
+        const v = make(NEW, name, 96, 96, 0);
+        v.m.cpuWrite(R(0x8000, 0), 7); v.m.cpuWrite(R(0xC000, 0), 13);
+        checkPrg(v, [14 % 12, 15 % 12, 1, 11], `${name} non-pow2 prg`);
+    }
+    // mapper 24 vs 26: register $x001 / $x002 trade places
+    const a = make(NEW, 'Mapper24', 128, 128, 0), b = make(NEW, 'Mapper26', 128, 128, 0);
+    a.m.cpuWrite(0xD001, 9); b.m.cpuWrite(0xD002, 9);
+    eq(a.m.chrMap[1], 9 << 10, 'M24 $D001 = R1'); eq(b.m.chrMap[1], 9 << 10, 'M26 $D002 = R1');
+    b.m.cpuWrite(0xD001, 5); eq(b.m.chrMap[2], 5 << 10, 'M26 $D001 = R2');
+}
+
+// ---- Sunsoft FME-7 ----
+function testFME7() {
+    const mk = (p, c) => make(NEW, 'Mapper69', p || 256, c || 256, 1); // 32 x 8K PRG, 256 x 1K CHR
+    const t = mk(), m = t.m;
+    const cmd = (c, v) => { m.cpuWrite(0x8000, c); m.cpuWrite(0xA000, v); };
+    const n = 32;
+    eq(m.id, 69, 'FME7 id');
+    checkPrg(t, [0, 0, 0, n - 1], 'FME7 power-on prg');
+    checkChr(t, [0, 0, 0, 0, 0, 0, 0, 0], 'FME7 power-on chr');
+    eq(m.mirroring, 1, 'FME7 header mirroring');
+    for (let i = 0; i < 8; i++) cmd(i, 50 + i * 20);
+    checkChr(t, [50, 70, 90, 110, 130, 150, 170, 190], 'FME7 chr 1K banks (cmd 0-7)');
+    cmd(9, 5); cmd(10, 6); cmd(11, 7);
+    checkPrg(t, [5, 6, 7, n - 1], 'FME7 prg cmd 9/A/B');
+    cmd(9, 0xFF); checkPrg(t, [31, 6, 7, n - 1], 'FME7 prg 6 bits (0x3F % 32)');
+    cmd(9, 5);
+    // command register uses the low nibble only; $A000-$BFFF mirrors parameter
+    m.cpuWrite(0x9FFF, 0xF2); m.cpuWrite(0xBFFF, 33); checkChr(t, [50, 70, 33, 110, 130, 150, 170, 190], 'FME7 cmd nibble / mirror');
+    m.cpuWrite(0x8000, 0x2A); m.cpuWrite(0xA000, 12); checkPrg(t, [5, 12, 7, n - 1], 'FME7 cmd 0x2A masked to A');
+    // mirroring
+    for (const [v, e] of [[0, 1], [1, 0], [2, 2], [3, 3], [0xFE, 2]]) { cmd(12, v); eq(m.mirroring, e, `FME7 mirroring ${v}`); }
+    // $6000 area: ROM
+    cmd(8, 3);
+    eq(m.cpuRead(0x6000), t.prg[3 * 8192], 'FME7 $6000 ROM bank 3'); eq(m.cpuRead(0x7FFF), t.prg[3 * 8192 + 0x1FFF], 'FME7 $7FFF ROM');
+    m.cpuWrite(0x6000, 0x55); eq(m.cpuRead(0x6000), t.prg[3 * 8192], 'FME7 ROM at $6000 not writable');
+    cmd(8, 0x3F); eq(m.cpuRead(0x6123), t.prg[31 * 8192 + 0x123], 'FME7 ROM bank 63 wraps (63 % 32)');
+    cmd(8, 0x40 | 0x80 | 2);   // RAM, enabled (bank bits ignored)
+    m.cpuWrite(0x6000, 0x55); m.cpuWrite(0x7FFF, 0x66);
+    eq(m.cpuRead(0x6000), 0x55, 'FME7 RAM enabled'); eq(m.cpuRead(0x7FFF), 0x66, 'FME7 RAM end');
+    ok(m.prgRam.length === 8192 && m.prgRam[0] === 0x55, 'FME7 prgRam is the stable array');
+    cmd(8, 0x40);               // RAM selected, disabled -> open bus
+    eq(m.cpuRead(0x6000), 0, 'FME7 RAM disabled reads open bus (0)');
+    m.cpuWrite(0x6000, 0x77);
+    cmd(8, 0x80 | 0x40); eq(m.cpuRead(0x6000), 0x55, 'FME7 RAM disabled write lost, data kept');
+    cmd(8, 0x80);              // ROM select with enable bit: still ROM bank 0
+    eq(m.cpuRead(0x6000), t.prg[0], 'FME7 ROM select ignores RAM-enable');
+    m.cpuWrite(0x6000, 0x12); cmd(8, 0xC0); eq(m.cpuRead(0x6000), 0x55, 'FME7 ROM-mode write did not touch RAM');
+    // $C000-$FFFF = 5B audio: ignored
+    const before = JSON.stringify(m.saveRegs());
+    m.cpuWrite(0xC000, 0x07); m.cpuWrite(0xE000, 0xFF); m.cpuWrite(0xFFFF, 1);
+    eq(JSON.stringify(m.saveRegs()), before, 'FME7 audio writes ignored');
+    // IRQ: counter wraps 0000 -> FFFF after N+1 cycles
+    const irqSetup = (N, ctl) => { const u = mk(); const c = (x, v) => { u.m.cpuWrite(0x8000, x); u.m.cpuWrite(0xA000, v); };
+        c(14, N & 0xFF); c(15, N >> 8); c(13, ctl); return u; };
+    for (const N of [0, 1, 2, 15, 255, 256, 1000, 0x1234]) {
+        const u = irqSetup(N, 0x81);
+        eq(cyclesToIrq(u, 0x2000), N + 1, `FME7 irq after N+1 cycles (N=${N})`);
+        eq(u.m.irqCounter, 0xFFFF, `FME7 counter wrapped to FFFF (N=${N})`);
+    }
+    let u = irqSetup(5, 0x01);  // IRQ enabled, counter disabled
+    eq(cyclesToIrq(u, 100), -1, 'FME7 counter-enable off: no irq'); eq(u.m.irqCounter, 5, 'FME7 counter holds when disabled');
+    u = irqSetup(5, 0x80);       // counter enabled, IRQ disabled
+    eq(cyclesToIrq(u, 100), -1, 'FME7 irq-enable off: no irq'); eq(u.m.irqCounter, (5 - 100) & 0xFFFF, 'FME7 counter free-runs');
+    u = irqSetup(10, 0x81);
+    u.m.cpuClock(5); eq(irqOn(u), false, 'FME7 no irq mid-count'); u.m.cpuClock(5); eq(irqOn(u), false, 'FME7 no irq at counter 0');
+    u.m.cpuClock(1); eq(irqOn(u), true, 'FME7 irq on wrap');
+    u.m.cpuClock(50); eq(irqOn(u), true, 'FME7 line stays until acknowledged');
+    u.m.cpuWrite(0x8000, 13); u.m.cpuWrite(0xA000, 0x81); eq(irqOn(u), false, 'FME7 write to $D acknowledges');
+    // counter = (10 - 61) & 0xFFFF = 65485 -> wraps after 65486 more cycles
+    eq(cyclesToIrq(u, 70000), 65486, 'FME7 counter keeps running after ack');
+    // multi-cycle chunks
+    u = irqSetup(20, 0x81); u.m.cpuClock(7); u.m.cpuClock(7); u.m.cpuClock(7); eq(irqOn(u), true, 'FME7 chunks of 7 cross 21');
+    u = irqSetup(20, 0x81); u.m.cpuClock(20); eq(irqOn(u), false, 'FME7 chunk exactly N: not yet');
+    // acknowledge by writing $D with IRQ disabled; counter regs readable via state
+    u = irqSetup(3, 0x81); cyclesToIrq(u, 10); u.m.cpuWrite(0x8000, 13); u.m.cpuWrite(0xA000, 0x00);
+    eq(irqOn(u), false, 'FME7 ack + disable'); u.m.cpuClock(100000 & 0xFFFF); eq(irqOn(u), false, 'FME7 disabled stays quiet');
+    // non power-of-two PRG: 96K = 12 banks, last = 11, bank 13 -> 1
+    const v = mk(96, 96); v.m.cpuWrite(0x8000, 9); v.m.cpuWrite(0xA000, 13); v.m.cpuWrite(0x8000, 10); v.m.cpuWrite(0xA000, 12);
+    checkPrg(v, [1, 0, 0, 11], 'FME7 non-pow2 prg');
+}
+
 // ======================= savestate round trips ==============================
 const CONFIGS = [
     ['Mapper', 32, 8], ['Mapper1', 128, 128], ['Mapper1', 128, 0], ['Mapper2', 128, 0], ['Mapper3', 32, 32],
     ['Mapper4', 128, 128], ['Mapper7', 128, 0], ['Mapper9', 128, 128], ['Mapper66', 128, 32], ['Mapper71', 128, 0],
-    ['Mapper11', 64, 64], ['Mapper34', 128, 0], ['Mapper34', 64, 64], ['Mapper87', 32, 32], ['Mapper206', 128, 64]
+    ['Mapper11', 64, 64], ['Mapper34', 128, 0], ['Mapper34', 64, 64], ['Mapper87', 32, 32], ['Mapper206', 128, 64],
+    ['Mapper10', 128, 128], ['Mapper21', 256, 256], ['Mapper22', 128, 128], ['Mapper23', 256, 256],
+    ['Mapper24', 256, 256], ['Mapper25', 256, 256], ['Mapper26', 256, 256], ['Mapper69', 256, 256]
 ];
 function fingerprint(m, hasRam) {
     let h = 0;
@@ -344,6 +706,7 @@ function randomWrites(m, n) {
         m.cpuWrite(0x6000 + (rnd() % 0xA000), rnd() & 0xFF);
         if (i % 4 === 0) m.ppuWrite(rnd() & 0x1FFF, rnd() & 0xFF);
         if (i % 7 === 0) m.ppuRead(0x0FD8 + (rnd() % 0x1100));
+        if (m.cpuClock && i % 5 === 0) m.cpuClock(1 + (rnd() % 7));
     }
 }
 function testSavestates() {
@@ -353,8 +716,8 @@ function testSavestates() {
         const json = JSON.stringify(a.m.saveState());
         const b = make(NEW, name, p, c, 1);
         ok(b.m.loadState(JSON.parse(json)), `${name} state accepted`);
+        eq(JSON.stringify(b.m.saveState()), json, `${name} state re-serialises identically`);   // before fingerprint() (it reads CHR and moves latches)
         eq(fingerprint(b.m), fingerprint(a.m), `${name}/${p}/${c} savestate round trip`);
-        eq(JSON.stringify(b.m.saveState()), json, `${name} state re-serialises identically`);
         // foreign state rejected, nothing changes
         const other = CONFIGS.find(x => x[0] !== name && !(name === 'Mapper206' && x[0] === 'Mapper4'));
         const foreign = make(NEW, other[0], other[1], other[2], 0);
@@ -367,6 +730,11 @@ function testSavestates() {
     // 4 and 206 share a base class but must not accept each other's state
     const a = make(NEW, 'Mapper4', 128, 64, 0), b = make(NEW, 'Mapper206', 128, 64, 0);
     eq(b.m.loadState(a.m.saveState()), false, '206 rejects MMC3 state');
+    // VRC variants share a base class but must not accept each other's state
+    for (const [x, y] of [['Mapper21', 'Mapper23'], ['Mapper23', 'Mapper25'], ['Mapper22', 'Mapper23'], ['Mapper24', 'Mapper26'], ['Mapper9', 'Mapper10']]) {
+        const p = make(NEW, x, 128, 64, 0), q = make(NEW, y, 128, 64, 0);
+        eq(q.m.loadState(p.m.saveState()), false, `${y} rejects ${x} state`);
+    }
     // prgRam identity is stable across loadState
     const x = make(NEW, 'Mapper1', 128, 0, 0); const ram = x.m.prgRam;
     x.m.loadState(x.m.saveState()); ok(x.m.prgRam === ram, 'prgRam array stable');
@@ -450,7 +818,7 @@ function testDifferential() {
     diffTestRamParts('Mapper2', 128, 0);
 }
 
-for (const f of [testNROM, testMMC1real, testUxROM, testCNROM, testMMC3, testAxROM, testMMC2, testGxROM,
+for (const f of [testMMC4, testVRC24, testVRC6, testFME7, testNROM, testMMC1real, testUxROM, testCNROM, testMMC3, testAxROM, testMMC2, testGxROM,
     testCamerica, testExtras, testSavestates, testDifferential]) {
     const before = failures;
     try { f(); } catch (e) { failures++; console.log(`EXCEPTION in ${f.name}: ${e.stack}`); }
