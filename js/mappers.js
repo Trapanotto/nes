@@ -1913,5 +1913,90 @@ class MapperFDS extends Mapper {
         this.transfer = true;
         if (this.ctrl & 0x80) { this.diskIrq = true; this.raiseIrq(at); }
     }
+
+    // ---- disk contents (persisting writes) ----
+    // Current disk as an .fds file with fwNES header (gaps / CRCs stripped again)
+    getDiskImage() {
+        const out = new Uint8Array(16 + this.streams.length * FDS_SIDE_SIZE);
+        out.set([0x46, 0x44, 0x53, 0x1A, this.streams.length]);
+        this.streams.forEach((s, i) => out.set(MapperFDS.decodeStream(s), 16 + i * FDS_SIDE_SIZE));
+        return out;
+    }
+
+    // Changed byte runs of the streams against the loaded image (null: nothing changed).
+    // {v: 1, sides: [{side, len, runs: [[offset, base64], ...]}]}; runs closer than 16 bytes are merged.
+    getDiskChanges() {
+        const sides = [];
+        this.streams.forEach((s, i) => {
+            const o = this.orig[i], runs = [];
+            let p = 0;
+            while (p < s.length) {
+                if (s[p] === o[p]) { p++; continue; }
+                let e = p + 1, last = p;
+                while (e < s.length && e - last <= 16) { if (s[e] !== o[e]) last = e; e++; }
+                runs.push([p, fdsToB64(s.subarray(p, last + 1))]);
+                p = last + 1;
+            }
+            if (runs.length) sides.push({ side: i, len: s.length, runs });
+        });
+        return sides.length ? { v: 1, sides } : null;
+    }
+
+    // Restores the streams = loaded image + `diff` (from getDiskChanges); false (and no change) if invalid.
+    setDiskChanges(diff) {
+        const next = this.orig.map(o => o.slice());
+        if (diff) {
+            if (diff.v !== 1 || !Array.isArray(diff.sides)) return false;
+            for (const d of diff.sides) {
+                const s = next[d && d.side];
+                if (!s || d.len !== s.length || !Array.isArray(d.runs)) return false;
+                for (const r of d.runs) {
+                    const bytes = Array.isArray(r) ? fdsFromB64(r[1]) : null;
+                    if (!bytes || !(r[0] >= 0) || r[0] + bytes.length > s.length) return false;
+                    s.set(bytes, r[0]);
+                }
+            }
+        }
+        this.streams = next;
+        return true;
+    }
+
+    // ---- savestate: RAM as base64, disk as a diff (a few hundred bytes unless the game wrote a lot) ----
+    saveRegs() {
+        const r = {};
+        for (const k of MapperFDS.STATE_KEYS) r[k] = this[k];
+        if (this.audio) r.audio = this.audio.save();
+        return r;
+    }
+
+    saveState() {
+        return { mapper: this.id, ram: fdsToB64(this.prgRam), chr: fdsToB64(this.chrRam), mirroring: this.mirroring,
+            sides: this.streams.length, regs: this.saveRegs(), disk: this.getDiskChanges() };
+    }
+
+    loadState(s) {
+        if (!s || s.mapper !== this.id || s.sides !== this.streams.length) return false;
+        const ram = fdsFromB64(s.ram), chr = fdsFromB64(s.chr);
+        if (!ram || ram.length !== this.prgRam.length || !chr || chr.length !== this.chrRam.length) return false;
+        if (!this.setDiskChanges(s.disk || null)) return false;
+        this.prgRam.set(ram);
+        this.chrRam.set(chr);
+        const r = s.regs || {};
+        for (const k of MapperFDS.STATE_KEYS) {
+            const v = r[k];
+            if (typeof v === typeof this[k]) this[k] = v;
+        }
+        if (this.side >= this.streams.length) this.side = -1;
+        if (this.pendingSide >= this.streams.length) this.pendingSide = -1;
+        this.newIrqAt = Infinity;
+        this.mirroring = (this.ctrl & 0x08) ? 0 : 1;
+        if (this.audio) this.audio.load(r.audio);
+        this.updateIrq();
+        return true;
+    }
 }
+MapperFDS.STATE_KEYS = ['clock', 'timerReload', 'timerCounter', 'timerCtl', 'timerOn', 'timerIrq', 'diskIrq',
+    'r4023', 'ctrl', 'ext', 'writeData', 'readData', 'transfer', 'badCrc', 'crc', 'crcCount', 'crcOut',
+    'gapEnded', 'wBlock', 'wInBlock', 'side', 'pendingSide', 'insertDelay', 'pos', 'running', 'scanning',
+    'atEnd', 'spinup', 'byteTimer', 'diskWrites'];
 MAPPER_CLASSES[20] = MapperFDS;

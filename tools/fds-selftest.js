@@ -373,12 +373,149 @@ function testSides() {
     eq(r.blocks[0][0x15], 1, 'reading side B gives side B data');
 }
 
+// ============================================================================
+// Write mode, like the BIOS appends a file: after the last block, switch to write mode, gap (bit 6 = 0
+// writes zeros), start mark $80, block bytes via $4024 on each transfer, then $4025 bit 4 -> the CRC.
+function writeBlock(nes, c, bytes, gapBytes) {
+    const m = nes.mapper;
+    wr(nes, c, 0x4024, 0x00);
+    wr(nes, c, 0x4025, 0xA1);                      // IRQ, write mode, motor on, scan, bit 6 = 0: gap
+    let n = 0;
+    while (n < gapBytes) { c++; m.advance(c); if (irq(nes)) { n++; wr(nes, c, 0x4024, 0x00); } }
+    wr(nes, c, 0x4024, 0x80);
+    wr(nes, c, 0x4025, 0xE1);                      // bit 6 = 1: data
+    const queue = bytes.slice();
+    let sent = -1;                                 // -1: start mark not yet out
+    for (;;) {
+        c++; m.advance(c);
+        if (!irq(nes)) continue;
+        if (sent >= 0 && sent === queue.length - 1) break;   // last byte went out
+        sent++;
+        wr(nes, c, 0x4024, queue[sent]);
+    }
+    wr(nes, c, 0x4025, 0xF1);                      // CRC transfer: the next two bytes are the CRC
+    m.advance(c + 2 * 150 + 1);
+    c += 2 * 150 + 1;
+    wr(nes, c, 0x4025, 0x26);                      // motor off
+    return c;
+}
+
+function testWrite() {
+    const nes = boot(withHeader([SIDE_A, SIDE_B]));
+    const m = nes.mapper;
+    eq(nes.getDiskChanges(), null, 'fresh disk: no changes');
+    wr(nes, 10, 0x4023, 0x83);
+    wr(nes, 100, 0x4025, 0x25); m.advance(100 + 60000);
+    const r = readBlocks(nes, 100 + 60000, [56, 2, 16, 1 + FILE_SIZE]);
+    eq(nes.fdsWriteCount(), 0, 'no writes yet');
+    const hdr = [3, 1, 5, ...'SAVEDATA'.split('').map(ch => ch.charCodeAt(0)), 0x00, 0x70, 4, 0, 0];
+    const data = [4, 0xDE, 0xAD, 0xBE, 0xEF];
+    let c = writeBlock(nes, r.cycle + 10, hdr, 15);
+    ok(nes.fdsWriteCount() > 0, 'write counter advanced');
+    // CRC of what was written: residue over [$80, block, crc] == 0
+    const st = m.streams[0];
+    const blocksEnd = 3537 + (1 + 56 + 2 + 122) + (1 + 2 + 2 + 122) + (1 + 16 + 2 + 122) + (1 + 1 + FILE_SIZE + 2);
+    let p = blocksEnd; while (st[p] === 0) p++;
+    eq(st[p], 0x80, 'written start mark');
+    eq(p - blocksEnd >= 15, true, 'written gap before the start mark');
+    let same = true; for (let k = 0; k < hdr.length; k++) if (st[p + 1 + k] !== hdr[k]) same = false;
+    ok(same, 'written header block bytes');
+    eq(kermit(st.subarray(p, p + 1 + hdr.length + 2)), 0, 'written CRC is valid (CRC-16/KERMIT incl. start mark)');
+    // read everything back through the drive (motor restarted: head at the start): 5 blocks, all CRCs ok
+    wr(nes, c + 21, 0x4025, 0x25); m.advance(c + 21 + 50001);
+    const rb = readBlocks(nes, c + 21 + 50001, [56, 2, 16, 1 + FILE_SIZE, 16]);
+    same = true; for (let k = 0; k < hdr.length; k++) if (rb.blocks[4][k] !== hdr[k]) same = false;
+    ok(same, 'written block reads back through the drive');
+    eq(rb.crcFlags.join(','), '0,0,0,0,0', 'all CRCs ok on read-back');
+    // decoded image: side A gets the extra block after the original ones
+    const img = nes.getDiskData();
+    eq(img.length, 16 + 2 * 65500, 'getDiskData: header + 2 sides');
+    eq(String.fromCharCode(...img.subarray(0, 4)), 'FDS\x1a', 'getDiskData: fwNES signature');
+    const off = 16 + 74 + 1 + FILE_SIZE;
+    same = true; for (let k = 0; k < hdr.length; k++) if (img[off + k] !== hdr[k]) same = false;
+    ok(same, 'getDiskData: written block appended in the .fds layout');
+    same = true; for (let k = 0; k < 74 + 1 + FILE_SIZE; k++) if (img[16 + k] !== SIDE_A[k]) same = false;
+    ok(same, 'getDiskData: original blocks unchanged');
+    for (let k = 0; k < 65500; k++) if (img[16 + 65500 + k] !== SIDE_B[k]) { same = false; break; }
+    ok(same, 'getDiskData: side B unchanged');
+    // changes diff: small, restores the stream on a fresh machine
+    const diff = nes.getDiskChanges();
+    ok(diff && diff.sides.length === 1 && diff.sides[0].side === 0, 'diff only for side A');
+    const json = JSON.stringify(diff);
+    ok(json.length < 400, `diff is small (${json.length} bytes JSON)`);
+    const fresh = boot(withHeader([SIDE_A, SIDE_B]));
+    ok(fresh.setDiskChanges(JSON.parse(json)), 'setDiskChanges accepts the diff');
+    same = true; for (let k = 0; k < st.length; k++) if (fresh.mapper.streams[0][k] !== st[k]) { same = false; break; }
+    ok(same, 'setDiskChanges restores the written stream');
+    ok(!fresh.setDiskChanges({ v: 1, sides: [{ side: 7, len: 1, runs: [] }] }), 'invalid diff rejected');
+    ok(!fresh.setDiskChanges({ v: 1, sides: [{ side: 0, len: st.length, runs: [[st.length - 1, 'AAAA']] }] }), 'out-of-range run rejected');
+    ok(fresh.setDiskChanges(null), 'null diff = loaded image');
+    eq(fresh.getDiskChanges(), null, 'after reset: no changes');
+    // write protect: nothing written
+    const wp = boot(withHeader([SIDE_A]));
+    wp.mapper.writeProtect = true;
+    wr(wp, 10, 0x4023, 0x83); wp.cpu.cycles = 20;
+    eq(wp.cpuRead(0x4032) & 4, 4, 'write protect flag');
+    wr(wp, 100, 0x4025, 0x25); wp.mapper.advance(60100);
+    writeBlock(wp, 60100, hdr, 15);
+    eq(wp.getDiskChanges(), null, 'write-protected disk unchanged');
+}
+
+// ============================================================================
+// Savestate: JSON round trip, then identical continuation (timer IRQs + disk transfers driven by a program).
+function testSavestate() {
+    const prog = [
+        0xA9, 0x40, 0x8D, 0x17, 0x40,          // LDA #$40 STA $4017  (no APU frame IRQ)
+        0xA9, 0x83, 0x8D, 0x23, 0x40,          // LDA #$83 STA $4023
+        0xA9, 0x40, 0x8D, 0x20, 0x40,          // LDA #$40 STA $4020
+        0xA9, 0x01, 0x8D, 0x21, 0x40,          // LDA #$01 STA $4021  (reload $0140)
+        0xA9, 0x03, 0x8D, 0x22, 0x40,          // LDA #$03 STA $4022  (enable + repeat)
+        0xA9, 0x65, 0x8D, 0x25, 0x40,          // LDA #$65 STA $4025  (read, CRC/transfer on, motor, scan)
+        0x58,                                  // CLI
+        0xAD, 0x30, 0x40, 0x10, 0xFB,          // loop: LDA $4030 BPL loop   (wait for a byte)
+        0xAD, 0x31, 0x40, 0xE6, 0x01,          // LDA $4031 INC $01
+        0x91, 0x02, 0xE6, 0x02,                // STA ($02),Y INC $02
+        0x4C, 0x1F, 0x60];                     // JMP loop ($601F)
+    function make() {
+        const nes = boot(withHeader([SIDE_A, SIDE_B]));
+        nes.mapper.prgRam.set(prog, 0);
+        nes.ram[2] = 0x00; nes.ram[3] = 0x70;
+        nes.cpu.PC = 0x6000;
+        return nes;
+    }
+    const a = make();
+    for (let f = 0; f < 30; f++) a.stepFrame();
+    a.mapper.streams[1][5000] = 0x77;          // pretend side B was written: must be in the state
+    const state = JSON.parse(JSON.stringify(a.saveState()));
+    const size = JSON.stringify(state).length, mapperSize = JSON.stringify(state.mapper).length;
+    console.log(`savestate: ${size} bytes JSON (mapper part ${mapperSize}, disk diff ${JSON.stringify(state.mapper.disk).length})`);
+    ok(mapperSize < 60000, 'mapper part of the state stays below 60 KB (RAM as base64, disk as diff)');
+    for (let f = 0; f < 60; f++) a.stepFrame();
+    const b = make();
+    b.loadState(state);
+    eq(b.mapper.streams[1][5000], 0x77, 'disk diff restored by loadState');
+    for (let f = 0; f < 60; f++) b.stepFrame();
+    ok(a.ram[1] > 0, 'program received disk bytes');
+    eq(a.ram[0] > 0, true, 'timer IRQs were taken (BIOS handler INC $00)');
+    eq(b.ram.join(), a.ram.join(), 'same CPU RAM after the same frames');
+    eq(Buffer.from(b.mapper.prgRam).toString('hex'), Buffer.from(a.mapper.prgRam).toString('hex'), 'same PRG RAM');
+    eq(b.cpu.cycles, a.cpu.cycles, 'same CPU cycle');
+    eq(JSON.stringify(b.mapper.saveRegs()), JSON.stringify(a.mapper.saveRegs()), 'same mapper registers');
+    // foreign / broken states are rejected without changes
+    const c = make();
+    ok(!c.mapper.loadState({ mapper: 4, prgRam: [] }), 'foreign mapper state rejected');
+    ok(!c.mapper.loadState(Object.assign({}, state.mapper, { sides: 1 })), 'state of another disk rejected');
+    ok(!c.mapper.loadState(Object.assign({}, state.mapper, { ram: 'xx' })), 'broken RAM rejected');
+}
+
 testParsing();
 testStreamLayout();
 testTimer();
 testTimerCpu();
 testRead();
 testSides();
+testWrite();
+testSavestate();
 
 console.log(`${checks} checks, ${failures} failure(s)`);
 process.exit(failures ? 1 : 0);

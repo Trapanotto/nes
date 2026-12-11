@@ -415,17 +415,18 @@ if (opts['update-baseline']) {
 }
 if (opts.compare) {
     const base = JSON.parse(fs.readFileSync(path.resolve(opts.compare), 'utf8')).results;
-    const regress = [], improve = [], fresh = [];
+    const regress = [], improve = [], fresh = [], skipped = [];
     for (const r of results) {
         const b = base[r.path];
         if (b === undefined) fresh.push(r);
-        else if (r.status === 'SKIP') console.log(`  SKIPPED    ${r.path}: ${r.message}`);   // e.g. FDS without BIOS: not a regression
+        else if (r.status === 'SKIP') skipped.push(r);   // e.g. FDS without BIOS: not a regression
         else if (b === 'PASS' && r.status !== 'PASS') regress.push(r);
         else if (b !== 'PASS' && r.status === 'PASS') improve.push(r);
     }
     console.log(`\ncompare with ${opts.compare}:`);
     for (const r of improve) console.log(`  IMPROVED   ${r.path} (${base[r.path]} -> PASS)`);
     for (const r of fresh) console.log(`  NEW (not in baseline) ${r.path}: ${r.status}`);
+    for (const r of skipped) console.log(`  SKIPPED    ${r.path}: ${r.message}`);
     for (const r of regress) console.log(`  REGRESSION ${r.path}: PASS -> ${r.status}: ${oneLine(r.message || '', 160)}`);
     console.log(regress.length ? `${regress.length} REGRESSION(S)` : `no regressions (${improve.length} improvement(s))`);
     if (regress.length) exitCode = 1;
