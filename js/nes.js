@@ -20,14 +20,19 @@
 //       * apu.step() is called exactly once per CPU cycle, in order. `apuCycle`
 //         is the number of CPU cycles stepped so far (absolute, like cpu.cycles).
 //       * Before any access to $4000-$4017 (read or write, including $4015,
-//         $4016 and $4017) in CPU cycle k, apu.step() has been called for all
-//         cycles < k and not yet for cycle k: the register access happens
-//         *before* the APU step of its own cycle (for a write: the APU sees
-//         the new value from the step of the write cycle on).
+//         $4016 and $4017) in CPU cycle k (k = cpu.cycles during the access),
+//         apu.step() has been called for all cycles <= k, i.e. the APU step of
+//         the access cycle itself has already run: a read sees the state after
+//         that step, a write takes effect from the step of cycle k+1 on.
+//         (This is what passes blargg_apu_2005 08.irq_timing, apu_reset
+//         4017_timing and cpu_interrupts_v2 3/5 with the current apu.js.)
 //       * At each interrupt poll (end of the second-to-last cycle p-1 of an
 //         instruction, p = poll point) the APU has been stepped for all
 //         cycles < p, so an IRQ the APU asserts (cpu.setIRQ) during cycle p-1
-//         is taken after the current instruction.
+//         is taken after the current instruction, one asserted later is taken
+//         after the next one.
+//       * DMA get (read) cycles are the odd CPU cycles (= odd APU cycles, both
+//         counters start at 0 at power-on).
 //       * apu.reset(soft): soft === true for the reset button (nes.reset()),
 //         false at power-on (nes.powerOn(), loadROM).
 //       * apu.setRegion('ntsc'|'pal') is called by setRegion() if it exists.
@@ -115,7 +120,7 @@ class NES {
     // CPU runs its reset sequence, the PPU clears its registers.
     reset() {
         this.syncPPUTo(this.cpu.cycles);
-        this.syncAPU(this.cpu.cycles);
+        this.syncAPU(this.cpu.cycles + 1);
         this.ppu.reset();
         this.apu.reset(true);
         this.cpu.reset();
@@ -255,12 +260,12 @@ class NES {
         } else if (addr >= 0x6000) {
             return this.mapper.cpuRead(addr);
         } else if (addr < 0x4000) {
+            // A register read can only cancel or delay PPU events (NMI
+            // suppression), so eventCycle stays valid (possibly early).
             this.syncPPU();
-            const val = this.ppu.readRegister(0x2000 + (addr & 7));
-            this.updateEventCycle();
-            return val;
+            return this.ppu.readRegister(0x2000 + (addr & 7));
         } else if (addr < 0x4018) {
-            this.syncAPU(this.cpu.cycles);
+            this.syncAPU(this.cpu.cycles + 1);
             if (addr === 0x4015) {
                 // bit 5 is not driven
                 return (this.apu.readStatus() & 0xDF) | (this.cpu.bus & 0x20);
@@ -295,11 +300,11 @@ class NES {
             this.cpu.oamDmaPage = val;
             this.syncPPU();
         } else if (addr === 0x4016) {
-            this.syncAPU(this.cpu.cycles);
+            this.syncAPU(this.cpu.cycles + 1);
             this.controller1.write(val);
             this.controller2.write(val);
         } else if (addr < 0x4018) {
-            this.syncAPU(this.cpu.cycles);
+            this.syncAPU(this.cpu.cycles + 1);
             this.apu.writeRegister(addr, val);
         }
     }

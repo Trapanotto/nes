@@ -145,6 +145,10 @@ class CPU {
     }
 
     // ---------------------------------------------------------------- DMA
+    // DMA "get" (read) cycles are the odd CPU cycles, "put" cycles the even
+    // ones (calibrated with cpu_interrupts_v2/4-irq_and_dma; the APU cycle
+    // parity is the same: apuCycle and cpu.cycles both start at 0 at power-on).
+    //
     // DMC DMA: the CPU is halted on a read cycle at or after dmcDmaAt. The
     // halted read is repeated on the halt and dummy cycles (and an alignment
     // cycle if the DMA read would fall on a put cycle); then the DMC byte is
@@ -153,8 +157,9 @@ class CPU {
     dmcHalt(addr, v) {
         this.dmcDmaAt = Infinity;
         this.cycles++;                                   // halt cycle (read performed above)
+        this.bus = v;
         this.read(addr);                                 // dummy cycle
-        if ((this.cycles & 1) !== 0) this.read(addr);    // alignment: DMA read on a get (even) cycle
+        if ((this.cycles & 1) === 0) this.read(addr);    // alignment: DMA read on a get cycle
         this.dmcDmaRead();
         return this.read(addr);
     }
@@ -173,16 +178,28 @@ class CPU {
         nes.dmcDmaDone(v, at);
     }
 
+    // Plain bus read cycle (no DMC halt check), used by the OAM DMA
+    busRead(addr) {
+        let v;
+        if (addr < 0x2000) v = this.ram[addr & 0x7FF];
+        else if (addr >= 0x8000) v = this.nes.mapper.cpuRead(addr);
+        else v = this.nes.cpuRead(addr);
+        this.cycles++;
+        this.bus = v;
+        return v;
+    }
+
     // OAM DMA: halt cycle, optional alignment cycle, 256 get/put pairs.
     oamDma() {
         const page = this.oamDmaPage << 8;
         this.oamDmaPage = -1;
         const ppu = this.nes.ppu;
-        this.dummy(this.PC);                       // halt cycle
-        if ((this.cycles & 1) !== 0) this.dummy(this.PC);   // alignment
+        this.dummy(this.PC);                                // halt cycle
+        if ((this.cycles & 1) === 0) this.dummy(this.PC);   // alignment
         for (let i = 0; i < 256; i++) {
-            const v = this.read(page | i);
-            if (this.cycles >= this.dmcDmaAt) this.dmcDuringOam();
+            // A DMC DMA takes the get cycle; one more cycle realigns the OAM DMA
+            if (this.cycles >= this.dmcDmaAt) { this.dmcDmaAt = Infinity; this.dmcDmaRead(); this.cycles++; }
+            const v = this.busRead(page | i);
             ppu.oam[ppu.oamAddr] = v;
             ppu.oamAddr = (ppu.oamAddr + 1) & 0xFF;
             ppu.openBusWrite(v);
@@ -190,13 +207,6 @@ class CPU {
         }
     }
 
-    // DMC DMA that falls inside an OAM DMA: the DMC read takes a get cycle
-    // and one more cycle realigns the OAM DMA (2 extra cycles).
-    dmcDuringOam() {
-        this.dmcDmaAt = Infinity;
-        this.dmcDmaRead();
-        this.cycles++;
-    }
 
     // ---------------------------------------------------------------- flags
     getFlags() {
@@ -333,6 +343,7 @@ class CPU {
         const nes = this.nes;
         if (poll >= nes.eventCycle) nes.syncPPUTo(poll);
         if (nes.apuCycle < poll) nes.syncAPU(poll);
+        if (opcode === 0x00) return this.cycles - start;   // BRK (like IRQ/NMI) does not poll
         if (this.nmiPending) this.intPending = 2;
         else if ((this.irqLine !== 0 || this.irqPending) && !inhibit) this.intPending = 1;
         return this.cycles - start;
