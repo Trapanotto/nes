@@ -85,7 +85,7 @@ function loadNes(code, file, entry) {
     const buf = fs.readFileSync(file);
     const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     // Region from the manifest, else auto-detection (header, then file name) like the front end
-    nes.loadROM(ab, { region: entry.region || 'auto', name: path.basename(file) });
+    nes.loadROM(ab, { region: entry.region || 'auto', name: path.basename(file), mapperRev: entry.mapperRev });
     nes.running = true;
     nes.paused = false;
     return nes;
@@ -210,7 +210,9 @@ function runScreen(nes, entry, limit) {
     const res = { frames: 0 };
     const mask = buttonMask(entry.buttons);
     let lastText = null, changedAt = 0, verdict = null, lines = [];
-    const settle = entry.info ? 90 : 20;
+    // entry.count: {pattern, min, max} - the ROM prints a number; judged in range (no PASSED text of its own)
+    const info = entry.info || entry.count;
+    const settle = info ? 90 : 20;
     for (let f = 1; f <= limit; f++) {
         nes.controller1.setButtons(mask);
         nes.stepFrame();
@@ -218,11 +220,23 @@ function runScreen(nes, entry, limit) {
         if (f % 5) continue;
         lines = screenLines(nes);
         const text = lines.join('\n');
-        if (text !== lastText) { lastText = text; changedAt = f; verdict = entry.info ? null : detectScreenVerdict(lines, entry); }
-        else if ((verdict || (entry.info && text)) && f - changedAt >= settle) break;
+        if (text !== lastText) { lastText = text; changedAt = f; verdict = info ? null : detectScreenVerdict(lines, entry); }
+        else if ((verdict || (info && text)) && f - changedAt >= settle) break;
     }
     res.text = lines.join('\n');
     res.fb = fbHash(nes);
+    if (entry.count) {
+        const m = new RegExp(entry.count.pattern).exec(res.text);
+        const max = entry.count.max === undefined ? Infinity : entry.count.max;
+        if (/\bFAIL(ED)?\b/i.test(res.text)) { res.status = 'FAIL'; res.message = 'FAILED: ' + oneLine(res.text); }
+        else if (!m) { res.status = 'TIMEOUT'; res.message = `no "${entry.count.pattern}" line after ${limit} frames | screen: ${oneLine(res.text) || '(blank)'}`; }
+        else {
+            const n = +m[1];
+            res.status = (n >= (entry.count.min | 0) && n <= max) ? 'PASS' : 'FAIL';
+            res.message = `${m[0].trim()} (accepted range ${entry.count.min | 0}..${max === Infinity ? 'any' : max})`;
+        }
+        return res;
+    }
     if (entry.info) { res.status = 'UNKNOWN'; res.message = 'informational output, no pass/fail: ' + oneLine(res.text, 140); return res; }
     if (!verdict) {
         res.status = 'TIMEOUT';

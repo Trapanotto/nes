@@ -338,10 +338,26 @@ class Mapper3 extends Mapper {
 // ============================================================================
 // Mapper 4 (MMC3) - Super Mario Bros. 3, Mega Man 3-6, Kirby, ...
 // ============================================================================
+//
+// Revisions (this.rev, chosen in load()):
+//   'mmc3b' (default) Sharp MMC3B/C, "new" IRQ: fires whenever the counter is 0
+//                     after a clock (also after a reload with 0).
+//   'mmc3a'           Sharp MMC3A / NEC, "old" IRQ: fires only if the counter
+//                     went from non-zero to 0 by decrementing, or if it was
+//                     reloaded to 0 after a $C001 reload request.
+//   'mmc6'            old IRQ plus the MMC6's 1 KB PRG RAM at $7000-$7FFF with
+//                     per-half read/write enables ($8000 bit 5, $A001 bits 7-4).
+// Selection: NES 2.0 submapper (1 = MMC6, 4 = MMC3A/NEC; the iNES default is
+// 'mmc3b') or `mapper.revOverride` ('mmc3b'|'mmc3a'|'mmc6'; nes.loadROM sets it
+// from opts.mapperRev).  Mapper 206 always stays 'mmc3b'.
 class Mapper4 extends Mapper {
     constructor(nes) {
         super(nes);
         this.id = 4;
+        this.rev = 'mmc3b';
+        this.revOverride = null;
+        this.mmc6RamEn = false;      // MMC6: $8000 bit 5
+        this.mmc6Ctl = 0;            // MMC6: $A001 bits 7-4
         this.bankSelect = 0;
         this.bankData = new Uint8Array(8);
         this.prgMode = 0;
@@ -352,7 +368,44 @@ class Mapper4 extends Mapper {
         this.irqReload = false;
     }
 
+    static resolveRev(override, submapper) {
+        if (override === 'mmc3b' || override === 'mmc3a' || override === 'mmc6') return override;
+        return submapper === 1 ? 'mmc6' : submapper === 4 ? 'mmc3a' : 'mmc3b';
+    }
+
+    load(prgRom, chrRom, mirroring, fourScreen) {
+        this.rev = this.id === 4 ? Mapper4.resolveRev(this.revOverride, this.submapper | 0) : 'mmc3b';
+        // MMC6 PRG RAM has its own access rules; the plain MMC3 path stays untouched (hot path)
+        if (this.rev === 'mmc6') {
+            this.cpuRead = Mapper4.prototype.cpuReadMmc6;
+            this.cpuWrite = Mapper4.prototype.cpuWriteMmc6;
+        } else {
+            delete this.cpuRead;
+            delete this.cpuWrite;
+        }
+        super.load(prgRom, chrRom, mirroring, fourScreen);
+    }
+
+    // MMC6: 1 KB at $7000-$7FFF (mirrored), two 512-byte halves. $A001: bit 7 read
+    // $7200-$73FF, bit 6 write it, bit 5 read $7000-$71FF, bit 4 write it; writes
+    // need the read enable of the same half. A half without read enable reads 0
+    // (like the disabled RAM of the other mappers here); $6000-$6FFF has no RAM.
+    cpuReadMmc6(addr) {
+        if (addr >= 0x8000) return this.prgRom[this.prgMap[(addr >> 13) & 3] + (addr & 0x1FFF)];
+        if (addr >= 0x7000 && (this.mmc6Ctl & ((addr & 0x200) ? 0x80 : 0x20))) return this.prgRam[addr & 0x3FF];
+        return 0;
+    }
+
+    cpuWriteMmc6(addr, val) {
+        if (addr >= 0x8000) { this.writeRegister(addr, val); return; }
+        if (addr < 0x7000) return;
+        const rd = (addr & 0x200) ? 0x80 : 0x20, wr = (addr & 0x200) ? 0x40 : 0x10;
+        if ((this.mmc6Ctl & rd) && (this.mmc6Ctl & wr)) this.prgRam[addr & 0x3FF] = val;
+    }
+
     reset() {
+        this.mmc6RamEn = false;
+        this.mmc6Ctl = 0;
         this.bankSelect = 0;
         this.bankData.set([0, 2, 4, 5, 6, 7, 0, 1]);
         this.prgMode = 0;
@@ -392,6 +445,8 @@ class Mapper4 extends Mapper {
                     this.bankSelect = val & 7;
                     this.prgMode = (val >> 6) & 1;
                     this.chrMode = (val >> 7) & 1;
+                    this.mmc6RamEn = (val & 0x20) !== 0;
+                    if (!this.mmc6RamEn) this.mmc6Ctl = 0;   // MMC6: RAM off forces $A001 to 0
                 } else {
                     this.bankData[this.bankSelect] = val;
                 }
@@ -400,6 +455,8 @@ class Mapper4 extends Mapper {
             case 1:
                 if (even) {
                     if (!this.fourScreen) this.mirroring = (val & 1) ? 0 : 1;
+                } else if (this.rev === 'mmc6') {
+                    if (this.mmc6RamEn) this.mmc6Ctl = val & 0xF0;   // ignored while $8000 bit 5 is 0
                 } else {
                     this.prgRamEnabled = (val & 0x80) !== 0;
                     this.prgRamWritable = (val & 0x40) === 0;
@@ -429,13 +486,15 @@ class Mapper4 extends Mapper {
     // raised whenever the counter is 0 after the clock (also when it was
     // reloaded with 0).
     a12Rise() {
-        if (this.irqCounter === 0 || this.irqReload) {
+        const was = this.irqCounter, reload = this.irqReload;
+        if (was === 0 || reload) {
             this.irqCounter = this.irqLatch;
         } else {
             this.irqCounter--;
         }
         this.irqReload = false;
-        if (this.irqCounter === 0 && this.irqEnabled) {
+        // 'mmc3a'/'mmc6' (old behaviour): no IRQ for a reload to 0 unless it was requested via $C001
+        if (this.irqCounter === 0 && this.irqEnabled && (this.rev === 'mmc3b' || was !== 0 || reload)) {
             this.nes.cpu.setIRQ(IRQ_MAPPER, true);
         }
     }
@@ -446,8 +505,17 @@ class Mapper4 extends Mapper {
             prgMode: this.prgMode, chrMode: this.chrMode,
             irqCounter: this.irqCounter, irqLatch: this.irqLatch,
             irqEnabled: this.irqEnabled, irqReload: this.irqReload,
-            prgRamEnabled: this.prgRamEnabled, prgRamWritable: this.prgRamWritable
+            prgRamEnabled: this.prgRamEnabled, prgRamWritable: this.prgRamWritable,
+            rev: this.rev, mmc6RamEn: this.mmc6RamEn, mmc6Ctl: this.mmc6Ctl
         };
+    }
+
+    // The revision belongs to the cartridge: a state saved with another one is rejected
+    // (states without `rev` predate the revisions and mean 'mmc3b').
+    loadState(s) {
+        const rev = s && s.regs && s.regs.rev;
+        if (rev !== undefined ? rev !== this.rev : this.rev !== 'mmc3b') return false;
+        return super.loadState(s);
     }
 
     loadRegs(r) {
@@ -461,6 +529,8 @@ class Mapper4 extends Mapper {
         this.irqReload = !!r.irqReload;
         this.prgRamEnabled = r.prgRamEnabled !== false;
         this.prgRamWritable = r.prgRamWritable !== false;
+        this.mmc6RamEn = !!r.mmc6RamEn;
+        this.mmc6Ctl = (r.mmc6Ctl | 0) & 0xF0;
         // the CPU saves its own IRQ line state
     }
 }

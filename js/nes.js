@@ -166,6 +166,8 @@ class NES {
         this.mapper = new (MapperClass || Mapper)(this);
         // NES 2.0 submapper (0 for iNES 1.0); read by mappers that have variants (19, 85)
         this.mapper.submapper = (flags7 & 0x0C) === 0x08 ? header[8] >> 4 : 0;
+        // optional explicit board revision (MMC3: 'mmc3b' | 'mmc3a' | 'mmc6'), overrides the submapper
+        if (opts && opts.mapperRev) this.mapper.revOverride = String(opts.mapperRev).toLowerCase();
 
         this.mapper.load(prgRom, chrRom, mirroring, fourScreen);
         // Cartridge has battery-backed PRG RAM ($6000-$7FFF) that should persist

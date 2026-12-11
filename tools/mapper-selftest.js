@@ -248,6 +248,120 @@ function testMMC3() {
     r.m.ppuWrite(0x0800, 0x44); eq(r.m.ppuRead(0x0800), 0x44, 'MMC3 chr ram');
 }
 
+// MMC3 revisions: 'mmc3b' (default, "new" IRQ), 'mmc3a' (NEC/old IRQ), 'mmc6' (old IRQ + 1 KB RAM at $7000).
+// Expectations follow https://www.nesdev.org/wiki/MMC3 (IRQ specifics) and https://www.nesdev.org/wiki/MMC6.
+function mk4(over, sub, name) {
+    const nes = fakeNes();
+    const m = new NEW[name || 'Mapper4'](nes);
+    m.submapper = sub | 0; m.revOverride = over || null;
+    const prg = randBytes(128 * 1024, 7), chr = randBytes(64 * 1024, 8);
+    m.load(prg, chr, 1, false);
+    return { m, nes, prg, chr, irq: () => nes.cpu.irqLine & 4 };
+}
+function testMMC3Revisions() {
+    // selection: default / submapper / override (override wins), 206 never changes
+    eq(mk4().m.rev, 'mmc3b', 'rev default (iNES)');
+    eq(mk4(null, 0).m.rev, 'mmc3b', 'rev submapper 0');
+    eq(mk4(null, 1).m.rev, 'mmc6', 'rev submapper 1 = MMC6');
+    eq(mk4(null, 4).m.rev, 'mmc3a', 'rev submapper 4 = MMC3A/NEC');
+    eq(mk4(null, 2).m.rev, 'mmc3b', 'rev unknown submapper -> default');
+    eq(mk4('mmc3a', 0).m.rev, 'mmc3a', 'rev override mmc3a');
+    eq(mk4('mmc6', 4).m.rev, 'mmc6', 'rev override beats submapper');
+    eq(mk4('mmc3b', 4).m.rev, 'mmc3b', 'rev override mmc3b beats submapper 4');
+    eq(mk4('bogus', 4).m.rev, 'mmc3a', 'rev invalid override ignored');
+    eq(mk4('mmc6', 1, 'Mapper206').m.rev, 'mmc3b', 'mapper 206 stays mmc3b');
+
+    // IRQ scenarios; steps: 'L<n>' write $C000 latch, 'R' write $C001, 'E' enable ($E001), 'D' disable ($E000),
+    // 'C' clock; result = IRQ line after every 'C'. Expected per revision written out by hand.
+    const run = (rev, steps) => {
+        const t = mk4(rev); const out = [];
+        for (const s of steps.split(' ')) {
+            if (s[0] === 'L') t.m.cpuWrite(0xC000, +s.slice(1));
+            else if (s === 'R') t.m.cpuWrite(0xC001, 0);
+            else if (s === 'E') t.m.cpuWrite(0xE001, 0);
+            else if (s === 'D') t.m.cpuWrite(0xE000, 0);
+            else { t.m.a12Rise(); out.push(t.irq() ? 1 : 0); }
+        }
+        return out.join('');
+    };
+    const cases = [
+        // [steps, mmc3b, mmc3a]
+        // latch 2: reload, 1, 0 -> IRQ on the decrement to 0 in both
+        ['L2 E C C C', '001', '001'],
+        // after that the counter is 0: next clock reloads 0 (latch 0) -> new: IRQ again, old: no new IRQ
+        // (line is acknowledged with D/E in between so the level shows only fresh IRQs)
+        ['L2 E C C C L0 D E C', '0011', '0010'],
+        // reload to 0 via the natural 0 -> reload path with latch 0: new fires, old does not
+        ['L0 E C', '1', '0'],
+        ['L0 E C C C', '111', '000'],
+        // $C001 request + reload to 0: both fire
+        ['L5 E C R L0 C', '01', '01'],
+        // $C001 request while the counter is already 0 and latch 0 (old: reload flag set -> fires)
+        ['L0 E C D R E C', '1' + '1', '0' + '1'],
+        // non-zero reload value never fires on the reload clock
+        ['L3 E C', '0', '0'],
+        // disabled: counter still runs, no IRQ
+        ['L1 C C C', '000', '000']
+    ];
+    for (const [steps, b, a] of cases) {
+        eq(run('mmc3b', steps), b, `MMC3B IRQ [${steps}]`);
+        eq(run('mmc3a', steps), a, `MMC3A IRQ [${steps}]`);
+        eq(run('mmc6', steps), a, `MMC6 IRQ [${steps}] (old behaviour)`);
+    }
+
+    // PRG RAM: mmc3a keeps the MMC3 RAM behaviour; MMC6 RAM at $7000-$7FFF
+    const a = mk4('mmc3a');
+    a.m.cpuWrite(0x6000, 0x41); eq(a.m.cpuRead(0x6000), 0x41, 'MMC3A RAM at $6000');
+    a.m.cpuWrite(0xA001, 0x00); eq(a.m.cpuRead(0x6000), 0, 'MMC3A RAM disabled by $A001');
+    const t = mk4('mmc6'), m = t.m, w = (x, v) => m.cpuWrite(x, v), r = x => m.cpuRead(x);
+    w(0x6000, 0x11); eq(r(0x6000), 0, 'MMC6 no RAM at $6000');
+    w(0x7000, 0x22); eq(r(0x7000), 0, 'MMC6 RAM off at power-on (no write, read 0)');
+    w(0xA001, 0xF0); w(0x7000, 0x22); eq(r(0x7000), 0, 'MMC6 $A001 ignored while $8000 bit 5 is 0');
+    w(0x8000, 0x20);
+    w(0xA001, 0xF0);                                       // both halves read + write
+    w(0x7000, 0x33); w(0x7200, 0x44);
+    eq(r(0x7000), 0x33, 'MMC6 half 0 write/read'); eq(r(0x7200), 0x44, 'MMC6 half 1 write/read');
+    eq(r(0x7400), 0x33, 'MMC6 1 KB mirror $7400'); eq(r(0x7A00), 0x44, 'MMC6 1 KB mirror $7A00');
+    eq(r(0x7FFF), r(0x73FF), 'MMC6 mirror at the top');
+    w(0x7FFF, 0x55); eq(r(0x73FF), 0x55, 'MMC6 write through mirror');
+    w(0xA001, 0xA0);                                       // read both halves (bits 5, 7), no write bits
+    w(0x7000, 0x66); w(0x7200, 0x77);
+    eq(r(0x7000), 0x33, 'MMC6 read-only half 0 not written'); eq(r(0x7200), 0x44, 'MMC6 read-only half 1 not written');
+    w(0xA001, 0xB0);                                       // reads both, write half 0 only (bit 4)
+    w(0x7000, 0x66); w(0x7200, 0x77);
+    eq(r(0x7000), 0x66, 'MMC6 bit 4 enables writes to $7000-$71FF'); eq(r(0x7200), 0x44, 'MMC6 $7200 stays write protected');
+    w(0xA001, 0x40);                                       // half 1: write enable without read enable
+    w(0x7200, 0x88); eq(r(0x7200), 0, 'MMC6 half 1 not readable (reads 0)'); eq(r(0x7000), 0, 'MMC6 half 0 not readable');
+    w(0xA001, 0xE0);                                       // read half 0 (bit 5) + half 1 (bit 7) + write half 1 (bit 6)
+    eq(r(0x7200), 0x44, 'MMC6 write without read enable did not write');
+    w(0x7200, 0x99); eq(r(0x7200), 0x99, 'MMC6 bit 6 enables writes to $7200-$73FF');
+    w(0xA001, 0x20); eq(r(0x7000), 0x66, 'MMC6 only half 0 readable'); eq(r(0x7200), 0, 'MMC6 half 1 reads 0 when only half 0 enabled');
+    w(0x8000, 0x00);                                       // bit 5 cleared: RAM disabled, $A001 forced to 0
+    eq(r(0x7000), 0, 'MMC6 $8000 bit 5 clear disables RAM');
+    w(0x8000, 0x20); eq(r(0x7000), 0, 'MMC6 $A001 stays 0 after re-enabling bit 5');
+    w(0xA001, 0xA0); eq(r(0x7000), 0x66, 'MMC6 contents retained');
+    // PRG/CHR banking unchanged in MMC6, mirroring register works
+    checkPrg(t, [0, 1, 14, 15], 'MMC6 PRG power-on banking');
+    w(0xA000, 1); eq(m.mirroring, 0, 'MMC6 mirroring register');
+
+    // savestate: revision and MMC6 registers round-trip; other revisions' states are rejected
+    const st = JSON.parse(JSON.stringify(m.saveState()));
+    eq(st.regs.rev, 'mmc6', 'state carries rev');
+    const t2 = mk4('mmc6');
+    ok(t2.m.loadState(st), 'MMC6 state accepted');
+    eq(t2.m.cpuRead(0x7000), 0x66, 'MMC6 RAM+enable restored'); eq(t2.m.cpuRead(0x7200), 0x99, 'MMC6 half enables restored');
+    eq(mk4('mmc3b').m.loadState(st), false, 'MMC3B rejects MMC6 state');
+    eq(mk4('mmc3a').m.loadState(st), false, 'MMC3A rejects MMC6 state');
+    eq(mk4('mmc6').m.loadState(mk4('mmc3a').m.saveState()), false, 'MMC6 rejects MMC3A state');
+    const old = JSON.parse(JSON.stringify(mk4('mmc3b').m.saveState())); delete old.regs.rev;
+    ok(mk4('mmc3b').m.loadState(old), 'state without rev loads into MMC3B (older saves)');
+    eq(mk4('mmc3a').m.loadState(old), false, 'state without rev rejected by MMC3A');
+    // old-IRQ counter state round trip keeps the behaviour
+    const u = mk4('mmc3a'); u.m.cpuWrite(0xC000, 0); u.m.cpuWrite(0xE001, 0);
+    const u2 = mk4('mmc3a'); ok(u2.m.loadState(JSON.parse(JSON.stringify(u.m.saveState()))), 'MMC3A state accepted');
+    u2.m.a12Rise(); eq(u2.irq(), 0, 'MMC3A: reload to 0 after state load still no IRQ');
+}
+
 function testAxROM() {
     const t = make(NEW, 'Mapper7', 128, 0, 1);
     eq(t.m.mirroring, 2, 'AxROM initial single-screen lower');
@@ -1071,7 +1185,7 @@ function testDifferential() {
     diffTestRamParts('Mapper2', 128, 0);
 }
 
-for (const f of [testMMC4, testVRC24, testVRC6, testVRC6Audio, testVRC6Chr, testFME7, test5BAudio, testNROM, testMMC1real, testUxROM, testCNROM, testMMC3, testAxROM, testMMC2, testGxROM,
+for (const f of [testMMC4, testVRC24, testVRC6, testVRC6Audio, testVRC6Chr, testFME7, test5BAudio, testNROM, testMMC1real, testUxROM, testCNROM, testMMC3, testMMC3Revisions, testAxROM, testMMC2, testGxROM,
     testCamerica, testExtras, testSavestates, testDifferential]) {
     const before = failures;
     try { f(); } catch (e) { failures++; console.log(`EXCEPTION in ${f.name}: ${e.stack}`); }
