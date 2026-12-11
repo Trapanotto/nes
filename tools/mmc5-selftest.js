@@ -10,7 +10,9 @@
 //     rendered frames compared pixel by pixel with an independent model
 //     (normal / 8x16 B set / extended attributes / fill / ExRAM nametable /
 //     sprites), scanline IRQ timing and in-frame flag;
-//  3) savestate round trips.
+//  3) audio: pulse period / duty / length / envelope, $5015, PCM write mode
+//     and IRQ, mix levels, hook-up as expansion audio;
+//  4) savestate round trips.
 // Exit code != 0 on failure.
 const fs = require('fs');
 const path = require('path');
@@ -545,6 +547,117 @@ function testIrqSystem() {
     eq(n2.mapper.irqCompare, 150, 'state $5203');
 }
 
+// ============================ audio ========================================
+const PULSE_LEVEL = n => n ? 95.52 / (8128 / n + 100) : 0;       // APU pulse mixer formula
+const PCM_LEVEL = v => v ? 163.67 / (24329 / v + 100) : 0;       // APU TND formula with DMC level v
+const LEN = [10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14, 12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30];
+
+function testAudio() {
+    // pulse period: one waveform period = 16 * (P + 1) CPU cycles (timer at the APU rate, 8 steps)
+    for (const P of [0x0FE, 0x003, 0x000, 0x7FF, 0x155]) {
+        for (const ch of [0, 1]) {
+            const t = make();
+            const m = t.m, base = 0x5000 + ch * 4;
+            W(t, 0x5015, 1 << ch);
+            W(t, base, 0x80 | 0x30 | 15);          // duty 50 %, halt, constant volume 15
+            W(t, base + 2, P & 0xFF); W(t, base + 3, (P >> 8) | 0x08);
+            const rises = [];
+            let prev = m.audioOutput(), cyc = 0;
+            const total = 16 * (P + 1) * 6 + 40;
+            for (; cyc < total; cyc++) {
+                m.audioClock(1);
+                const lv = m.audioOutput();
+                if (lv > prev) rises.push(cyc);
+                prev = lv;
+            }
+            ok(rises.length >= 3, `pulse ${ch + 1} P=${P} toggles (${rises.length} rises)`);
+            for (let i = 1; i < rises.length; i++) eq(rises[i] - rises[i - 1], 16 * (P + 1), `pulse ${ch + 1} P=${P} period in CPU cycles`);
+            eq(m.audioOutput() === 0 || Math.abs(m.audioOutput() - PULSE_LEVEL(15)) < 1e-12, true, `pulse ${ch + 1} level = APU pulse at 15`);
+        }
+    }
+    // duty cycles: high steps per 8 (12.5 %, 25 %, 50 %, 75 %)
+    for (const [duty, high] of [[0, 1], [1, 2], [2, 4], [3, 6]]) {
+        const t = make(); const m = t.m;
+        W(t, 0x5015, 1); W(t, 0x5000, (duty << 6) | 0x30 | 8); W(t, 0x5002, 9); W(t, 0x5003, 0x08);
+        let hi = 0;
+        for (let i = 0; i < 16 * 10 * 4; i++) { m.audioClock(1); if (m.audioOutput() > 0) hi++; }
+        eq(hi, high * 2 * 10 * 4, `duty ${duty}: high cycles`);
+        eq(Math.abs(m.audioOutput() - PULSE_LEVEL(8)) < 1e-12 || m.audioOutput() === 0, true, 'volume 8 level');
+    }
+    // $5001 (sweep) has no effect; periods < 8 are not muted
+    {
+        const t = make(); const m = t.m;
+        W(t, 0x5015, 1); W(t, 0x5000, 0xBF); W(t, 0x5002, 2); W(t, 0x5003, 0x08); W(t, 0x5001, 0xFF);
+        eq(m.pulse1.period, 2, '$5001 ignored');
+        let any = false; for (let i = 0; i < 64; i++) { m.audioClock(1); if (m.audioOutput() > 0) any = true; }
+        ok(any, 'period 2 not silenced');
+    }
+    // length counter: loaded from the APU table, -1 every 7457 CPU cycles (~240 Hz), status in $5015
+    for (const idx of [0, 1, 3, 9, 0x1F]) {
+        const t = make(); const m = t.m;
+        W(t, 0x5015, 3); W(t, 0x5004, 0x10 | 5); W(t, 0x5007, idx << 3);
+        eq(m.readLow(0x5015), 2, `length ${LEN[idx]} loaded -> $5015 bit 1`);
+        m.audioClock(7457 * (LEN[idx] - 1));
+        eq(m.readLow(0x5015), 2, `length index ${idx}: still running after ${LEN[idx] - 1} clocks`);
+        m.audioClock(7457);
+        eq(m.readLow(0x5015), 0, `length index ${idx}: expired after ${LEN[idx]} clocks`);
+    }
+    {
+        const t = make(); const m = t.m;
+        W(t, 0x5015, 1); W(t, 0x5000, 0x20); W(t, 0x5003, 0x18);
+        m.audioClock(7457 * 10); eq(m.readLow(0x5015), 1, 'halt keeps the length');
+        W(t, 0x5015, 0); eq(m.readLow(0x5015), 0, '$5015 disable clears the length');
+        W(t, 0x5003, 0x18); eq(m.readLow(0x5015), 0, 'no length load while disabled');
+    }
+    // envelope: starts at 15 on the first clock after $5003, then -1 every (V + 1) clocks
+    {
+        const t = make(); const m = t.m, p = m.pulse1;
+        W(t, 0x5015, 1); W(t, 0x5000, 0x80 | 2); W(t, 0x5002, 0); W(t, 0x5003, 0xF8);
+        const vols = [];
+        for (let k = 0; k < 12; k++) { m.audioClock(7457); vols.push(p.envVol); }
+        eq(vols.join(','), '15,15,15,14,14,14,13,13,13,12,12,12', 'envelope decay with period 2');
+    }
+    // PCM write mode, IRQ
+    {
+        const t = make(); const m = t.m, cpu = t.nes.cpu;
+        W(t, 0x5011, 0x80);
+        ok(Math.abs(m.audioOutput() - PCM_LEVEL(0x80)) < 1e-12, 'PCM level 0x80');
+        W(t, 0x5011, 0x00);
+        ok(Math.abs(m.audioOutput() - PCM_LEVEL(0x80)) < 1e-12, 'writing 0 keeps the output');
+        eq(cpu.irqLine & 4, 0, 'PCM IRQ disabled: no /IRQ');
+        eq(m.readLow(0x5010), 0x00, '$5010 read: flag only with enable');
+        W(t, 0x5010, 0x80); W(t, 0x5011, 0x00);
+        eq(cpu.irqLine & 4, 4, 'PCM IRQ on 0 write');
+        eq(m.readLow(0x5010), 0x80, '$5010 read: IRQ flag');
+        eq(cpu.irqLine & 4, 0, '$5010 read acknowledges');
+        W(t, 0x5011, 0x00); W(t, 0x5011, 0x40);
+        eq(cpu.irqLine & 4, 0, 'non-zero write clears the trip flag');
+        W(t, 0x5010, 0x01); W(t, 0x5011, 0x20);
+        ok(Math.abs(m.audioOutput() - PCM_LEVEL(0x40)) < 1e-12, 'read mode ignores $5011 writes');
+        // both pulses at 15 + PCM: pulses through the pulse table, PCM on its own
+        W(t, 0x5015, 3); W(t, 0x5000, 0xFF); W(t, 0x5004, 0xFF);
+        W(t, 0x5002, 0x40); W(t, 0x5006, 0x40); W(t, 0x5003, 0x08); W(t, 0x5007, 0x08);
+        let seen = false;
+        for (let i = 0; i < 2000; i++) {
+            m.audioClock(1);
+            if (Math.abs(m.audioOutput() - (PULSE_LEVEL(30) + PCM_LEVEL(0x40))) < 1e-12) seen = true;
+        }
+        ok(seen, 'mix: both pulses high = pulse table[30] + PCM');
+    }
+    // whole core: hooked up as expansion audio
+    {
+        const { nes } = boot();
+        ok(nes.apu.expAudio === nes.mapper, 'APU expAudio = MMC5 mapper');
+        ok(nes.mapperClock, 'cpuClock hook active');
+        nes.cpuWrite(0x5015, 1); nes.cpuWrite(0x5000, 0xBF); nes.cpuWrite(0x5002, 0x80); nes.cpuWrite(0x5003, 0x08);
+        nes.stepFrame();
+        const before = nes.mapper.pulse1.pos;
+        nes.stepFrame();
+        ok(nes.mapper.pulse1.pos !== before || nes.mapper.pulse1.len > 0, 'pulse runs with the CPU');
+        eq(nes.mapper.readLow(0x5015) & 1, 1, 'pulse 1 length running in the core');
+    }
+}
+
 // ============================ savestates ===================================
 function testSavestate() {
     const t = make();
@@ -556,6 +669,10 @@ function testSavestate() {
     W(t, 0x5104, 2); W(t, 0x5C10, 0xAB); W(t, 0x5105, 0x9C); W(t, 0x5106, 0x12); W(t, 0x5107, 3);
     W(t, 0x5113, 6); W(t, 0x6100, 0xCD);
     W(t, 0x5205, 12); W(t, 0x5206, 34);
+    W(t, 0x5200, 0xC5); W(t, 0x5201, 77); W(t, 0x5202, 9); W(t, 0x5203, 120); W(t, 0x5204, 0x80);
+    W(t, 0x5015, 3); W(t, 0x5000, 0x9A); W(t, 0x5002, 0x33); W(t, 0x5003, 0x29);
+    W(t, 0x5004, 0x45); W(t, 0x5006, 0x07); W(t, 0x5007, 0x51); W(t, 0x5011, 0x66); W(t, 0x5010, 0x80);
+    m.audioClock(12345);
     const s = JSON.parse(JSON.stringify(m.saveState()));
     const u = make();
     ok(u.m.loadState(s), 'MMC5 state accepted');
@@ -566,11 +683,22 @@ function testSavestate() {
     }
     eq(u.m.readLow(0x5C10), 0xAB, 'state ExRAM'); eq(u.m.readLow(0x5205), (12 * 34) & 0xFF, 'state multiplier');
     eq(u.m.ntMap, 0x9C, 'state $5105'); eq(u.m.fillTile, 0x12, 'state fill tile');
+    for (const k of ['splitCtl', 'splitScroll', 'splitBank', 'irqCompare', 'irqEnabled', 'pcm', 'pcmIrqEn'])
+        eq(u.m[k], m[k], `state ${k}`);
+    let same = true;
+    for (let i = 0; i < 40000; i += 7) {
+        m.audioClock(7); u.m.audioClock(7);
+        if (m.audioOutput() !== u.m.audioOutput() || m.readLow(0x5015) !== u.m.readLow(0x5015)) { same = false; break; }
+    }
+    ok(same, 'audio identical after state load');
+    // a state without the audio part (older layout) loads with silent audio
+    const old = JSON.parse(JSON.stringify(s)); delete old.regs.audio;
+    const o = make(); ok(o.m.loadState(old), 'state without audio accepted'); eq(o.m.audioOutput(), 0, 'no audio state -> silent');
     const foreign = JSON.parse(JSON.stringify(s)); foreign.mapper = 4;
     ok(!make().m.loadState(foreign), 'foreign state rejected');
 }
 
-for (const f of [testPrg, testChr, testNametables, testRender, testSplit, testIrqUnit, testIrqSystem, testSavestate]) {
+for (const f of [testPrg, testChr, testNametables, testRender, testSplit, testIrqUnit, testIrqSystem, testAudio, testSavestate]) {
     const before = failures;
     try { f(); } catch (e) { failures++; console.log(`EXCEPTION in ${f.name}: ${e.stack}`); }
     console.log(`${failures === before ? 'ok  ' : 'FAIL'} ${f.name}`);

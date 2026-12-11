@@ -1089,6 +1089,93 @@ class Mapper25 extends MapperVRC4x {
 // modes 0/1 are accepted at any time; no MMC5A extras ($5207-$520A, $5800).
 // ----------------------------------------------------------------------------
 const MMC5_LINE_GAP = 400;       // PPU dots: more than this between two detected lines = new frame
+
+// MMC5 audio (NESdev "MMC5 audio"): two pulse channels like the 2A03 pulses
+// without sweep ($5000-$5003, $5004-$5007; periods < 8 are not silenced) and
+// an 8-bit PCM DAC ($5011 in write mode; writing 0 leaves the output and sets
+// the PCM IRQ flag, $5010 bit 7 enables the IRQ, reading $5010 returns and
+// clears it).  Envelope and length counter are clocked together at ~240 Hz
+// (every 7457 CPU cycles, no frame sequencer); the timers run at the APU rate
+// (every other CPU cycle).  $5015: bits 0/1 enable the pulses / read back
+// "length counter > 0".  Levels follow the APU mixer (pulses through the pulse
+// table, PCM v like a DMC level of v on the TND table); the inverted polarity
+// of the real chip is not reproduced (only a DC/phase difference).
+// PCM read mode ($5010 bit 0) is not implemented.
+const MMC5_LENGTH = new Uint8Array([
+    10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
+    12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30
+]);
+const MMC5_DUTY = new Uint8Array([0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1]);
+const MMC5_FRAME_CYCLES = 7457;
+const MMC5_PULSE_MIX = new Float64Array(31);
+const MMC5_PCM_MIX = new Float64Array(256);
+for (let i = 1; i < 31; i++) MMC5_PULSE_MIX[i] = 95.52 / (8128 / i + 100);
+for (let i = 1; i < 256; i++) MMC5_PCM_MIX[i] = 163.67 / (24329 / i + 100);
+
+class Mmc5Pulse {
+    constructor() { this.reset(); }
+    reset() {
+        this.enabled = false; this.len = 0; this.period = 0; this.timer = 0;
+        this.duty = 0; this.pos = 0; this.halt = false; this.constVol = false; this.vol = 0;
+        this.envStart = false; this.envDiv = 0; this.envVol = 0; this.out = 0;
+    }
+    update() {
+        this.out = (this.len > 0 && MMC5_DUTY[(this.duty << 3) | this.pos]) ? (this.constVol ? this.vol : this.envVol) : 0;
+    }
+    write(r, v) {
+        if (r === 0) {
+            this.duty = v >> 6; this.halt = (v & 0x20) !== 0; this.constVol = (v & 0x10) !== 0; this.vol = v & 15;
+        } else if (r === 2) {
+            this.period = (this.period & 0x700) | v;
+        } else if (r === 3) {
+            this.period = (this.period & 0xFF) | ((v & 7) << 8);
+            if (this.enabled) this.len = MMC5_LENGTH[v >> 3];
+            this.pos = 0;
+            this.envStart = true;
+        }
+        this.update();
+    }
+    setEnabled(on) {
+        this.enabled = on;
+        if (!on) { this.len = 0; this.update(); }
+    }
+    // `ticks` APU cycles: the timer reloads with `period` and steps the sequencer when it passes 0
+    clock(ticks) {
+        const t = this.timer;
+        if (ticks <= t) { this.timer = t - ticks; return; }
+        ticks -= t + 1;
+        const p = this.period + 1;
+        this.pos = (this.pos + 1 + Math.floor(ticks / p)) & 7;
+        this.timer = this.period - (ticks % p);
+        this.update();
+    }
+    // ~240 Hz: envelope and length counter
+    quarter() {
+        if (this.envStart) { this.envStart = false; this.envVol = 15; this.envDiv = this.vol; }
+        else if (this.envDiv > 0) this.envDiv--;
+        else {
+            this.envDiv = this.vol;
+            if (this.envVol > 0) this.envVol--;
+            else if (this.halt) this.envVol = 15;
+        }
+        if (!this.halt && this.len > 0) this.len--;
+        this.update();
+    }
+    save() {
+        return { enabled: this.enabled, len: this.len, period: this.period, timer: this.timer, duty: this.duty, pos: this.pos,
+            halt: this.halt, constVol: this.constVol, vol: this.vol, envStart: this.envStart, envDiv: this.envDiv, envVol: this.envVol };
+    }
+    load(s) {
+        this.reset();
+        if (!s) return;
+        this.enabled = !!s.enabled; this.len = s.len & 0xFF; this.period = s.period & 0x7FF;
+        this.timer = Math.min(s.timer & 0x7FF, this.period); this.duty = s.duty & 3; this.pos = s.pos & 7;
+        this.halt = !!s.halt; this.constVol = !!s.constVol; this.vol = s.vol & 15;
+        this.envStart = !!s.envStart; this.envDiv = s.envDiv & 15; this.envVol = s.envVol & 15;
+        this.update();
+    }
+}
+
 class Mapper5 extends Mapper {
     constructor(nes) {
         super(nes);
@@ -1107,6 +1194,7 @@ class Mapper5 extends Mapper {
         this.tileOff = 0;       // its 4K CHR offset (modes 1/2)
         this.tilePal = 0;
         this.tileFy = 0;
+        this.pulse1 = new Mmc5Pulse(); this.pulse2 = new Mmc5Pulse();
         this.initRegs();
     }
 
@@ -1124,13 +1212,57 @@ class Mapper5 extends Mapper {
         this.irqCompare = 0; this.irqEnabled = false; this.irqPending = false;
         this.inFrame = false; this.irqCounter = 0; this.lastDetect = -1e9;
         this.lineIrq = false;
+        this.pulse1.reset(); this.pulse2.reset();
+        this.pcm = 0; this.pcmIrqEn = false; this.pcmTrip = false; this.pcmMode = 0;
+        this.apuPar = 0; this.frameCnt = MMC5_FRAME_CYCLES; this.level = 0;
     }
 
-    // ---- scanline IRQ ----
+    // ---- IRQ (scanline + PCM share the cartridge /IRQ line) ----
     updateIrq() {
         this.lineIrq = this.irqEnabled;
         const nes = this.nes;
-        if (nes && nes.cpu) nes.cpu.setIRQ(IRQ_MAPPER, this.irqPending && this.irqEnabled);
+        if (nes && nes.cpu) nes.cpu.setIRQ(IRQ_MAPPER, (this.irqPending && this.irqEnabled) || (this.pcmTrip && this.pcmIrqEn));
+    }
+
+    // ---- expansion audio ----
+    audioOutput() { return this.level; }
+
+    mixAudio() { this.level = MMC5_PULSE_MIX[this.pulse1.out + this.pulse2.out] + MMC5_PCM_MIX[this.pcm]; }
+
+    audioClock(n) {
+        const t = this.apuPar + n;
+        this.apuPar = t & 1;
+        const ticks = t >> 1;
+        if (ticks > 0) { this.pulse1.clock(ticks); this.pulse2.clock(ticks); }
+        this.frameCnt -= n;
+        while (this.frameCnt <= 0) {
+            this.frameCnt += MMC5_FRAME_CYCLES;
+            this.pulse1.quarter(); this.pulse2.quarter();
+        }
+        this.mixAudio();
+    }
+
+    cpuClock(cycles) { this.audioClock(cycles); }
+
+    writeAudio(addr, val) {
+        if (addr < 0x5008) {
+            const r = addr & 3;
+            if (r !== 1) (addr < 0x5004 ? this.pulse1 : this.pulse2).write(r, val);    // no sweep unit
+        } else if (addr === 0x5010) {
+            this.pcmMode = val & 1;
+            this.pcmIrqEn = (val & 0x80) !== 0;
+            this.updateIrq();
+        } else if (addr === 0x5011) {
+            if (this.pcmMode === 0) {
+                if (val === 0) this.pcmTrip = true;
+                else { this.pcmTrip = false; this.pcm = val; }
+                this.updateIrq();
+            }
+        } else if (addr === 0x5015) {
+            this.pulse1.setEnabled((val & 1) !== 0);
+            this.pulse2.setEnabled((val & 2) !== 0);
+        }
+        this.mixAudio();
     }
 
     // PPU hook: scanline detected (dot 4 of a rendered line 0-239).  A line
@@ -1242,6 +1374,13 @@ class Mapper5 extends Mapper {
     readLow(addr) {
         if (addr >= 0x5C00) return this.exMode >= 2 ? this.exram[addr & 0x3FF] : -1;
         switch (addr) {
+            case 0x5010: {
+                const v = (this.pcmTrip && this.pcmIrqEn) ? 0x80 : 0;
+                this.pcmTrip = false;
+                this.updateIrq();
+                return v;
+            }
+            case 0x5015: return (this.pulse1.len > 0 ? 1 : 0) | (this.pulse2.len > 0 ? 2 : 0);
             case 0x5204: {
                 if (this.nes.syncPPU) this.nes.syncPPU();
                 const v = (this.irqPending ? 0x80 : 0) | (this.inFrameNow() ? 0x40 : 0);
@@ -1277,6 +1416,7 @@ class Mapper5 extends Mapper {
             this.updateBanks();
             return;
         }
+        if (addr >= 0x5000 && addr <= 0x5015) { this.writeAudio(addr, val); return; }
         switch (addr) {
             case 0x5100: this.prgMode = val & 3; this.updateBanks(); break;
             case 0x5101: this.chrMode = val & 3; this.updateChr(); break;
@@ -1374,6 +1514,8 @@ class Mapper5 extends Mapper {
             splitCtl: this.splitCtl, splitScroll: this.splitScroll, splitBank: this.splitBank,
             irqCompare: this.irqCompare, irqEnabled: this.irqEnabled, irqPending: this.irqPending,
             inFrame: this.inFrame, irqCounter: this.irqCounter, lastDetect: this.lastDetect,
+            audio: { p1: this.pulse1.save(), p2: this.pulse2.save(), pcm: this.pcm, pcmIrqEn: this.pcmIrqEn,
+                pcmTrip: this.pcmTrip, pcmMode: this.pcmMode, apuPar: this.apuPar, frameCnt: this.frameCnt },
             exram: Array.from(this.exram), ramHi: Array.from(this.ramAll.subarray(8192))
         };
     }
@@ -1395,6 +1537,13 @@ class Mapper5 extends Mapper {
         this.inFrame = !!r.inFrame; this.irqCounter = r.irqCounter & 0xFF;
         this.lastDetect = typeof r.lastDetect === 'number' && isFinite(r.lastDetect) ? r.lastDetect : -1e9;
         this.lineIrq = this.irqEnabled;      // the CPU saves its own IRQ line state
+        const a = r.audio || {};
+        this.pulse1.load(a.p1); this.pulse2.load(a.p2);
+        this.pcm = a.pcm & 0xFF; this.pcmIrqEn = !!a.pcmIrqEn; this.pcmTrip = !!a.pcmTrip; this.pcmMode = a.pcmMode & 1;
+        this.apuPar = a.apuPar & 1;
+        const fc = a.frameCnt | 0;
+        this.frameCnt = (fc >= 1 && fc <= MMC5_FRAME_CYCLES) ? fc : MMC5_FRAME_CYCLES;
+        this.mixAudio();
         this.exram.fill(0);
         if (Array.isArray(r.exram) && r.exram.length === 1024) this.exram.set(r.exram);
         this.ramAll.fill(0, 8192);
