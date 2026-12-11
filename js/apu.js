@@ -374,6 +374,8 @@ class APU {
 
         // Audio sink state (survives reset())
         this.sink = null;
+        this.outputHeld = false;         // see holdOutput()
+        this.heldSink = null;
         this._audioInit = false;
         this.flushThreshold = 256;       // samples per chunk handed to the sink
         this.rateAdj = 0;                // dynamic rate control, fraction (|x| <= 0.005)
@@ -829,8 +831,9 @@ class APU {
 
     _attach(out) {
         if (!out.sink) return;
-        if (out.owner && out.owner !== this) out.owner.sink = null;
+        if (out.owner && out.owner !== this) { out.owner.sink = null; out.owner.heldSink = null; }
         out.owner = this;
+        if (this.outputHeld) { this.heldSink = out.sink; return; }
         this.sink = out.sink;
         this.bufferReadPos = this.bufferWritePos;   // discard anything produced while the node was starting
         this.rateAdj = 0;
@@ -846,6 +849,26 @@ class APU {
     setMuted(m) {
         NesAudioOutput.muted = !!m;
         NesAudioOutput.applyGain();
+    }
+
+    // Front end (fast-forward, rewind): while held, no samples go to the speaker. The emulation itself is
+    // unaffected (samples still go into audioBuffer, which drops the oldest when full); the sink runs dry and
+    // fades out without a click. On release everything queued meanwhile is discarded, so playback resumes
+    // with fresh samples instead of a burst of stale ones.
+    holdOutput(on) {
+        on = !!on;
+        if (on === !!this.outputHeld) return;
+        this.outputHeld = on;
+        if (on) {
+            this.heldSink = this.sink;
+            this.sink = null;
+        } else {
+            this.sink = this.heldSink || null;
+            this.heldSink = null;
+            this.bufferReadPos = this.bufferWritePos;
+            this.rateAdj = 0;
+            this._applyRate();
+        }
     }
 
     // Diagnostics for the UI: { kind, fill (samples), underruns, overruns, rateAdj }
