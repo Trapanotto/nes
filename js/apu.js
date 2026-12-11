@@ -497,9 +497,11 @@ class APU {
         this.sampleTimer = 0;
         this.lastKey = this._mixKey();
         const level = PULSE_MIX[this.lastKey & 31] + TND_MIX[this.lastKey >> 5];
+        const exp = this.expAudio ? this.expAudio.audioOutput() : 0;     // expansion level is part of the start state
+        this.expLast = exp;
         this.lastLevel = level;
-        this.blipSum = level;
-        this.hp1x = level; this.hp1y = 0;
+        this.blipSum = level + exp;
+        this.hp1x = level + exp; this.hp1y = 0;
         this.hp2x = 0; this.hp2y = 0;
         this.lpY = 0;
     }

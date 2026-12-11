@@ -375,6 +375,7 @@ class NES {
         this.apu.loadState(state.apu);
         if (this.mapper && this.mapper.loadState && state.mapper) {
             this.mapper.loadState(state.mapper);
+            this.apu.resyncOutput();      // the APU was resynchronised before the mapper (expansion level) was loaded
         }
         const t = state.timing;
         if (t) {
