@@ -676,6 +676,76 @@ function testAudio() {
     eq(a2.join(), a1.join(), 'audio continues identically after a savestate round trip');
 }
 
+// ============================================================================
+// Optional end-to-end test with the user's real BIOS (--fds-bios <file> / env NES_FDS_BIOS; skipped
+// without): a synthetic disk boots through the BIOS, its program calls the documented BIOS disk API
+// (AppendFile $E237, LoadFiles $E1F8; NESdev wiki "FDS BIOS") to append a file and load it back. The
+// BIOS verifies what it wrote (CRC) itself. Then the disk changes are moved to a fresh machine
+// (setDiskChanges), which boots again and finds the file there.
+// The license data the BIOS checks (224 bytes at $ED37, file "KYODAKU-" at PPU $2800) is copied from the
+// given BIOS file at runtime into the in-memory disk; nothing of the BIOS is stored in this file.
+function testBiosEndToEnd() {
+    const bi = process.argv.indexOf('--fds-bios');
+    const biosPath = bi > 0 ? process.argv[bi + 1] : process.env.NES_FDS_BIOS;
+    if (!biosPath) { console.log('BIOS end-to-end test skipped (no --fds-bios <file> / NES_FDS_BIOS)'); return; }
+    const bios = new Uint8Array(require('fs').readFileSync(biosPath));
+    const str = t => Array.from(t).map(ch => ch.charCodeAt(0));
+    const s = new Uint8Array(65500);
+    let o = 0;
+    const put = a => { s.set(a, o); o += a.length; };
+    const info = new Array(56).fill(0);
+    info[0] = 1; str('*NINTENDO-HVC*').forEach((v, i) => { info[1 + i] = v; });
+    info[0x10] = 0x54; info[0x11] = 0x53; info[0x12] = 0x54; info[0x13] = 0x20;   // name "TST"
+    info[0x19] = 2;                                                               // boot files: IDs 0..2
+    put(info);
+    put([2, 3]);
+    const file = (num, id, name, addr, data, type) => {
+        put([3, num, id, ...str(name.padEnd(8)), addr & 255, addr >> 8, data.length & 255, data.length >> 8, type]);
+        put([4, ...data]);
+    };
+    const code = new Array(0x120).fill(0);
+    const prog = [0x78, 0xA2, 0xFF, 0x9A, 0xA9, 0x00, 0x8D, 0x00, 0x20,   // SEI LDX #$FF TXS LDA #0 STA $2000
+        0x20, 0x37, 0xE2, 0x80, 0x60, 0x90, 0x60,                       // JSR AppendFile (DiskID $6080, header $6090)
+        0x8D, 0x00, 0x03,                                               // STA $0300 (error)
+        0x20, 0xF8, 0xE1, 0x80, 0x60, 0xB0, 0x60,                       // JSR LoadFiles (DiskID $6080, list $60B0)
+        0x8D, 0x01, 0x03, 0x8C, 0x02, 0x03,                             // STA $0301 (error) STY $0302 (files loaded)
+        0xA9, 0x5A, 0x8D, 0x03, 0x03];                                  // LDA #$5A STA $0303 (done)
+    const loopAt = 0x6000 + prog.length;
+    prog.push(0x4C, loopAt & 255, loopAt >> 8);
+    prog.forEach((v, i) => { code[i] = v; });
+    for (let i = 0; i < 10; i++) code[0x80 + i] = 0xFF;                 // Disk ID: $FF = do not compare
+    [5, ...str('SAVEFILE'), 0x00, 0x70, 16, 0, 0, 0x00, 0x61, 0, 0].forEach((v, i) => { code[0x90 + i] = v; });
+    code[0xB0] = 5; code[0xB1] = 0xFF;                                  // load list: file ID 5
+    const payload = Array.from({ length: 16 }, (_, i) => (i * 17 + 3) & 255);
+    payload.forEach((v, i) => { code[0x100 + i] = v; });
+    file(0, 0, 'KYODAKU-', 0x2800, Array.from(bios.subarray(0x0D37, 0x0D37 + 224)), 2);
+    file(1, 1, 'VECTORS', 0xDFF6, [0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60], 0);
+    file(2, 2, 'CODE', 0x6000, code, 0);
+    const image = withHeader([s]);
+    const run = (changes) => {
+        const nes = newNES(CODE);
+        nes.setFdsBios(bios);
+        nes.loadROM(image.buffer.slice(0), { name: 'e2e.fds' });
+        if (changes) ok(nes.setDiskChanges(changes), 'e2e: disk changes restored');
+        let f = 0;
+        while (f < 2000 && nes.ram[0x303] !== 0x5A) { nes.stepFrame(); f++; }
+        return { nes, frames: f };
+    };
+    const a = run(null);
+    eq(a.nes.ram[0x303], 0x5A, 'e2e: program booted through the BIOS and finished');
+    eq(a.nes.ram[0x300], 0, 'e2e: BIOS AppendFile succeeded (written, read back and CRC-checked by the BIOS)');
+    eq(a.nes.ram[0x301], 0, 'e2e: BIOS LoadFiles succeeded');
+    eq(a.nes.ram[0x302], 1, 'e2e: one file with ID 5 loaded');
+    eq(Array.from(a.nes.mapper.prgRam.subarray(0x1000, 0x1010)).join(), payload.join(), 'e2e: loaded data = written data');
+    const img = a.nes.getDiskData();
+    eq(img[16 + 56 + 1], 4, 'e2e: file count on disk is 4');
+    const changes = JSON.parse(JSON.stringify(a.nes.getDiskChanges()));
+    console.log(`BIOS end-to-end: append + load in ${a.frames} frames, disk diff ${JSON.stringify(changes).length} bytes JSON`);
+    const b = run(changes);                                             // next session: appends again, loads both
+    eq(b.nes.ram[0x300], 0, 'e2e (restored disk): AppendFile succeeded');
+    eq(b.nes.ram[0x302], 2, 'e2e (restored disk): the file written in the first session is still there');
+}
+
 testParsing();
 testStreamLayout();
 testTimer();
@@ -685,6 +755,7 @@ testSides();
 testWrite();
 testSavestate();
 testAudio();
+testBiosEndToEnd();
 
 console.log(`${checks} checks, ${failures} failure(s)`);
 process.exit(failures ? 1 : 0);
