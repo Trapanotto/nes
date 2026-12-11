@@ -9,6 +9,8 @@ const MAX_FRAME_DELTA_MS = 100;          // clamp so a background tab cannot cau
 const MAX_FRAMES_PER_CALLBACK = 3;
 const SRAM_CHECK_INTERVAL_MS = 2000;
 const SRAM_SIZE = 8192;
+const FDS_BIOS_SIZE = 8192;              // Famicom Disk System BIOS, supplied by the user
+const FDS_BIOS_KEY = 'nes_fds_bios';     // localStorage key of the BIOS (base64)
 
 // NES button bit indices
 const BTN = { A: 0, B: 1, SELECT: 2, START: 3, UP: 4, DOWN: 5, LEFT: 6, RIGHT: 7 };
@@ -102,6 +104,13 @@ let fpsTime = 0;
 let lastSramCheck = 0;
 let lastSavedSram = '';      // base64 of battery RAM as last written to localStorage
 
+// Famicom Disk System
+let fdsBios = null;          // Uint8Array(8192) of the FDS BIOS (localStorage or a loaded file)
+let pendingFds = null;       // {name, buffer} of an FDS game that waits for the BIOS
+let diskTarget = 0;          // disk side chosen with the DISK button (0 = 1A, 1 = 1B, ...; -1 = ejected)
+let lastDiskWrites = -1;     // nes.fdsWriteCount() at the last disk save
+let lastSavedDisk = '';      // JSON of the disk changes as last written to localStorage
+
 // ----------------------------------------------------------------------------
 // Setup
 // ----------------------------------------------------------------------------
@@ -127,7 +136,13 @@ function init() {
     $('btn-mute').addEventListener('click', toggleMute);
     $('btn-fullscreen').addEventListener('click', toggleFullscreen);
     $('btn-region').addEventListener('click', cycleRegion);
+    $('bios-file').addEventListener('change', onBiosInputChange);
+    $('btn-disk').addEventListener('click', cycleDisk);
+    $('btn-disk-mobile').addEventListener('click', cycleDisk);
     canvas.addEventListener('dblclick', toggleFullscreen);
+    loadStoredBios();
+    updateBiosButton();
+    updateDiskButtons();
 
     setRomButtonsEnabled(false);
     updateMuteButton();
@@ -389,8 +404,14 @@ function loadRomFile(file) {
 }
 
 function loadRomData(name, buffer) {
-    saveSram();                  // keep the previous game's battery RAM before switching
+    // An 8 KB file that is not a game is the FDS BIOS (Load ROM / drag & drop)
+    if (isBiosFile(buffer)) {
+        storeFdsBios(new Uint8Array(buffer), name);
+        return;
+    }
+    saveSram();                  // keep the previous game's battery RAM / disk data before switching
     if (!nes) nes = new NES();
+    if (fdsBios && nes.setFdsBios) nes.setFdsBios(fdsBios);
 
     const hash = fnv1a32(new Uint8Array(buffer));
     const region = readRegionChoice(hash);
@@ -399,10 +420,18 @@ function loadRomData(name, buffer) {
     try {
         info = nes.loadROM(buffer, { region, name });
     } catch (err) {
+        if (err && err.code === 'FDS_BIOS_MISSING') {
+            // Started automatically once the BIOS is supplied
+            pendingFds = { name, buffer };
+            setStatus('FDS-BIOS fehlt: ' + name + ' ist ein Famicom-Disk-System-Spiel. Bitte die BIOS-Datei (8 KB) ' +
+                'über FDS-BIOS oder per Drag & Drop laden, danach startet das Spiel.', true);
+            return;
+        }
         console.error(err);
         setStatus('Could not load ' + name + ': ' + err.message, true);
         return;
     }
+    pendingFds = null;
 
     romName = name;
     romHash = hash;
@@ -413,6 +442,9 @@ function loadRomData(name, buffer) {
 
     nes.apu.initAudio();         // idempotent
     restoreSram();               // must happen before the first stepFrame
+    diskTarget = 0;              // the core starts FDS games with disk 1 side A inserted
+    restoreDisk();
+    updateDiskButtons();
     applyMute();
 
     nes.running = true;
@@ -429,7 +461,154 @@ function loadRomData(name, buffer) {
     setRomButtonsEnabled(true);
     updatePauseButton();
     setFpsText('-');
-    setStatus(`Running: ${name} (PRG: ${info.prgSize / 1024}KB, CHR: ${info.chrSize / 1024}KB, Mapper: ${info.mapper}, ${info.mirroring})`);
+    if (info.fds) setStatus(`Running: ${name} (FDS, ${info.sides} Diskseite${info.sides === 1 ? '' : 'n'})`);
+    else setStatus(`Running: ${name} (PRG: ${info.prgSize / 1024}KB, CHR: ${info.chrSize / 1024}KB, Mapper: ${info.mapper}, ${info.mirroring})`);
+}
+
+// ----------------------------------------------------------------------------
+// Famicom Disk System: BIOS (stored once in localStorage), disk side, disk writes
+// ----------------------------------------------------------------------------
+function isBiosFile(buffer) {
+    if (!buffer || buffer.byteLength !== FDS_BIOS_SIZE) return false;
+    const h = new Uint8Array(buffer, 0, 4);
+    const sig = String.fromCharCode(h[0], h[1], h[2], h[3]);
+    return sig !== 'NES\x1a' && sig !== 'FDS\x1a';
+}
+
+function loadStoredBios() {
+    try {
+        const stored = localStorage.getItem(FDS_BIOS_KEY);
+        if (stored) {
+            const bytes = base64ToBytes(stored);
+            if (bytes.length === FDS_BIOS_SIZE) fdsBios = bytes;
+        }
+    } catch (err) {
+        console.warn('Ignoring unreadable FDS BIOS', err);
+    }
+}
+
+function onBiosInputChange(e) {
+    const input = e.target;
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+        const bytes = new Uint8Array(reader.result);
+        if (bytes.length !== FDS_BIOS_SIZE) {
+            setStatus(`Keine FDS-BIOS-Datei: ${file.name} hat ${bytes.length} Bytes, erwartet werden ${FDS_BIOS_SIZE}.`, true);
+            return;
+        }
+        storeFdsBios(bytes, file.name);
+    };
+    reader.onerror = () => setStatus('Could not read ' + file.name, true);
+    reader.readAsArrayBuffer(file);
+}
+
+// Keeps the BIOS for this and later visits; starts an FDS game that was waiting for it
+function storeFdsBios(bytes, name) {
+    // Plausibility only: the reset vector of a 6502 BIOS at $E000-$FFFF points into the BIOS
+    const reset = bytes[0x1FFC] | (bytes[0x1FFD] << 8);
+    if (bytes.length !== FDS_BIOS_SIZE || reset < 0xE000) {
+        setStatus('Keine FDS-BIOS-Datei: ' + name + ' (8 KB, aber kein gültiger Reset-Vektor)', true);
+        return;
+    }
+    fdsBios = new Uint8Array(bytes);
+    if (nes && nes.setFdsBios) nes.setFdsBios(fdsBios);
+    let stored = true;
+    try {
+        localStorage.setItem(FDS_BIOS_KEY, bytesToBase64(fdsBios));
+    } catch (err) {
+        stored = false;
+        setStatus('FDS-BIOS geladen, aber nicht gespeichert: ' + storageErrorText(err), true);
+    }
+    updateBiosButton();
+    if (pendingFds) {
+        const game = pendingFds;
+        pendingFds = null;
+        loadRomData(game.name, game.buffer);
+    } else if (stored) {
+        setStatus('FDS-BIOS geladen (' + name + ') und im Browser gespeichert');
+    }
+}
+
+function updateBiosButton() {
+    const btn = $('btn-bios');
+    btn.classList.toggle('loaded', !!fdsBios);
+    btn.textContent = fdsBios ? 'FDS-BIOS OK' : 'FDS-BIOS';
+}
+
+function isFdsGame() {
+    return !!(nes && nes.isFDS && nes.isFDS());
+}
+
+// 0 -> "1A", 1 -> "1B", 2 -> "2A", ...; -1 -> no disk
+function diskLabel(side) {
+    return side < 0 ? 'LEER' : `${(side >> 1) + 1}${side & 1 ? 'B' : 'A'}`;
+}
+
+function updateDiskButtons() {
+    const fds = isFdsGame();
+    $('btn-disk').classList.toggle('hidden', !fds);
+    $('btn-disk-mobile').classList.toggle('hidden', !fds);
+    if (!fds) return;
+    $('btn-disk').textContent = 'DISK: ' + diskLabel(diskTarget);
+    $('btn-disk-mobile').textContent = '\u{1F4BE} ' + diskLabel(diskTarget);   // floppy icon: the mobile button is narrow
+}
+
+// DISK button: 1A -> 1B -> ... -> ejected -> 1A. A side change ejects the disk first
+// (the core inserts the new side about half a second later, so the game notices).
+function cycleDisk() {
+    if (!isFdsGame()) return;
+    const count = nes.fdsSideCount();
+    diskTarget = diskTarget < 0 ? 0 : (diskTarget + 1 < count ? diskTarget + 1 : -1);
+    if (diskTarget < 0) {
+        nes.fdsEject();
+        setStatus('Disk ausgeworfen');
+    } else {
+        nes.fdsInsert(diskTarget);
+        setStatus('Disk eingelegt: Seite ' + diskLabel(diskTarget));
+    }
+    updateDiskButtons();
+}
+
+// Disk writes (game saves) are kept per game as a diff against the loaded image
+function diskKey() {
+    return 'nes_fds_disk_' + romHash;
+}
+
+function restoreDisk() {
+    lastSavedDisk = '';
+    lastDiskWrites = -1;
+    if (!isFdsGame()) return;
+    try {
+        const stored = localStorage.getItem(diskKey());
+        if (stored && nes.setDiskChanges(JSON.parse(stored))) lastSavedDisk = stored;
+    } catch (err) {
+        console.warn('Ignoring unreadable disk data', err);
+    }
+    lastDiskWrites = nes.fdsWriteCount();
+}
+
+// Writes the disk changes when the game wrote to the disk since the last call (or when forced)
+function saveDisk(force) {
+    if (!romHash || !isFdsGame()) return;
+    const writes = nes.fdsWriteCount();
+    if (!force && writes === lastDiskWrites) return;
+    const changes = nes.getDiskChanges();
+    const encoded = changes ? JSON.stringify(changes) : '';
+    if (encoded === lastSavedDisk) {
+        lastDiskWrites = writes;
+        return;
+    }
+    try {
+        if (encoded) localStorage.setItem(diskKey(), encoded);
+        else localStorage.removeItem(diskKey());
+        lastSavedDisk = encoded;
+        lastDiskWrites = writes;
+    } catch (err) {
+        setStatus('Disk-Daten nicht gespeichert: ' + storageErrorText(err), true);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -521,6 +700,7 @@ function restoreSram() {
 
 // Writes battery RAM only when it changed since the last write
 function saveSram() {
+    saveDisk(false);             // FDS games save to disk instead of battery RAM
     if (!romHash || !hasBatterySram()) return;
 
     const encoded = bytesToBase64(nes.mapper.prgRam);
@@ -590,6 +770,12 @@ function loadState() {
             return;
         }
         nes.loadState(state);
+        if (isFdsGame()) {
+            // the state brings its own disk contents and side
+            diskTarget = nes.fdsCurrentSide();
+            updateDiskButtons();
+            saveDisk(true);
+        }
         setStatus('State loaded');
     } catch (err) {
         console.error('Load state failed', err);

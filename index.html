@@ -14,7 +14,7 @@
         <!-- Mobile ROM Selection Header -->
         <div class="mobile-header">
             <label for="mobile-rom-file" class="file-btn mobile">📂 LOAD NES ROM</label>
-            <input type="file" id="mobile-rom-file" accept=".nes" style="display:none;">
+            <input type="file" id="mobile-rom-file" accept=".nes,.fds,.bin" style="display:none;">
         </div>
 
         <div class="screen-column">
@@ -31,7 +31,7 @@
 
             <div class="load-wrapper">
                 <label for="rom-file" class="file-btn">📂 Load ROM</label>
-                <input type="file" id="rom-file" accept=".nes">
+                <input type="file" id="rom-file" accept=".nes,.fds">
             </div>
 
             <div class="controls-text">
@@ -110,6 +110,12 @@
                 <div class="sys-btn-row" style="margin-top: 10px;">
                     <button id="btn-region" class="sys-btn" disabled>REGION: AUTO</button>
                 </div>
+                <!-- Famicom Disk System: disk side (only for FDS games) and the BIOS file -->
+                <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-disk" class="sys-btn hidden" title="Diskseite wechseln / Disk auswerfen">DISK: 1A</button>
+                    <label for="bios-file" id="btn-bios" class="sys-btn bios-btn" title="FDS-BIOS (8 KB) laden, wird im Browser gespeichert">FDS-BIOS</label>
+                    <input type="file" id="bios-file" accept=".bin,.rom">
+                </div>
             </div>
 
             <div class="status-area">
@@ -123,6 +129,7 @@
             <div class="mobile-savestate-controls">
                 <button id="btn-save-mobile" class="sys-btn-mobile-state" disabled>SAVE</button>
                 <button id="btn-load-mobile" class="sys-btn-mobile-state" disabled>LOAD</button>
+                <button id="btn-disk-mobile" class="sys-btn-mobile-state hidden" title="Diskseite wechseln / Disk auswerfen">&#x1F4BE; 1A</button>
             </div>
             <div class="controls-upper">
                 <div class="dpad">
