@@ -39,7 +39,7 @@ if (opts.help) {
   --baseline <file>      baseline file (default tools/testroms-baseline.json), used with --update-baseline
   --update-baseline      store the current status per ROM (with --filter: only updates those ROMs)
   --compare <file>       exit 1 only if a ROM that passed in the baseline now fails/errors; lists improvements
-  --strict               exit 1 if any ROM is not PASS
+  --strict               exit 1 if any ROM is not PASS, XFAIL or SKIP
   --frames <n>           override the frame limit of every ROM
   --core-root <dir>      load the core from <dir>/js instead of this checkout (e.g. a mutated copy, to validate the runner)
   --shots <dir>          write a PNG of the final frame for every UNKNOWN / TIMEOUT ROM
