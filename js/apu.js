@@ -61,6 +61,12 @@ const FRAME_DELTAS_PAL = [
 const APU_CPU_CLOCK_NTSC = 1789773;
 const APU_CPU_CLOCK_PAL = 1662607;
 
+// DMC DMA request timing (CPU cycles, see DMCChannel.schedule): reload DMA requested this many cycles
+// after the step that empties the sample buffer; load DMA ($4015 enable) after the write cycle k.
+const DMC_RELOAD_DMA_DELAY = 1;
+const DMC_LOAD_DMA_DELAY_EVEN = 3;
+const DMC_LOAD_DMA_DELAY_ODD = 4;
+
 // ============================================================================
 // Length counter write/clock race (blargg_apu_2005 10.len_halt_timing / 11.len_reload_timing).
 // A register write lands after the APU step of its own cycle; if the very next step clocks the length
@@ -571,6 +577,11 @@ class APU {
         this.dmc.irqFlag = on;
         const cpu = this.nes && this.nes.cpu;
         if (cpu && cpu.setIRQ) cpu.setIRQ(APU_IRQ_DMC, on);
+    }
+
+    // DMC DMA read performed by the CPU (NES.dmcDmaDone); APU stepped for all cycles < cycle.
+    dmcDmaDone(value, cycle) {
+        this.dmc.dmaDone(value);
     }
 
     // ---- per-cycle ----------------------------------------------------------------------------------
@@ -1268,8 +1279,12 @@ class DMCChannel {
     }
 
     setEnabled(on) {
-        if (!on) this.bytesRemaining = 0;
-        else if (this.bytesRemaining === 0) this.restart();
+        if (!on) {
+            if (this.bytesRemaining !== 0) { this.bytesRemaining = 0; this.schedule(); }
+        } else if (this.bytesRemaining === 0) {
+            this.restart();
+            this.startLoadDma();
+        }
     }
 
     writeControl(val) {
@@ -1278,6 +1293,7 @@ class DMCChannel {
         this.rateIdx = val & 0x0F;
         this.timerPeriod = this.apu.dmcTable[this.rateIdx];
         if (!this.irqEnabled) this.apu.setDMCIRQ(false);
+        if (!this.sampleBufferEmpty && this.bytesRemaining !== 0) this.schedule();   // new period
     }
 
     writeDirectLoad(val) { this.outputLevel = val & 0x7F; this.apu.mixDirty = true; }
@@ -1285,9 +1301,7 @@ class DMCChannel {
     writeLength(val) { this.sampleLength = (val << 4) | 1; }
 
     clockTimer() {
-        // Reader: refill the (empty) sample buffer by DMA as soon as possible
-        if (this.sampleBufferEmpty && this.bytesRemaining > 0) this.fetch();
-
+        // The reader's DMA is scheduled ahead (see schedule()); the CPU performs it and calls dmaDone().
         if (--this.timerValue <= 0) {
             this.timerValue = this.timerPeriod;
 
@@ -1310,16 +1324,38 @@ class DMCChannel {
         }
     }
 
-    fetch() {
+    // ---- memory reader (DMA through the CPU, see NES.scheduleDmcDma) ----
+    // The APU is stepped lazily, so the DMA is requested ahead of time: with a full buffer, for the cycle
+    // after the output unit's step that will take the buffer (its timer reaches 0 with 1 bit left);
+    // on a $4015 enable with an empty buffer ("load DMA") a few cycles after the write. The CPU halts on
+    // its first read cycle at or after the requested cycle and calls dmaDone() with the fetched byte.
+    schedule() {
         const nes = this.apu.nes;
-        this.sampleBuffer = nes.cpuRead(this.currentAddress);
+        if (!nes || !nes.scheduleDmcDma) return;
+        if (this.bytesRemaining === 0) { nes.scheduleDmcDma(Infinity, 0); return; }
+        if (this.sampleBufferEmpty) return;      // a request is already pending
+        const empty = nes.apuCycle + this.timerValue - 1 + (this.bitsRemaining - 1) * this.timerPeriod;
+        nes.scheduleDmcDma(empty + DMC_RELOAD_DMA_DELAY, this.currentAddress);
+    }
+
+    // $4015 enable with bytesRemaining = 0 (sample restarted)
+    startLoadDma() {
+        const nes = this.apu.nes;
+        if (!nes || !nes.scheduleDmcDma) return;
+        if (!this.sampleBufferEmpty) { this.schedule(); return; }
+        const k = nes.apuCycle - 1;              // cycle of the $4015 write
+        nes.scheduleDmcDma(k + ((k & 1) ? DMC_LOAD_DMA_DELAY_ODD : DMC_LOAD_DMA_DELAY_EVEN), this.currentAddress);
+    }
+
+    dmaDone(value) {
+        this.sampleBuffer = value;
         this.sampleBufferEmpty = false;
-        if (nes.cpu) nes.cpu.stallCycles += 4;      // DMA steals ~4 CPU cycles
         this.currentAddress = 0x8000 | ((this.currentAddress + 1) & 0x7FFF);
         if (--this.bytesRemaining === 0) {
             if (this.loop) this.restart();
             else if (this.irqEnabled) this.apu.setDMCIRQ(true);
         }
+        this.schedule();
     }
 
     restart() {
@@ -1335,7 +1371,8 @@ class DMCChannel {
             sampleLength: this.sampleLength, currentAddress: this.currentAddress,
             bytesRemaining: this.bytesRemaining, shiftRegister: this.shiftRegister,
             bitsRemaining: this.bitsRemaining, silenceFlag: this.silenceFlag,
-            sampleBuffer: this.sampleBuffer, sampleBufferEmpty: this.sampleBufferEmpty
+            sampleBuffer: this.sampleBuffer, sampleBufferEmpty: this.sampleBufferEmpty,
+            dmaScheduled: 1
         };
     }
 
@@ -1349,5 +1386,14 @@ class DMCChannel {
         this.bitsRemaining = state.bitsRemaining || 8; this.silenceFlag = state.silenceFlag;
         this.sampleBuffer = state.sampleBuffer; this.sampleBufferEmpty = state.sampleBufferEmpty;
         this.apu.mixDirty = true;
+        // State from before the scheduled DMC DMA (the CPU state has no request): request it now
+        // (cpu.loadState already ran; the APU clock is restored right after this to ~cpu.cycles).
+        const nes = this.apu.nes;
+        if (!state.dmaScheduled && nes && nes.cpu && nes.scheduleDmcDma && this.bytesRemaining !== 0) {
+            const at = nes.cpu.cycles;
+            if (this.sampleBufferEmpty) nes.scheduleDmcDma(at, this.currentAddress);
+            else nes.scheduleDmcDma(at + this.timerValue - 1 + (this.bitsRemaining - 1) * this.timerPeriod +
+                DMC_RELOAD_DMA_DELAY, this.currentAddress);
+        }
     }
 }

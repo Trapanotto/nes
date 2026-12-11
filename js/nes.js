@@ -36,8 +36,8 @@
 //       * apu.reset(soft): soft === true for the reset button (nes.reset()),
 //         false at power-on (nes.powerOn(), loadROM).
 //       * apu.setRegion('ntsc'|'pal') is called by setRegion() if it exists.
-//       * DMC DMA: see scheduleDmcDma() / dmcDmaDone() below. Until the APU
-//         uses them, the old path (apu adding cpu.stallCycles) still works.
+//       * DMC DMA: see scheduleDmcDma() / dmcDmaDone() below (used by the
+//         APU's DMC reader; cpu.stallCycles is no longer used by it).
 class NES {
     constructor() {
         this.cpu = new CPU(this);
@@ -249,8 +249,8 @@ class NES {
     //   predict the cycle at which the output unit will empty it again, and on
     //   a $4015 enable with an empty buffer schedule for the proper cycle. A
     //   cycle already in the past halts the CPU on its next read.
-    //   Until the APU calls scheduleDmcDma it may keep fetching itself and
-    //   adding cpu.stallCycles (applied before the next instruction).
+    //   During an OAM DMA the DMC halt/dummy cycles overlap OAM cycles; the
+    //   DMC read takes the first get cycle >= cycle + 2 (see cpu.oamDma).
     scheduleDmcDma(cycle, addr) {
         this.cpu.dmcDmaAt = cycle;
         this.cpu.dmcDmaAddr = addr & 0xFFFF;

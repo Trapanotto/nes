@@ -154,12 +154,19 @@ class CPU {
     // cycle if the DMA read would fall on a put cycle); then the DMC byte is
     // read and the CPU's read is repeated for real.
     // `v` is the value of the read already performed on the halt cycle.
+    // The joypad ports see the repeated reads as one continuous read (/OE stays low), so only the halt
+    // cycle and the final read clock the shift register there (dmc_dma_during_read4/dma_4016_read).
     dmcHalt(addr, v) {
         this.dmcDmaAt = Infinity;
         this.cycles++;                                   // halt cycle (read performed above)
         this.bus = v;
-        this.read(addr);                                 // dummy cycle
-        if ((this.cycles & 1) === 0) this.read(addr);    // alignment: DMA read on a get cycle
+        if ((addr & 0xFFFE) === 0x4016) {
+            this.cycles++;                               // dummy cycle
+            if ((this.cycles & 1) === 0) this.cycles++;  // alignment
+        } else {
+            this.read(addr);                             // dummy cycle
+            if ((this.cycles & 1) === 0) this.read(addr);    // alignment: DMA read on a get cycle
+        }
         this.dmcDmaRead();
         return this.read(addr);
     }
@@ -189,21 +196,39 @@ class CPU {
         return v;
     }
 
+    // Halt / alignment cycle of the OAM DMA: repeats the read of PC (no DMC check, the loop handles it)
+    oamIdle() {
+        const pc = this.PC;
+        if (pc < 0x2000 || pc >= 0x8000) this.cycles++;
+        else this.busRead(pc);
+    }
+
     // OAM DMA: halt cycle, optional alignment cycle, 256 get/put pairs.
     oamDma() {
         const page = this.oamDmaPage << 8;
         this.oamDmaPage = -1;
         const ppu = this.nes.ppu;
-        this.dummy(this.PC);                                // halt cycle
-        if ((this.cycles & 1) === 0) this.dummy(this.PC);   // alignment
+        // A DMC DMA due by now shares the halt cycle (its halt cannot be earlier than this cycle)
+        if (this.dmcDmaAt < this.cycles) this.dmcDmaAt = this.cycles;
+        this.oamIdle();                                     // halt cycle
+        if ((this.cycles & 1) === 0) this.oamIdle();        // alignment
         for (let i = 0; i < 256; i++) {
-            // A DMC DMA takes the get cycle; one more cycle realigns the OAM DMA
-            if (this.cycles >= this.dmcDmaAt) { this.dmcDmaAt = Infinity; this.dmcDmaRead(); this.cycles++; }
+            // A DMC DMA takes a get cycle once its halt and dummy cycles (overlapping OAM DMA cycles)
+            // have passed; one more cycle realigns the OAM DMA.
+            if (this.cycles >= this.dmcDmaAt + 2) { this.dmcDmaAt = Infinity; this.dmcDmaRead(); this.cycles++; }
             const v = this.busRead(page | i);
             ppu.oam[ppu.oamAddr] = v;
             ppu.oamAddr = (ppu.oamAddr + 1) & 0xFF;
             ppu.openBusWrite(v);
             this.cycles++;
+        }
+        // A DMC DMA that was already halting the CPU during the OAM DMA finishes now
+        // (its remaining halt/dummy cycles, alignment, read).
+        if (this.cycles >= this.dmcDmaAt) {
+            const ready = this.dmcDmaAt + 2;
+            this.dmcDmaAt = Infinity;
+            while (this.cycles < ready || (this.cycles & 1) === 0) this.cycles++;
+            this.dmcDmaRead();
         }
     }
 
