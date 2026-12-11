@@ -508,6 +508,174 @@ function testSavestate() {
     ok(!c.mapper.loadState(Object.assign({}, state.mapper, { ram: 'xx' })), 'broken RAM rejected');
 }
 
+// ============================================================================
+// Audio. Expected: f = CPU * pitch / 2^22 (period 2^22 / pitch CPU cycles), modulated pitch per the wiki
+// formula, mod table stepping, envelope period 8 * (speed+1) * (master+1), level 2.4 x APU pulse max.
+function audioMachine() {
+    const nes = boot(withHeader([SIDE_A]));
+    const m = nes.mapper;
+    let c = 100;
+    const w = (a, v) => { wr(nes, c++, a, v); };
+    w(0x4023, 0x83);
+    w(0x4089, 0x80);                                        // wave write enable
+    for (let i = 0; i < 64; i++) w(0x4040 + i, i < 32 ? 63 : 0);
+    w(0x4089, 0x00);                                        // master volume full, output on
+    w(0x4080, 0x80 | 32);                                   // envelope off, gain 32
+    w(0x408A, 0xE8);
+    w(0x4087, 0x80);                                        // mod unit halted
+    return { nes, m, w, at: () => c, setAt: v => { c = v; } };
+}
+// Measured period (CPU cycles) of the output: rising mid-level crossings over `len` cycles
+function measurePeriod(t, len) {
+    const m = t.m;
+    let c = t.at();
+    const step = 8;
+    const vals = [];
+    for (let k = 0; k < len; k += step) { c += step; m.advance(c); vals.push(m.audioOutput()); }
+    t.setAt(c);
+    const hi = vals.reduce((a, b) => Math.max(a, b), -Infinity), lo = vals.reduce((a, b) => Math.min(a, b), Infinity), mid = (hi + lo) / 2;
+    const cross = [];
+    for (let i = 1; i < vals.length; i++) if (vals[i - 1] < mid && vals[i] >= mid) {
+        cross.push((i - 1 + (mid - vals[i - 1]) / (vals[i] - vals[i - 1])) * step);
+    }
+    if (cross.length < 3) return { period: NaN, amp: hi - lo, hi };
+    return { period: (cross[cross.length - 1] - cross[0]) / (cross.length - 1), amp: hi - lo, hi };
+}
+
+function testAudio() {
+    let t = audioMachine();
+    ok(t.nes.apu.expAudio === t.m, 'FDS audio hooked into the APU mixer (apu.expAudio)');
+    for (const P of [0x080, 0x200, 0x555, 0xFFF]) {
+        t = audioMachine();
+        t.w(0x4082, P & 255); t.w(0x4083, P >> 8);
+        const r = measurePeriod(t, 2000000);
+        const exp = 4194304 / P;
+        ok(Math.abs(r.period / exp - 1) < 0.01, `pitch $${P.toString(16)}: period ${r.period.toFixed(1)} vs ${exp.toFixed(1)} cycles (f = CPU*p/2^22, within 1%)`);
+    }
+    // maximum level: sample 63, gain 32, master 0 -> 2.4 x one APU pulse at volume 15 (0.1488)
+    t = audioMachine();
+    t.w(0x4082, 0x20); t.w(0x4083, 0x00);                   // slow (~17 Hz): the 2 kHz low-pass settles
+    let r = measurePeriod(t, 400000);
+    ok(Math.abs(r.hi / (2.4 * 0.1488) - 1) < 0.01, `max level ${r.hi.toFixed(4)} = 2.4 x APU pulse max`);
+    // master volume 2/3, 2/4, 2/5
+    [[1, 2 / 3], [2, 2 / 4], [3, 2 / 5]].forEach(([mv, f]) => {
+        const u = audioMachine();
+        u.w(0x4089, mv); u.w(0x4082, 0x20); u.w(0x4083, 0x00);
+        const q = measurePeriod(u, 400000);
+        ok(Math.abs(q.hi / (2.4 * 0.1488 * f) - 1) < 0.01, `master volume ${mv}: x${f.toFixed(3)}`);
+    });
+    // gain 16 -> half amplitude; gain 63 clamps to 32
+    for (const [g, f] of [[16, 0.5], [63, 1]]) {
+        const u = audioMachine();
+        u.w(0x4080, 0x80 | g); u.w(0x4082, 0x20); u.w(0x4083, 0x00);
+        const q = measurePeriod(u, 400000);
+        ok(Math.abs(q.hi / (2.4 * 0.1488 * f) - 1) < 0.01, `gain ${g}: x${f}`);
+    }
+    // $4089 bit 7 holds the output; $4083 bit 7 halts the wave
+    t = audioMachine();
+    t.w(0x4082, 0x00); t.w(0x4083, 0x02);
+    t.m.advance(t.at() + 50000); t.setAt(t.at() + 50000);
+    t.w(0x4083, 0x82);
+    eq(t.m.audio.wavePos, 0, '$4083 bit 7 resets the wave position');
+    t.m.advance(t.at() + 5000); t.setAt(t.at() + 5000);
+    eq(t.m.audio.wavePos, 0, '$4083 bit 7 halts the wave');
+
+    // frequency modulation formula with a fixed counter (mod unit halted): pitch' = pitch * t / 64
+    function modulated(counter, gain) {
+        let x = counter * gain;
+        if ((x & 0x0F) && !(x & 0x800)) x += 0x20;
+        return ((x + 0x400) >> 4) & 0xFF;
+    }
+    for (const [cnt, g] of [[10, 20], [-10, 20], [63, 32], [-64, 32], [5, 3]]) {
+        const u = audioMachine();
+        u.w(0x4084, 0x80 | g); u.w(0x4085, cnt & 0x7F);
+        u.w(0x4082, 0x00); u.w(0x4083, 0x02);
+        const q = measurePeriod(u, 2000000);
+        const exp = 4194304 * 64 / (0x200 * modulated(cnt, g));
+        ok(Math.abs(q.period / exp - 1) < 0.01, `mod counter ${cnt} gain ${g}: period ${q.period.toFixed(1)} vs ${exp.toFixed(1)}`);
+    }
+    eq(modulated(10, 20), 78, 'formula check (10*20 -> 78)');
+    eq(modulated(-10, 20), 51, 'formula check (-10*20 -> 51)');
+
+    // mod table: 32 entries via $4088 (position += 2 per write), each entry applied twice, values
+    // 0,+1,+2,+4,reset,-4,-2,-1, 7-bit wrap; $4087 bit 6 forces a step every 16 cycles.
+    t = audioMachine();
+    const table = [];
+    for (let i = 0; i < 32; i++) table.push([3, 3, 3, 1, 2, 7, 5, 6, 4, 0, 3, 3, 3, 3, 3, 3][i % 16]);
+    t.w(0x4087, 0x80);
+    for (const v of table) t.w(0x4088, v);
+    eq(t.m.audio.modPos, 0, '32 table writes return to the start');
+    t.w(0x4085, 0x00);
+    const STEP = [0, 1, 2, 4, 0, -4, -2, -1];
+    const replay = (n, every) => {            // independent model: one table step per `every` ticks
+        let e = 0;
+        for (let k = 0; k < Math.floor(n / every); k++) {
+            const v = table[(k % 64) >> 1];
+            e = v === 4 ? 0 : e + STEP[v];
+            if (e > 63) e -= 128; if (e < -64) e += 128;
+        }
+        return e;
+    };
+    t.w(0x4087, 0x40);                         // run, $4087 bit 6: a step on every tick (16 CPU cycles)
+    let okF = true;
+    for (let k = 1; k <= 200; k++) {
+        t.m.audio.tick();
+        if (t.m.audio.modCounter !== replay(k, 1)) { okF = false; console.log(`  forced tick ${k}: ${t.m.audio.modCounter} vs ${replay(k, 1)}`); break; }
+    }
+    ok(okF, 'forced steps: counter follows the table (each entry twice, 7-bit wrap, value 4 resets)');
+    // with a mod pitch: the 12-bit accumulator carries every 4096 / M ticks
+    t = audioMachine();
+    t.w(0x4087, 0x80);
+    for (const v of table) t.w(0x4088, v);
+    t.w(0x4085, 0x00);
+    const M = 0x400;
+    t.w(0x4086, M & 255); t.w(0x4087, M >> 8);
+    t.m.audio.modAcc = 0;
+    let okP = true;
+    for (let k = 1; k <= 512; k++) {
+        t.m.audio.tick();
+        if (t.m.audio.modCounter !== replay(k, 4096 / M)) { okP = false; console.log(`  tick ${k}: ${t.m.audio.modCounter} vs ${replay(k, 4)}`); break; }
+    }
+    ok(okP, 'mod pitch $400: one table step every 4 ticks (512 ticks)');
+    t.w(0x4086, 0); t.w(0x4087, 0); const before = t.m.audio.modCounter;
+    for (let k = 0; k < 100; k++) t.m.audio.tick();
+    eq(t.m.audio.modCounter, before, 'mod pitch 0 stops the table counter');    // $4090 / $4092 reads; volume envelope: +1 every 8*(speed+1)*($408A+1) cycles, up to 32
+    t = audioMachine();
+    t.w(0x408A, 0x01);                                      // master speed 1 -> period 8*(s+1)*2
+    t.w(0x4080, 0x80 | 5); t.w(0x4084, 0x80 | 7);
+    t.nes.cpu.cycles = t.at();
+    eq(t.nes.cpuRead(0x4090), 0x45, '$4090 = $40 | volume gain');
+    eq(t.nes.cpuRead(0x4092), 0x47, '$4092 = $40 | mod gain');
+    t.w(0x4080, 0x40 | 3);                                  // envelope up, speed 3 -> 64 cycles per step
+    const e0 = t.at(), g0 = t.m.audio.volGain;
+    t.m.advance(e0 + 64 * 10 - 1); eq(t.m.audio.volGain, g0 + 9, 'envelope: 9 steps after 10*64-1 cycles');
+    t.m.advance(e0 + 64 * 10); eq(t.m.audio.volGain, g0 + 10, 'envelope: 10 steps after 10*64 cycles');
+    t.m.advance(e0 + 64 * 100); eq(t.m.audio.volGain, 32, 'envelope stops at 32');
+    t.w(0x4080, 0x00 | 0);                                  // down, speed 0 -> 16 cycles per step
+    const e1 = t.at();
+    t.m.advance(e1 + 16 * 40); eq(t.m.audio.volGain, 0, 'envelope down stops at 0');
+    t.w(0x408A, 0x00); t.w(0x4080, 0x80 | 10); t.w(0x4080, 0x40);
+    t.m.advance(t.at() + 100000); eq(t.m.audio.volGain, 10, '$408A = 0 disables the envelopes');
+    // $4023 bit 1 = 0: generator reset, writes ignored
+    t = audioMachine();
+    t.w(0x4082, 0x00); t.w(0x4083, 0x02);
+    t.m.advance(t.at() + 200000); t.setAt(t.at() + 200000);
+    t.w(0x4023, 0x81);
+    eq(t.m.audioOutput(), 0, '$4023 bit1=0: output 0');
+    t.w(0x4089, 0x80); t.w(0x4040, 5); t.w(0x4089, 0x00);
+    eq(t.m.audio.wave[0], 63, '$4023 bit1=0: audio writes ignored');
+    // audio state in the savestate
+    t = audioMachine();
+    t.w(0x4082, 0x34); t.w(0x4083, 0x01);
+    t.m.advance(t.at() + 12345);
+    const st = JSON.parse(JSON.stringify(t.nes.saveState()));
+    const u = audioMachine();
+    u.nes.loadState(st);
+    const a1 = [], a2 = [];
+    for (let k = 1; k <= 2000; k++) { t.m.advance(t.m.clock + 7); u.m.advance(u.m.clock + 7); a1.push(t.m.audioOutput()); a2.push(u.m.audioOutput()); }
+    eq(a2.join(), a1.join(), 'audio continues identically after a savestate round trip');
+}
+
 testParsing();
 testStreamLayout();
 testTimer();
@@ -516,6 +684,7 @@ testRead();
 testSides();
 testWrite();
 testSavestate();
+testAudio();
 
 console.log(`${checks} checks, ${failures} failure(s)`);
 process.exit(failures ? 1 : 0);

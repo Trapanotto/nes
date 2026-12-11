@@ -1554,10 +1554,189 @@ function fdsFromB64(s) {
     return out;
 }
 
+// ----------------------------------------------------------------------------
+// FDS audio (2C33 wavetable channel), per the NESdev wiki "FDS audio":
+//  $4040-$407F 64 x 6-bit wave RAM (writable only while $4089 bit 7 is set,
+//      which also holds the output; reads give the sample at the current wave
+//      position unless write-enabled)
+//  $4080 volume envelope: bit7 off (gain = bits 0-5), bit6 1 = up, bits 0-5 speed
+//  $4082/$4083 12-bit wave pitch; $4083 bit7 halts the wave (accumulator reset),
+//      bit6 stops both envelopes
+//  $4084 mod envelope (as $4080), $4085 7-bit signed mod counter
+//  $4086/$4087 12-bit mod pitch; $4087 bit7 halts the mod unit (and allows
+//      $4088 writes), bit6 forces a step on every tick
+//  $4088 mod table write (3 bits) at the current position, position += 2
+//  $4089 bit7 wave write enable / hold, bits 0-1 master volume 1, 2/3, 2/4, 2/5
+//  $408A envelope speed multiplier (0 = envelopes off)
+//  $4090 / $4092 read: $40 | volume gain / mod gain
+// Envelopes tick every 8 * (speed + 1) * ($408A + 1) CPU cycles: +1 up to 32
+// or -1 down to 0.  Mod and wave units tick every 16 CPU cycles: the 12-bit
+// mod accumulator adds the mod pitch; its carry steps the 6-bit table
+// position (each of the 32 entries applies twice) and changes the counter by
+// 0, +1, +2, +4, reset, -4, -2, -1.  The wave pitch is
+//   t = counter * gain; if (t & 15 && !(t & 0x800)) t += 0x20;
+//   t = ((t + 0x400) >> 4) & 0xFF;  pitch' = (pitch * t) & 0xFFFFF
+// (t = 64 without modulation, so pitch' = pitch * 64) and is added to a 24-bit
+// accumulator whose bits 18-23 address the wave RAM, i.e. f = CPU * pitch / 2^22.
+// The volume gain (clamped to 32) is latched when the wave position wraps to 0.
+// Output: sample * gain/32 * master volume, scaled so the maximum is 2.4 x an
+// APU pulse at volume 15, through a one-pole ~2 kHz low-pass.
+// NOT emulated: 4x envelope speed with $4083 bit 7, the delayed first mod tick
+// after $4087 bit 7, $4091/$4093-$4097 reads.
+// ----------------------------------------------------------------------------
+const FDS_AUDIO_SCALE = 2.4 * 0.1488 / (63 * 32);   // mixer level per (sample * gain) unit at master volume 0
+const FDS_MASTER_VOL = [1, 2 / 3, 2 / 4, 2 / 5];
+const FDS_MOD_STEP = [0, 1, 2, 4, 0, -4, -2, -1];
+const FDS_LOWPASS = 1 - Math.exp(-2 * Math.PI * 2000 * 16 / 1789773);   // one-pole ~2 kHz, applied every 16 cycles
+
+class FdsAudio {
+    constructor() {
+        this.wave = new Uint8Array(64);
+        this.modTable = new Uint8Array(32);
+        this.reset();
+    }
+
+    reset() {
+        this.wave.fill(0); this.modTable.fill(0);
+        this.volCtl = 0x80; this.volGain = 0; this.volTimer = 0;
+        this.modCtl = 0x80; this.modGain = 0; this.modTimer = 0;
+        this.freq = 0; this.r4083 = 0; this.modFreq = 0; this.r4087 = 0x80;
+        this.modCounter = 0; this.modPos = 0; this.modAcc = 0;
+        this.waveAcc = 0; this.wavePos = 0; this.waveWrite = 0; this.master = 0; this.envSpeed = 0xFF;
+        this.div = 0; this.sample = 0; this.curVol = 0; this.level = 0;
+    }
+
+    // $4023 bit 1 cleared: generator reset (volume 0, wave accumulator and mod counter cleared)
+    halt() {
+        this.waveAcc = 0; this.wavePos = 0; this.modCounter = 0;
+        this.curVol = 0; this.sample = 0; this.level = 0;
+    }
+
+    envPeriod(ctl) { return 8 * ((ctl & 63) + 1) * (this.envSpeed + 1); }
+
+    write(addr, v) {
+        if (addr < 0x4080) { if (this.waveWrite) this.wave[addr & 63] = v & 63; return; }
+        switch (addr) {
+            case 0x4080:
+                this.volCtl = v; if (v & 0x80) this.volGain = v & 63;
+                this.volTimer = this.envPeriod(v); break;
+            case 0x4082: this.freq = (this.freq & 0xF00) | v; break;
+            case 0x4083:
+                this.freq = (this.freq & 0xFF) | ((v & 15) << 8);
+                this.r4083 = v & 0xC0;
+                if (v & 0x80) { this.waveAcc = 0; this.wavePos = 0; }
+                if (v & 0x40) { this.volTimer = this.envPeriod(this.volCtl); this.modTimer = this.envPeriod(this.modCtl); }
+                break;
+            case 0x4084:
+                this.modCtl = v; if (v & 0x80) this.modGain = v & 63;
+                this.modTimer = this.envPeriod(v); break;
+            case 0x4085: this.modCounter = ((v & 0x7F) ^ 0x40) - 0x40; break;
+            case 0x4086: this.modFreq = (this.modFreq & 0xF00) | v; break;
+            case 0x4087:
+                this.modFreq = (this.modFreq & 0xFF) | ((v & 15) << 8);
+                this.r4087 = v & 0xC0;
+                if (v & 0x80) this.modAcc = 0;
+                break;
+            case 0x4088:
+                if (this.r4087 & 0x80) { this.modTable[this.modPos >> 1] = v & 7; this.modPos = (this.modPos + 2) & 63; }
+                break;
+            case 0x4089: this.waveWrite = v & 0x80; this.master = v & 3; break;
+            case 0x408A: this.envSpeed = v; break;
+        }
+    }
+
+    read(addr, bus) {
+        if (addr < 0x4080) return (bus & 0xC0) | this.wave[this.waveWrite ? addr & 63 : this.wavePos];
+        if (addr === 0x4090) return 0x40 | this.volGain;
+        if (addr === 0x4092) return 0x40 | this.modGain;
+        return bus;
+    }
+
+    // Wave pitch after frequency modulation (see the header comment)
+    modPitch() {
+        let t = this.modCounter * this.modGain;
+        if ((t & 0x0F) && !(t & 0x800)) t += 0x20;
+        t = ((t + 0x400) >> 4) & 0xFF;
+        return (this.freq * t) & 0xFFFFF;
+    }
+
+    clock(n) {
+        // envelopes
+        if (!(this.r4083 & 0x40) && this.envSpeed !== 0) {
+            if (!(this.volCtl & 0x80)) {
+                let t = this.volTimer - n;
+                while (t <= 0) {
+                    t += this.envPeriod(this.volCtl);
+                    if (this.volCtl & 0x40) { if (this.volGain < 32) this.volGain++; } else if (this.volGain > 0) this.volGain--;
+                }
+                this.volTimer = t;
+            }
+            if (!(this.modCtl & 0x80)) {
+                let t = this.modTimer - n;
+                while (t <= 0) {
+                    t += this.envPeriod(this.modCtl);
+                    if (this.modCtl & 0x40) { if (this.modGain < 32) this.modGain++; } else if (this.modGain > 0) this.modGain--;
+                }
+                this.modTimer = t;
+            }
+        }
+        // mod + wave units every 16 cycles
+        const d = this.div + n;
+        let ticks = d >> 4;
+        this.div = d & 15;
+        while (ticks-- > 0) this.tick();
+    }
+
+    tick() {
+        if (!(this.r4087 & 0x80)) {
+            let carry = (this.r4087 & 0x40) !== 0;
+            if (!carry && this.modFreq !== 0) {
+                const a = this.modAcc + this.modFreq;
+                carry = a > 0xFFF;
+                this.modAcc = a & 0xFFF;
+            }
+            if (carry) {
+                const v = this.modTable[this.modPos >> 1];
+                this.modCounter = v === 4 ? 0 : ((this.modCounter + FDS_MOD_STEP[v] + 64) & 127) - 64;
+                this.modPos = (this.modPos + 1) & 63;
+            }
+        }
+        if (!(this.r4083 & 0x80)) {
+            const a = this.waveAcc + this.modPitch();
+            if (a > 0xFFFFFF) this.curVol = this.volGain < 32 ? this.volGain : 32;   // wrapped to position 0
+            this.waveAcc = a & 0xFFFFFF;
+            this.wavePos = this.waveAcc >>> 18;
+        }
+        if (!this.waveWrite) this.sample = this.wave[this.wavePos];
+        const target = this.sample * this.curVol * FDS_MASTER_VOL[this.master] * FDS_AUDIO_SCALE;
+        const lv = this.level, diff = target - lv;
+        if (diff !== 0) this.level = (diff > 1e-7 || diff < -1e-7) ? lv + diff * FDS_LOWPASS : target;
+    }
+
+    save() {
+        const s = {};
+        for (const k of FdsAudio.KEYS) s[k] = this[k];
+        s.wave = fdsToB64(this.wave); s.modTable = Array.from(this.modTable);
+        return s;
+    }
+
+    load(s) {
+        this.reset();
+        if (!s) return;
+        for (const k of FdsAudio.KEYS) if (typeof s[k] === 'number') this[k] = s[k];
+        const w = fdsFromB64(s.wave);
+        if (w && w.length === 64) this.wave.set(w);
+        if (Array.isArray(s.modTable)) for (let i = 0; i < 32; i++) this.modTable[i] = s.modTable[i] & 7;
+    }
+}
+FdsAudio.KEYS = ['volCtl', 'volGain', 'volTimer', 'modCtl', 'modGain', 'modTimer', 'freq', 'r4083', 'modFreq', 'r4087',
+    'modCounter', 'modPos', 'modAcc', 'waveAcc', 'wavePos', 'waveWrite', 'master', 'envSpeed', 'div', 'sample', 'curVol', 'level'];
+
 class MapperFDS extends Mapper {
     constructor(nes) {
         super(nes);
         this.id = 20;
+        this.audio = new FdsAudio();
         this.prgRam = new Uint8Array(32768);  // $6000-$DFFF
         this.bios = null;
         this.images = [];          // per side: the 65500 bytes as loaded
@@ -1715,7 +1894,6 @@ class MapperFDS extends Mapper {
     cpuWrite(addr, val) {
         if (addr >= 0x6000) { if (addr < 0xE000) this.prgRam[addr - 0x6000] = val; return; }
         this.sync();
-        const cpu = this.nes.cpu;
         switch (addr) {
             case 0x4020: this.timerReload = (this.timerReload & 0xFF00) | val; return;
             case 0x4021: this.timerReload = (this.timerReload & 0x00FF) | (val << 8); return;
@@ -1733,7 +1911,7 @@ class MapperFDS extends Mapper {
                     this.applyCtrl();
                     this.updateIrq();
                 }
-                if (!(val & 2) && this.audio) this.audio.reset();
+                if (!(val & 2)) this.audio.halt();
                 return;
             case 0x4024:
                 if (!(this.r4023 & 1)) return;
@@ -1749,7 +1927,7 @@ class MapperFDS extends Mapper {
                 if (this.r4023 & 1) this.ext = val;
                 return;
         }
-        if (addr >= 0x4040 && addr < 0x4090 && this.audio && (this.r4023 & 2)) this.audio.write(addr, val, cpu);
+        if (addr >= 0x4040 && addr < 0x408B && (this.r4023 & 2)) this.audio.write(addr, val);
     }
 
     // $4018-$5FFF reads (nes.js calls this for mappers that define it)
@@ -1774,12 +1952,16 @@ class MapperFDS extends Mapper {
             }
             return (this.ext & 0x7F) | ((this.ctrl & 2) ? 0 : 0x80);   // $4033
         }
-        if (addr >= 0x4040 && addr < 0x40A0 && this.audio) {
+        if (addr >= 0x4040 && addr < 0x40A0) {
             this.sync();
             return this.audio.read(addr, bus);
         }
         return bus;
     }
+
+    // ---- expansion audio (APU.step reads audioOutput every cycle) ----
+    audioOutput() { return this.audio.level; }
+    audioClock(n) { this.audio.clock(n); }
 
     // ---- clocking ----
     // Run everything up to and including the tick of the current access cycle.
@@ -1809,7 +1991,7 @@ class MapperFDS extends Mapper {
             this.applyCtrl();
         }
         if (this.running) this.clockDisk(start, n);
-        if (this.audio && (this.r4023 & 2)) this.audio.clock(n);
+        if (this.r4023 & 2) this.audioClock(n);
     }
 
     clockTimer(start, n) {
@@ -1965,7 +2147,7 @@ class MapperFDS extends Mapper {
     saveRegs() {
         const r = {};
         for (const k of MapperFDS.STATE_KEYS) r[k] = this[k];
-        if (this.audio) r.audio = this.audio.save();
+        r.audio = this.audio.save();
         return r;
     }
 
@@ -1990,7 +2172,7 @@ class MapperFDS extends Mapper {
         if (this.pendingSide >= this.streams.length) this.pendingSide = -1;
         this.newIrqAt = Infinity;
         this.mirroring = (this.ctrl & 0x08) ? 0 : 1;
-        if (this.audio) this.audio.load(r.audio);
+        this.audio.load(r.audio);
         this.updateIrq();
         return true;
     }
