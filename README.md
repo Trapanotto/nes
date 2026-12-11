@@ -81,7 +81,8 @@ Unterstützte Mapper: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 7 (AxR
 9 (MMC2), 10 (MMC4), 11 (Color Dreams), 21, 22, 23, 25 (VRC2/VRC4), 24, 26 (VRC6),
 34 (BNROM / NINA-001), 66 (GxROM), 69 (Sunsoft FME-7), 71 (Camerica), 87, 206 (DxROM / Namco 108).
 
-Nicht implementiert sind die Erweiterungs-Audiokanäle von VRC6 und Sunsoft 5B sowie MMC5.
+Die Erweiterungs-Audiokanäle von VRC6 (Mapper 24/26) und Sunsoft 5B (Mapper 69) werden
+wiedergegeben; die Hüllkurve des Sunsoft 5B fehlt. MMC5 ist nicht implementiert.
 
 Hinweis: Spielstände und Battery Saves liegen im `localStorage` des Browsers. Sie
 bleiben nur im selben Browser und Profil erhalten. Browser-Speicher ist begrenzt. Ist er voll, erscheint eine Meldung.
