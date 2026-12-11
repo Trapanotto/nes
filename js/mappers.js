@@ -757,3 +757,472 @@ const MAPPER_CLASSES = {
     87: Mapper87,
     206: Mapper206
 };
+
+// ============================================================================
+// Additional mappers (added later; registered at the very end of this file via
+// Object.assign(MAPPER_CLASSES, ...)).  Behaviour per the NESdev wiki.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Mapper 10 (MMC4 / FxROM) - Fire Emblem, Famicom Wars.
+// Like MMC2 but: 16 KB PRG bank at $8000 ($A000 reg, 4 bits), last 16 KB fixed
+// at $C000; latches are triggered by the ranges $0FD8-$0FDF / $0FE8-$0FEF
+// (left table) and $1FD8-$1FDF / $1FE8-$1FEF (right table); 8 KB PRG RAM at
+// $6000-$7FFF (battery in Fire Emblem; flag set by nes.js).  $B000/$C000 =
+// left FD/FE 4 KB CHR bank, $D000/$E000 = right FD/FE, $F000 bit 0 mirroring
+// (0 = vertical, 1 = horizontal).  The latch changes after the triggering
+// fetch (that fetch still uses the old bank).  The power-on latch state is not
+// documented on the wiki; both latches start at $FE here.
+// ----------------------------------------------------------------------------
+class Mapper10 extends Mapper {
+    constructor(nes) {
+        super(nes);
+        this.id = 10;
+        this.prgBank = 0;
+        this.chrBank0FD = 0; this.chrBank0FE = 0;
+        this.chrBank1FD = 0; this.chrBank1FE = 0;
+        this.latch0 = 0xFE;
+        this.latch1 = 0xFE;
+    }
+
+    reset() {
+        this.prgBank = 0;
+        this.chrBank0FD = this.chrBank0FE = this.chrBank1FD = this.chrBank1FE = 0;
+        this.latch0 = 0xFE;
+        this.latch1 = 0xFE;
+    }
+
+    updateBanks() {
+        this.setPrg16(0, this.prgBank);
+        this.setPrg16(1, this.prgBanks16 - 1);
+        this.updateChr0();
+        this.updateChr1();
+    }
+
+    updateChr0() { this.setChr4(0, this.latch0 === 0xFD ? this.chrBank0FD : this.chrBank0FE); }
+    updateChr1() { this.setChr4(1, this.latch1 === 0xFD ? this.chrBank1FD : this.chrBank1FE); }
+
+    writeRegister(addr, val) {
+        switch ((addr >> 12) & 7) {
+            case 2: this.prgBank = val & 0x0F; this.updateBanks(); break;      // $A000
+            case 3: this.chrBank0FD = val & 0x1F; this.updateChr0(); break;    // $B000
+            case 4: this.chrBank0FE = val & 0x1F; this.updateChr0(); break;    // $C000
+            case 5: this.chrBank1FD = val & 0x1F; this.updateChr1(); break;    // $D000
+            case 6: this.chrBank1FE = val & 0x1F; this.updateChr1(); break;    // $E000
+            case 7: if (!this.fourScreen) this.mirroring = (val & 1) ? 0 : 1; break; // $F000
+        }
+    }
+
+    ppuRead(addr) {
+        addr &= 0x1FFF;
+        const v = this.chrData[this.chrMap[addr >> 10] + (addr & 0x3FF)];
+        const lo = addr & 0x0FF8;
+        if (lo === 0x0FD8 || lo === 0x0FE8) {
+            const l = lo === 0x0FD8 ? 0xFD : 0xFE;
+            if (addr < 0x1000) {
+                if (this.latch0 !== l) { this.latch0 = l; this.updateChr0(); }
+            } else if (this.latch1 !== l) { this.latch1 = l; this.updateChr1(); }
+        }
+        return v;
+    }
+
+    saveRegs() {
+        return {
+            prgBank: this.prgBank,
+            chrBank0FD: this.chrBank0FD, chrBank0FE: this.chrBank0FE,
+            chrBank1FD: this.chrBank1FD, chrBank1FE: this.chrBank1FE,
+            latch0: this.latch0, latch1: this.latch1
+        };
+    }
+
+    loadRegs(r) {
+        this.prgBank = r.prgBank & 0x0F;
+        this.chrBank0FD = r.chrBank0FD & 0x1F; this.chrBank0FE = r.chrBank0FE & 0x1F;
+        this.chrBank1FD = r.chrBank1FD & 0x1F; this.chrBank1FE = r.chrBank1FE & 0x1F;
+        this.latch0 = r.latch0 === 0xFD ? 0xFD : 0xFE;
+        this.latch1 = r.latch1 === 0xFD ? 0xFD : 0xFE;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Konami VRC IRQ (shared by VRC4 and VRC6).  CPU-cycle based:
+//  - control: bit0 A (enable after acknowledge), bit1 E (enable), bit2 M
+//    (1 = cycle mode, 0 = scanline mode).
+//  - Writing control acknowledges the IRQ, copies A, and when E is set loads
+//    counter = latch and prescaler = 341.
+//  - Acknowledge register: clears the IRQ and sets E = A.
+//  - Cycle mode clocks the counter every CPU cycle; scanline mode runs a
+//    prescaler (-3 per CPU cycle, from 341; clock the counter when it reaches
+//    <= 0, then += 341), i.e. one counter clock every 113.67 CPU cycles
+//    (114,114,113 pattern).
+//  - A counter clock: if counter == $FF { counter = latch; assert IRQ } else
+//    counter++.  So the IRQ asserts 256-latch counter clocks after enabling.
+// ----------------------------------------------------------------------------
+class VrcIrq {
+    constructor(mapper) {
+        this.mapper = mapper;
+        this.reset();
+    }
+
+    reset() {
+        this.latch = 0; this.counter = 0; this.prescaler = 341;
+        this.ack = false; this.enabled = false; this.cycleMode = false;
+    }
+
+    setLine(on) {
+        const nes = this.mapper.nes;
+        if (nes && nes.cpu) nes.cpu.setIRQ(IRQ_MAPPER, on);
+    }
+
+    writeControl(v) {
+        this.ack = (v & 1) !== 0;
+        this.enabled = (v & 2) !== 0;
+        this.cycleMode = (v & 4) !== 0;
+        this.setLine(false);
+        if (this.enabled) { this.counter = this.latch; this.prescaler = 341; }
+    }
+
+    acknowledge() {
+        this.setLine(false);
+        this.enabled = this.ack;
+    }
+
+    clock(cycles) {
+        if (!this.enabled) return;
+        if (this.cycleMode) {
+            while (cycles > 0) {
+                const need = 256 - this.counter;       // clocks until overflow
+                if (cycles < need) { this.counter += cycles; return; }
+                cycles -= need;
+                this.counter = this.latch;
+                this.setLine(true);
+            }
+        } else {
+            while (cycles > 0) {
+                const k = Math.ceil(this.prescaler / 3);  // cycles until prescaler <= 0
+                if (k > cycles) { this.prescaler -= 3 * cycles; return; }
+                cycles -= k;
+                this.prescaler += 341 - 3 * k;
+                if (this.counter === 0xFF) { this.counter = this.latch; this.setLine(true); }
+                else this.counter++;
+            }
+        }
+    }
+
+    save() {
+        return { latch: this.latch, counter: this.counter, prescaler: this.prescaler,
+            ack: this.ack, enabled: this.enabled, cycleMode: this.cycleMode };
+    }
+
+    load(r) {
+        r = r || {};
+        this.latch = r.latch & 0xFF; this.counter = r.counter & 0xFF;
+        const p = r.prescaler | 0;
+        this.prescaler = (p >= 1 && p <= 341) ? p : 341;
+        this.ack = !!r.ack; this.enabled = !!r.enabled; this.cycleMode = !!r.cycleMode;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// VRC2 / VRC4 (mappers 21, 22, 23, 25).  Register select lines A0/A1 are
+// taken from different CPU address lines per board; without a submapper the
+// lines of all variants sharing a mapper number are ORed (as other emulators
+// do):  21 = VRC4a (A1,A2) | VRC4c (A6,A7);  22 = VRC2a (A1,A0);
+// 23 = VRC2b/VRC4f (A0,A1) | VRC4e (A2,A3);  25 = VRC2c/VRC4b (A1,A0) |
+// VRC4d (A3,A2).  Normalised register ($x000..$x003):
+//  $8000 PRG0 (5 bits; 4 on VRC2) | $A000 PRG1 | $9000/$9001 mirroring
+//  (VRC4: 0 V,1 H,2 single lower,3 single upper; VRC2: bit 0 only) |
+//  $9002/$9003 (VRC4) bit0 WRAM enable, bit1 PRG swap mode | $B000-$E003 CHR
+//  1 KB banks: even reg = low nibble, odd = high 5 bits (VRC2: 4 bits) |
+//  $F000-$F003 (VRC4) IRQ: latch lo, latch hi, control, acknowledge.
+// PRG: normal $8000=P0 $A000=P1 $C000=second-last $E000=last; swap mode
+// exchanges $8000 and $C000.  Mapper 23/25 are treated as VRC4 (superset).
+// Simplifications: VRC2 boards' 1-bit $6000 latch is replaced by plain 8 KB
+// RAM; VRC4 WRAM enable defaults to enabled at power-on.
+// ----------------------------------------------------------------------------
+class MapperVRC24 extends Mapper {
+    constructor(nes, id, a0Mask, a1Mask, isVrc4, chrShift) {
+        super(nes);
+        this.id = id;
+        this.a0Mask = a0Mask; this.a1Mask = a1Mask;
+        this.isVrc4 = isVrc4;
+        this.chrShift = chrShift;       // 1 on VRC2a: CHR bank number >> 1
+        this.prgReg = [0, 0];
+        this.chrReg = new Uint16Array(8);
+        this.swapMode = 0;
+        this.irq = new VrcIrq(this);
+    }
+
+    reset() {
+        this.prgReg = [0, 0];
+        this.chrReg.fill(0);
+        this.swapMode = 0;
+        this.prgRamEnabled = true;
+        this.irq.reset();
+        this.irq.setLine(false);
+    }
+
+    updateBanks() {
+        const n = this.prgBanks8, last = n - 1, second = n - 2 + n;
+        const p0 = this.prgReg[0], p1 = this.prgReg[1];
+        if (this.swapMode) {
+            this.setPrg8(0, second); this.setPrg8(1, p1); this.setPrg8(2, p0); this.setPrg8(3, last);
+        } else {
+            this.setPrg8(0, p0); this.setPrg8(1, p1); this.setPrg8(2, second); this.setPrg8(3, last);
+        }
+        for (let i = 0; i < 8; i++) this.setChr1(i, this.chrReg[i] >> this.chrShift);
+    }
+
+    writeRegister(addr, val) {
+        let idx = 0;
+        if (addr & this.a0Mask) idx |= 1;
+        if (addr & this.a1Mask) idx |= 2;
+        const area = (addr >> 12) & 7;
+        switch (area) {
+            case 0: this.prgReg[0] = val & (this.isVrc4 ? 0x1F : 0x0F); this.updateBanks(); break;
+            case 2: this.prgReg[1] = val & (this.isVrc4 ? 0x1F : 0x0F); this.updateBanks(); break;
+            case 1:
+                if (this.isVrc4) {
+                    if (idx < 2) { if (!this.fourScreen) this.mirroring = [1, 0, 2, 3][val & 3]; }
+                    else {
+                        this.prgRamEnabled = (val & 1) !== 0;
+                        this.swapMode = (val >> 1) & 1;
+                        this.updateBanks();
+                    }
+                } else if (!this.fourScreen) {
+                    this.mirroring = (val & 1) ? 0 : 1;
+                }
+                break;
+            case 3: case 4: case 5: case 6: {
+                const n = (area - 3) * 2 + (idx >> 1);
+                if (idx & 1) this.chrReg[n] = (this.chrReg[n] & 0x0F) | ((val & (this.isVrc4 ? 0x1F : 0x0F)) << 4);
+                else this.chrReg[n] = (this.chrReg[n] & 0x1F0) | (val & 0x0F);
+                this.updateBanks();
+                break;
+            }
+            case 7:
+                if (!this.isVrc4) break;
+                if (idx === 0) this.irq.latch = (this.irq.latch & 0xF0) | (val & 0x0F);
+                else if (idx === 1) this.irq.latch = (this.irq.latch & 0x0F) | ((val & 0x0F) << 4);
+                else if (idx === 2) this.irq.writeControl(val);
+                else this.irq.acknowledge();
+                break;
+        }
+    }
+
+    saveRegs() {
+        return { prgReg: this.prgReg.slice(), chrReg: Array.from(this.chrReg), swapMode: this.swapMode,
+            prgRamEnabled: this.prgRamEnabled, irq: this.irq.save() };
+    }
+
+    loadRegs(r) {
+        this.prgReg = [(r.prgReg && r.prgReg[0]) & 0x1F, (r.prgReg && r.prgReg[1]) & 0x1F];
+        for (let i = 0; i < 8; i++) this.chrReg[i] = ((r.chrReg && r.chrReg[i]) | 0) & 0x1FF;
+        this.swapMode = r.swapMode ? 1 : 0;
+        this.prgRamEnabled = r.prgRamEnabled !== false;
+        this.irq.load(r.irq);
+    }
+}
+
+// VRC4 flavours own the IRQ clock hook; VRC2a (mapper 22) has no cpuClock.
+class MapperVRC4x extends MapperVRC24 {
+    cpuClock(cycles) { this.irq.clock(cycles); }
+}
+class Mapper21 extends MapperVRC4x {
+    constructor(nes) { super(nes, 21, 0x02 | 0x40, 0x04 | 0x80, true, 0); }
+}
+class Mapper22 extends MapperVRC24 {
+    constructor(nes) { super(nes, 22, 0x02, 0x01, false, 1); }
+}
+class Mapper23 extends MapperVRC4x {
+    constructor(nes) { super(nes, 23, 0x01 | 0x04, 0x02 | 0x08, true, 0); }
+}
+class Mapper25 extends MapperVRC4x {
+    constructor(nes) { super(nes, 25, 0x02 | 0x08, 0x01 | 0x04, true, 0); }
+}
+
+// ----------------------------------------------------------------------------
+// VRC6 (mappers 24 = VRC6a, 26 = VRC6b with A0/A1 swapped).  Normalised regs:
+//  $8000-$8003 16 KB PRG at $8000 (4 bits) | $C000-$C003 8 KB PRG at $C000
+//  (5 bits), $E000 fixed last | $B003 bit7 PRG RAM enable (off at power-on),
+//  bits 3-2 mirroring (0 V, 1 H, 2 single lower, 3 single upper) in CHR
+//  mode 0 | $D000-$D003 = R0-R3, $E000-$E003 = R4-R7: 1 KB CHR banks at
+//  $0000..$1C00 (mode 0) | $F000 IRQ latch (8 bit), $F001 control, $F002
+//  acknowledge (same IRQ unit as VRC4).
+// NOT implemented: expansion audio ($9000-$9003, $A000-$A002, $B000-$B002
+// writes are accepted and ignored); $B003 CHR modes 1-3 (2 KB banking, CHR-ROM
+// nametables) - banking stays in mode 0 and mirroring is only updated while
+// DD = 0 (the only mode used by commercial games).
+// ----------------------------------------------------------------------------
+class MapperVRC6 extends Mapper {
+    constructor(nes, id, swap) {
+        super(nes);
+        this.id = id;
+        this.swapAddr = swap;
+        this.prg16 = 0; this.prg8 = 0;
+        this.chrReg = new Uint8Array(8);
+        this.b003 = 0;
+        this.irq = new VrcIrq(this);
+    }
+
+    reset() {
+        this.prg16 = 0; this.prg8 = 0;
+        this.chrReg.fill(0);
+        this.b003 = 0;
+        this.prgRamEnabled = false;
+        this.irq.reset();
+        this.irq.setLine(false);
+    }
+
+    updateBanks() {
+        this.setPrg16(0, this.prg16);
+        this.setPrg8(2, this.prg8);
+        this.setPrg8(3, this.prgBanks8 - 1);
+        for (let i = 0; i < 8; i++) this.setChr1(i, this.chrReg[i]);
+    }
+
+    writeRegister(addr, val) {
+        let idx = addr & 3;
+        if (this.swapAddr) idx = ((idx & 1) << 1) | (idx >> 1);
+        switch ((addr >> 12) & 7) {
+            case 0: this.prg16 = val & 0x0F; this.updateBanks(); break;
+            case 4: this.prg8 = val & 0x1F; this.updateBanks(); break;
+            case 3:
+                if (idx === 3) {
+                    this.b003 = val;
+                    this.prgRamEnabled = (val & 0x80) !== 0;
+                    if ((val & 3) === 0 && !this.fourScreen) this.mirroring = [1, 0, 2, 3][(val >> 2) & 3];
+                }
+                break;
+            case 5: this.chrReg[idx] = val; this.updateBanks(); break;
+            case 6: this.chrReg[4 + idx] = val; this.updateBanks(); break;
+            case 7:
+                if (idx === 0) this.irq.latch = val;
+                else if (idx === 1) this.irq.writeControl(val);
+                else if (idx === 2) this.irq.acknowledge();
+                break;
+            // case 1 ($9000) / case 2 ($A000) / $B000-$B002: audio, ignored
+        }
+    }
+
+    cpuClock(cycles) { this.irq.clock(cycles); }
+
+    saveRegs() {
+        return { prg16: this.prg16, prg8: this.prg8, chrReg: Array.from(this.chrReg),
+            b003: this.b003, irq: this.irq.save() };
+    }
+
+    loadRegs(r) {
+        this.prg16 = r.prg16 & 0x0F; this.prg8 = r.prg8 & 0x1F;
+        for (let i = 0; i < 8; i++) this.chrReg[i] = (r.chrReg && r.chrReg[i]) & 0xFF;
+        this.b003 = r.b003 & 0xFF;
+        this.prgRamEnabled = (this.b003 & 0x80) !== 0;
+        this.irq.load(r.irq);
+    }
+}
+class Mapper24 extends MapperVRC6 { constructor(nes) { super(nes, 24, false); } }
+class Mapper26 extends MapperVRC6 { constructor(nes) { super(nes, 26, true); } }
+
+// ----------------------------------------------------------------------------
+// Mapper 69 - Sunsoft FME-7 / 5A / 5B (Batman: Return of the Joker, Gimmick!).
+// $8000-$9FFF command (low nibble), $A000-$BFFF parameter:
+//  0-7 CHR 1 KB banks | 8 $6000-$7FFF: bits0-5 bank, bit6 1=RAM 0=ROM,
+//  bit7 RAM enable (RAM selected but disabled reads open bus -> 0 here) |
+//  9/A/B 8 KB PRG at $8000/$A000/$C000 (6 bits), $E000 fixed last |
+//  C mirroring (0 V, 1 H, 2 single lower, 3 single upper) |
+//  D IRQ control: bit0 IRQ enable, bit7 counter enable; any write acknowledges |
+//  E/F counter low/high byte.
+// IRQ: 16-bit counter decrements every CPU cycle while counter-enable is set;
+// the IRQ asserts when it wraps $0000 -> $FFFF (if IRQ enabled) and stays
+// until acknowledged.  5B audio ($C000-$FFFF writes) is ignored.
+// ----------------------------------------------------------------------------
+class Mapper69 extends Mapper {
+    constructor(nes) {
+        super(nes);
+        this.id = 69;
+        this.command = 0;
+        this.chrReg = new Uint8Array(8);
+        this.prgReg = new Uint8Array(3);
+        this.lowReg = 0;
+        this.irqCtl = 0;
+        this.irqCounter = 0;
+    }
+
+    reset() {
+        this.command = 0;
+        this.chrReg.fill(0);
+        this.prgReg.fill(0);
+        this.lowReg = 0;
+        this.irqCtl = 0;
+        this.irqCounter = 0;
+        if (this.nes && this.nes.cpu) this.nes.cpu.setIRQ(IRQ_MAPPER, false);
+    }
+
+    updateBanks() {
+        for (let i = 0; i < 8; i++) this.setChr1(i, this.chrReg[i]);
+        for (let i = 0; i < 3; i++) this.setPrg8(i, this.prgReg[i]);
+        this.setPrg8(3, this.prgBanks8 - 1);
+    }
+
+    cpuRead(addr) {
+        if (addr >= 0x8000) return this.prgRom[this.prgMap[(addr >> 13) & 3] + (addr & 0x1FFF)];
+        if (addr >= 0x6000) {
+            if (this.lowReg & 0x40) return (this.lowReg & 0x80) ? this.prgRam[addr - 0x6000] : 0;
+            return this.prgRom[(((this.lowReg & 0x3F) % this.prgBanks8) << 13) + (addr & 0x1FFF)];
+        }
+        return 0;
+    }
+
+    cpuWrite(addr, val) {
+        if (addr >= 0x8000) this.writeRegister(addr, val);
+        else if (addr >= 0x6000 && (this.lowReg & 0xC0) === 0xC0) this.prgRam[addr - 0x6000] = val;
+    }
+
+    writeRegister(addr, val) {
+        if (addr < 0xA000) { this.command = val & 0x0F; return; }
+        if (addr >= 0xC000) return;                 // 5B audio: ignored
+        const c = this.command;
+        if (c < 8) { this.chrReg[c] = val; this.updateBanks(); }
+        else if (c === 8) this.lowReg = val;
+        else if (c < 12) { this.prgReg[c - 9] = val & 0x3F; this.updateBanks(); }
+        else if (c === 12) { if (!this.fourScreen) this.mirroring = [1, 0, 2, 3][val & 3]; }
+        else if (c === 13) {
+            this.irqCtl = val & 0x81;
+            this.nes.cpu.setIRQ(IRQ_MAPPER, false);
+        }
+        else if (c === 14) this.irqCounter = (this.irqCounter & 0xFF00) | val;
+        else this.irqCounter = (this.irqCounter & 0x00FF) | (val << 8);
+    }
+
+    cpuClock(cycles) {
+        if (!(this.irqCtl & 0x80)) return;
+        const old = this.irqCounter;
+        this.irqCounter = (old - cycles) & 0xFFFF;
+        if (cycles > old && (this.irqCtl & 1)) this.nes.cpu.setIRQ(IRQ_MAPPER, true);
+    }
+
+    saveRegs() {
+        return { command: this.command, chrReg: Array.from(this.chrReg), prgReg: Array.from(this.prgReg),
+            lowReg: this.lowReg, irqCtl: this.irqCtl, irqCounter: this.irqCounter };
+    }
+
+    loadRegs(r) {
+        this.command = r.command & 0x0F;
+        for (let i = 0; i < 8; i++) this.chrReg[i] = (r.chrReg && r.chrReg[i]) & 0xFF;
+        for (let i = 0; i < 3; i++) this.prgReg[i] = (r.prgReg && r.prgReg[i]) & 0x3F;
+        this.lowReg = r.lowReg & 0xFF;
+        this.irqCtl = r.irqCtl & 0x81;
+        this.irqCounter = r.irqCounter & 0xFFFF;
+    }
+}
+
+Object.assign(MAPPER_CLASSES, {
+    10: Mapper10,
+    21: Mapper21,
+    22: Mapper22,
+    23: Mapper23,
+    24: Mapper24,
+    25: Mapper25,
+    26: Mapper26,
+    69: Mapper69
+});
