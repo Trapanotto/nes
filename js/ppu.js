@@ -15,8 +15,12 @@
 //    visible lines with rendering disabled are filled with the backdrop.
 // Register side effects take place between run() calls; NES.syncPPU() runs
 // the PPU up to the CPU access cycle before a register access.
-const NMI_DELAY_DOTS = 3;       // vblank NMI edge -> CPU sees it ~1 CPU cycle later
+const NMI_DELAY_DOTS = 2;       // NMI edge -> latched by the CPU (a $2002 read or NMI disable within this window suppresses it)
 const OPEN_BUS_DECAY_DOTS = 3200000;   // ~600 ms of PPU dots
+const A12_FILTER_DOTS = 10;            // MMC3 ignores A12 rises after less than ~3 CPU cycles low
+const A12_RISE_ADJ = 3;                // the counter clock (and IRQ) takes effect 3 dots after the fetch slot's A12 rise (calibrated: mmc3_test 4-scanline_timing)
+const ODD_SKIP_DOT = 338;              // odd-frame skip decided by the rendering state at this dot
+const OVERFLOW_ADJ = 1;               // sprite overflow flag visible this many dots after the check
 // Palette RAM contents at power-on (values of blargg's console, power_up_palette test)
 const POWER_UP_PALETTE = [
     0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D, 0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
@@ -63,6 +67,13 @@ class PPU {
 
         // MMC3-style A12 hook (mapper with a12Rise(), or null)
         this.a12Mapper = null;
+        this.a12Rises = new Int16Array(10);
+        this.a12Count = 0;
+        this.a12Idx = 0;
+        this.a12Next = 1000;     // next A12 rise dot on the current line (1000: none)
+        this.a12LastHigh = 0;
+        this.a12High = false;
+        this.a12LowSince = -1e15;
 
         this.powerOn();
     }
@@ -114,6 +125,11 @@ class PPU {
         this.vblSuppress = false;   // $2002 read on the dot the flag would be set
         this.lastDataRead = -100;   // dotClock of the last $2007 read
         this.lastDataValue = 0;
+        this.oddSkip = false;
+        this.a12Next = 1000;
+        this.a12Count = 0;
+        this.a12High = false;
+        this.a12LowSince = -1e15;
 
         this.reset();
     }
@@ -240,6 +256,12 @@ class PPU {
     readRegister(addr) {
         switch (addr) {
             case 0x2002: { // PPUSTATUS
+                // Overflow found by the sprite evaluation in progress
+                if (this.scanline < 240 && this.cycle > 65 && this.cycle <= 257 &&
+                    (this.mask & 0x18) !== 0 && (this.status & 0x20) === 0) {
+                    const d = this.overflowDot();
+                    if (d >= 0 && this.cycle > d) this.status |= 0x20;
+                }
                 let result = (this.status & 0x60) | (this.openBusDecay() & 0x1F);
                 if (this.nmiOccurred) result |= 0x80;
                 // Reading on the dot the flag gets set: reads 0, flag and NMI suppressed
@@ -271,6 +293,7 @@ class PPU {
                 this.lastDataRead = this.dotClock;
                 const v = this.v & 0x3FFF;
                 let value;
+                if (this.a12Mapper) this.a12Cpu(v);
                 if (v < 0x3F00) {
                     value = this.dataBuffer;
                     this.dataBuffer = this.ppuRead(v);
@@ -280,6 +303,7 @@ class PPU {
                     this.dataBuffer = this.ppuRead(v - 0x1000);
                 }
                 this.v = (this.v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
+                if (this.a12Mapper) this.a12Cpu(this.v);
                 this.openBusSet(value, v < 0x3F00 ? 0xFF : 0x3F);
                 this.lastDataValue = value;
                 return value;
@@ -297,7 +321,7 @@ class PPU {
                 this.ctrl = val;
                 this.nmiOutput = (val & 0x80) !== 0;
                 // Enabling NMI during vblank: NMI after the next instruction
-                this.nmiChange(NMI_DELAY_DOTS + 1);
+                this.nmiChange(NMI_DELAY_DOTS);
                 this.t = (this.t & 0xF3FF) | ((val & 0x03) << 10);
                 break;
 
@@ -338,14 +362,102 @@ class PPU {
                     this.t = (this.t & 0xFF00) | val;
                     this.v = this.t;
                     this.w = 0;
+                    if (this.a12Mapper) this.a12Cpu(this.v);
                 }
                 break;
 
             case 0x2007: // PPUDATA
+                if (this.a12Mapper) this.a12Cpu(this.v);
                 this.ppuWrite(this.v, val);
                 this.v = (this.v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
+                if (this.a12Mapper) this.a12Cpu(this.v);
                 break;
         }
+        // PPUCTRL changes the pattern tables: redo this line's A12 rises
+        if (addr === 0x2000 && this.a12Mapper && this.cycle >= 257) this.computeA12();
+    }
+
+    // ------------------------------------------------------------------
+    // PPU A12 (MMC3 IRQ clock). A rise of A12 is passed to the mapper
+    // (a12Rise()) if A12 was low for at least A12_FILTER_DOTS before (the
+    // MMC3's M2 filter). During rendering the rises follow from the fetch
+    // pattern, so they are derived per line from PPUCTRL and the sprites'
+    // pattern tables (computeA12, at dot 257) instead of tracking every
+    // fetch. Outside rendering the bus carries v ($2006 / $2007 accesses).
+    // ------------------------------------------------------------------
+    a12Cpu(addr) {
+        if (this.renderingLine()) return;
+        if (addr & 0x1000) {
+            if (!this.a12High) {
+                this.a12High = true;
+                if (this.dotClock - this.a12LowSince >= A12_FILTER_DOTS) this.a12Mapper.a12Rise();
+            }
+        } else if (this.a12High) {
+            this.a12High = false;
+            this.a12LowSince = this.dotClock;
+        }
+    }
+
+    renderingLine() {
+        return (this.mask & 0x18) !== 0 && (this.scanline < 240 || this.scanline === this.preLine);
+    }
+
+    // Rise dots of A12 for the sprite fetches (257-320) and the next line's
+    // first two background tiles (321-336) of the current rendering line.
+    // Slot k of the sprite fetches (dots 257+8k..264+8k) puts its pattern
+    // address on the bus at dot 260+8k; a rise counts after >= 10 low dots.
+    // Also records when A12 goes low for the rest of the line.
+    computeA12() {
+        const ctrl = this.ctrl;
+        const n = this.a12Rises;
+        let cnt = 0;
+        const c = this.cycle;
+        let lastHigh = (ctrl & 0x10) ? 256 : -1000;      // BG fetches at $1000 keep A12 high until 256
+        const tall = (ctrl & 0x20) !== 0;
+        for (let k = 0; k < 8; k++) {
+            const hi = tall ? (k < this.spriteCount ? (this.secondaryOam[k * 4 + 1] & 1) : 1) : (ctrl & 0x08);
+            if (hi) {
+                const rise = 260 + 8 * k;
+                if (rise - lastHigh >= A12_FILTER_DOTS && rise + A12_RISE_ADJ >= c) n[cnt++] = rise + A12_RISE_ADJ;
+                lastHigh = rise + 4;
+            }
+        }
+        if (ctrl & 0x10) {
+            if (324 - lastHigh >= A12_FILTER_DOTS && 324 + A12_RISE_ADJ >= c) n[cnt++] = 324 + A12_RISE_ADJ;
+            lastHigh = 336;
+        }
+        this.a12Count = cnt;
+        this.a12Idx = 0;
+        this.a12Next = cnt > 0 ? n[0] : 1000;
+        if (lastHigh > 0) {
+            this.a12High = false;
+            this.a12LowSince = this.dotClock + (lastHigh + 1 - c);
+        }
+    }
+
+    // A12 rise during rendering (called at dot a12Next)
+    a12Render() {
+        this.a12Mapper.a12Rise();
+        const i = ++this.a12Idx;
+        this.a12Next = i < this.a12Count ? this.a12Rises[i] : 1000;
+    }
+
+    // Start of a rendering line with background patterns at $1000: the first
+    // pattern fetch (dot 5) raises A12, which counts if A12 has been low long
+    // enough (after vblank or with rendering off). lineStart = dotClock of dot 0.
+    a12LineStart(lineStart) {
+        if ((this.ctrl & 0x10) && (this.mask & 0x18) && !this.a12High &&
+            lineStart + 4 - this.a12LowSince >= A12_FILTER_DOTS) {
+            this.a12Next = 4 + A12_RISE_ADJ;
+        }
+    }
+
+    // Earliest dot of a line's first A12 rise during rendering (-1: none)
+    a12FirstRise() {
+        const ctrl = this.ctrl;
+        if (ctrl & 0x20) return 260 + A12_RISE_ADJ;                      // 8x16: depends on the sprites; 260 is the earliest
+        if (ctrl & 0x08) return (ctrl & 0x10) ? -1 : 260 + A12_RISE_ADJ; // sprites $1000
+        return (ctrl & 0x10) ? 324 + A12_RISE_ADJ : -1;                  // sprites $0000
     }
 
     ppuRead(addr) {
@@ -393,8 +505,10 @@ class PPU {
 
     // Advance the PPU by n dots.
     run(n) {
-        this.dotClock += n;
+        const end = this.dotClock + n;
+        const pre = this.preLine;
         while (n > 0) {
+            this.dotClock = end - n;
             if (this.nmiDelay > 0) { this.tickSlow(); n--; continue; }
 
             const c = this.cycle;
@@ -402,31 +516,36 @@ class PPU {
             let next; // exclusive end of an idle stretch on this line
 
             if ((this.mask & 0x18) !== 0) {
-                if (sl < 240 || sl === 261) {
+                if (sl < 240 || sl === pre) {
+                    const a = this.a12Next;
                     if (c >= 1 && c <= 256) {
-                        if (c === 1 && sl === 261) { this.tickSlow(); n--; continue; }
+                        if ((c === 1 && sl === pre) || c === a) { this.tickSlow(); n--; continue; }
                         let e = c + n;
                         if (e > 257) e = 257;
+                        if (a > c && a < e) e = a;
                         this.renderRange(c, e);
                         n -= e - c;
                         this.cycle = e;
                         continue;
                     }
                     if (c >= 321 && c <= 336) {
+                        if (c === a) { this.tickSlow(); n--; continue; }
                         let e = c + n;
                         if (e > 337) e = 337;
+                        if (a > c && a < e) e = a;
                         this.renderRange(c, e);
                         n -= e - c;
                         this.cycle = e;
                         continue;
                     }
-                    if (c === 257 || c === 260 || (sl === 261 && c >= 280 && c <= 304)) {
+                    if (c === 257 || c === a ||
+                        (sl === pre && ((c >= 280 && c <= 304) || (c === ODD_SKIP_DOT && this.f === 1 && !this.pal)))) {
                         this.tickSlow(); n--; continue;
                     }
                     if (c === 0) next = 1;
-                    else if (c < 260) next = 260;
-                    else if (c < 321) next = (sl === 261 && c < 280) ? 280 : 321;
-                    else next = (sl === 261 && this.f === 1) ? 340 : 341; // odd frame: skip last dot
+                    else if (c < 321) next = (sl === pre && c < 280) ? 280 : 321;
+                    else next = (sl === pre && this.f === 1 && !this.pal && c < ODD_SKIP_DOT) ? ODD_SKIP_DOT : 341;
+                    if (a > c && a < next) next = a;
                 } else {
                     if (c === 257 || (sl === 241 && c === 1)) { this.tickSlow(); n--; continue; }
                     if (c < 1 && sl === 241) next = 1;
@@ -434,7 +553,7 @@ class PPU {
                     else next = 341;
                 }
             } else {
-                if (c === 1 && (sl === 241 || sl === 261)) { this.tickSlow(); n--; continue; }
+                if (c === 1 && (sl === 241 || sl === pre)) { this.tickSlow(); n--; continue; }
                 if (sl < 240 && c >= 1 && c <= 256) {
                     // Rendering disabled: backdrop colour
                     let e = c + n;
@@ -444,49 +563,69 @@ class PPU {
                     this.cycle = e;
                     continue;
                 }
-                next = (c < 1 && (sl === 241 || sl === 261)) ? 1 : (sl < 240 && c < 1) ? 1 : 341;
+                next = (c < 1 && (sl === 241 || sl === pre || sl < 240)) ? 1 : 341;
             }
 
+            if (this.oddSkip && next > 340) next = 340;
             let skip = next - c;
             if (skip > n) skip = n;
             n -= skip;
             this.cycle = c + skip;
-            if (this.cycle > 340 || (this.cycle === 340 && sl === 261 && this.f === 1 && (this.mask & 0x18) !== 0)) {
-                this.nextLine();
-            }
+            if (this.cycle > 340 || (this.cycle === 340 && this.oddSkip)) this.nextLine(end - n);
         }
+        this.dotClock = end;
     }
 
     // Number of dots to run until the next dot whose effect the CPU must see
     // without touching a PPU register (NMI edge/trigger, vblank / frame end,
-    // mapper scanline clock). May err on the early side, never late.
+    // mapper A12 rise). May err on the early side, never late.
     dotsToNextEvent() {
         if (this.nmiDelay > 0) return this.nmiDelay;
-        const FRAME = 262 * 341 - 1;
+        const pre = this.preLine;
+        const FRAME = (pre + 1) * 341 - 1;      // one dot short: the odd frame may skip one
         const sl = this.scanline, c = this.cycle;
         const pos = sl * 341 + c;
         let d = 241 * 341 + 1 - pos;           // vblank flag set at (241, 1)
         if (d < 0) d += FRAME;
-        if ((this.mask & 0x18) !== 0 && this.nes.mapper.scanlineClock) {
-            // next dot 260 on a rendering line (0-239, 261)
-            let line = c <= 260 ? sl : sl + 1;
-            if (line > 261) line = 0;
-            if (line >= 240 && line < 261) line = 261;
-            let t = line * 341 + 260 - pos;
-            if (t < 0) t += FRAME;
-            if (t < d) d = t;
+        if (this.a12Mapper && (this.mask & 0x18) !== 0) {
+            const first = this.a12FirstRise();
+            let t = -1;
+            const render = sl < 240 || sl === pre;
+            if (render && this.a12Next < 1000 && this.a12Next >= c) {
+                t = this.a12Next - c;
+            } else if (render && c <= 257) {
+                if (first >= c) t = first - c;
+            }
+            if (t < 0) {
+                // first rise on the next rendering line
+                const line = sl < 239 ? sl + 1 : sl === pre ? 0 : pre;
+                let start = line * 341 - pos - 1;
+                if (start < 0) start += FRAME;
+                let f = first;
+                // early rise at the start of a line (BG at $1000 after a long low phase)
+                if ((this.ctrl & 0x10) && !this.a12High &&
+                    this.dotClock + start + 4 - this.a12LowSince >= A12_FILTER_DOTS) f = 4 + A12_RISE_ADJ;
+                if (f >= 0) t = start + f;
+            }
+            if (t >= 0 && t < d) d = t;
         }
         return d + 1;
     }
 
-    nextLine() {
+    // lineStart: dotClock of the new line's dot 0
+    nextLine(lineStart) {
         this.cycle = 0;
         this.scanline++;
-        if (this.scanline > 261) {
+        this.a12Next = 1000;
+        this.a12Count = 0;
+        this.a12Idx = 0;
+        this.oddSkip = false;
+        if (this.scanline > this.preLine) {
             this.scanline = 0;
             this.frame++;
             this.f ^= 1;
         }
+        if (this.a12Mapper && (this.scanline < 240 || this.scanline === this.preLine)) this.a12LineStart(lineStart);
     }
 
     // One dot, all side effects (used for the dots that have them).
@@ -500,7 +639,7 @@ class PPU {
 
         const c = this.cycle;
         const sl = this.scanline;
-        const preLine = sl === 261;
+        const preLine = sl === this.preLine;
         const visibleLine = sl < 240;
         const rendering = (this.mask & 0x18) !== 0;
 
@@ -523,13 +662,15 @@ class PPU {
                     this.spriteCount = 0;
                     this.spriteLineDirty = true;
                 }
+                if (renderLine && this.a12Mapper) this.computeA12();
             }
 
-            // MMC3 scanline counter
-            if (c === 260 && renderLine) {
-                const mapper = this.nes.mapper;
-                if (mapper.scanlineClock) mapper.scanlineClock();
-            }
+            // Mapper A12 clock (MMC3 IRQ counter)
+            if (c === this.a12Next && renderLine) this.a12Render();
+
+            // Odd frame: the last dot of the pre-render line is skipped if
+            // rendering is enabled at ODD_SKIP_DOT (NTSC only)
+            if (c === ODD_SKIP_DOT && preLine && this.f === 1 && !this.pal) this.oddSkip = true;
         } else if (visibleLine && c >= 1 && c <= 256) {
             this.fillBackdrop(c, c + 1);
         }
@@ -558,9 +699,7 @@ class PPU {
         }
 
         this.cycle = c + 1;
-        if (this.cycle > 340 || (this.cycle === 340 && preLine && this.f === 1 && rendering)) {
-            this.nextLine();
-        }
+        if (this.cycle > 340 || (this.cycle === 340 && this.oddSkip)) this.nextLine(this.dotClock + 1);
     }
 
     // Visible line, rendering disabled: output the backdrop colour (or the
@@ -769,6 +908,29 @@ class PPU {
                 m = (m + 1) & 3;
             }
         }
+    }
+
+    // Dot of the current line at which sprite evaluation (dots 65-256) sets
+    // the overflow flag, or -1. Evaluation itself runs at dot 257; this is
+    // only used when $2002 is read during dots 65-256 of a visible line.
+    // Timing: 2 dots per OAM entry checked, 8 for each one copied.
+    overflowDot() {
+        const h = this.ctrl & 0x20 ? 16 : 8;
+        const oam = this.oam, sl = this.scanline;
+        let dot = 65, count = 0, i = 0;
+        for (; i < 64 && count < 8; i++) {
+            const row = sl - oam[i * 4];
+            if (row >= 0 && row < h) { count++; dot += 8; } else dot += 2;
+        }
+        if (count < 8) return -1;
+        let m = 0;
+        for (; i < 64; i++) {
+            const row = sl - oam[i * 4 + m];
+            if (row >= 0 && row < h) return dot + OVERFLOW_ADJ;
+            m = (m + 1) & 3;
+            dot += 2;
+        }
+        return -1;
     }
 
     fetchSprites() {

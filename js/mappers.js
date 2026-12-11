@@ -423,8 +423,12 @@ class Mapper4 extends Mapper {
         }
     }
 
-    // Called by the PPU once per rendered scanline (A12 rise equivalent)
-    scanlineClock() {
+    // IRQ counter clock: called by the PPU on each (M2-filtered) rise of PPU
+    // A12 - once per rendered line with the usual pattern-table setup, also
+    // for A12 toggles through $2006/$2007. Sharp/"new" behaviour: the IRQ is
+    // raised whenever the counter is 0 after the clock (also when it was
+    // reloaded with 0).
+    a12Rise() {
         if (this.irqCounter === 0 || this.irqReload) {
             this.irqCounter = this.irqLatch;
         } else {
@@ -724,7 +728,11 @@ class Mapper87 extends Mapper {
 // Mapper 206 (DxROM / Namco 108): MMC3 bank registers only; no IRQ, no
 // mirroring control, no PRG RAM, fixed PRG/CHR layout (mode 0).
 class Mapper206 extends Mapper4 {
-    constructor(nes) { super(nes); this.id = 206; }
+    constructor(nes) {
+        super(nes);
+        this.id = 206;
+        this.a12Rise = null;    // no IRQ counter: the PPU skips the A12 hook
+    }
     load(prgRom, chrRom, mirroring, fourScreen) {
         super.load(prgRom, chrRom, mirroring, fourScreen);
         this.prgRamEnabled = false;
@@ -735,7 +743,6 @@ class Mapper206 extends Mapper4 {
         else this.bankData[this.bankSelect] = (this.bankSelect < 6) ? (val & 0x3F) : (val & 0x0F);
         this.updateBanks();
     }
-    scanlineClock() {}
     loadRegs(r) { super.loadRegs(r); this.prgRamEnabled = false; this.prgMode = 0; this.chrMode = 0; }
 }
 

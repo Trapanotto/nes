@@ -222,19 +222,19 @@ function testMMC3() {
     // IRQ
     const c = t.nes.cpu;
     w(0xC000, 3); w(0xC001, 0); w(0xE001, 0);
-    for (let i = 0; i < 3; i++) { m.scanlineClock(); eq(c.irqLine & 4, 0, `MMC3 irq not yet ${i}`); }
-    m.scanlineClock(); eq(c.irqLine & 4, 4, 'MMC3 irq asserted on 4th clock (latch 3)');
+    for (let i = 0; i < 3; i++) { m.a12Rise(); eq(c.irqLine & 4, 0, `MMC3 irq not yet ${i}`); }
+    m.a12Rise(); eq(c.irqLine & 4, 4, 'MMC3 irq asserted on 4th clock (latch 3)');
     w(0xE000, 0); eq(c.irqLine & 4, 0, 'MMC3 $E000 acknowledges');
     w(0xE001, 0);
-    m.scanlineClock(); // counter reloads with 3 (was 0)
+    m.a12Rise(); // counter reloads with 3 (was 0)
     eq(c.irqLine & 4, 0, 'MMC3 reload no irq');
     // latch 0: fires every clock
     w(0xC000, 0); w(0xC001, 0);
-    m.scanlineClock(); eq(c.irqLine & 4, 4, 'MMC3 latch 0 fires');
-    w(0xE000, 0); m.scanlineClock(); eq(c.irqLine & 4, 0, 'MMC3 disabled does not fire');
+    m.a12Rise(); eq(c.irqLine & 4, 4, 'MMC3 latch 0 fires');
+    w(0xE000, 0); m.a12Rise(); eq(c.irqLine & 4, 0, 'MMC3 disabled does not fire');
     eq(m.irqEnabled, false, 'MMC3 disabled');
     // reload flag: $C001 reloads even mid-count
-    w(0xC000, 5); w(0xE001, 0); m.scanlineClock(); w(0xC000, 2); w(0xC001, 0); m.scanlineClock();
+    w(0xC000, 5); w(0xE001, 0); m.a12Rise(); w(0xC000, 2); w(0xC001, 0); m.a12Rise();
     eq(m.irqCounter, 2, 'MMC3 $C001 forces reload with new latch');
     // four-screen ignores mirroring control
     const f = make(NEW, 'Mapper4', 128, 128, 0, true);
@@ -324,7 +324,7 @@ function testExtras() {
     checkPrg(t, [3, 4, 14, 15], 'DxROM prg'); checkChr(t, [6, 7, 8, 9, 20, 21, 22, 23], 'DxROM chr');
     t.m.cpuWrite(0x8000, 0x40 | 0x80 | 6); checkPrg(t, [3, 4, 14, 15], 'DxROM ignores mode bits');
     t.m.cpuWrite(0xA000, 1); eq(t.m.mirroring, 1, 'DxROM no mirroring control');
-    t.m.scanlineClock(); eq(t.nes.cpu.irqLine, 0, 'DxROM no irq');
+    eq(typeof t.m.a12Rise, 'object', 'DxROM has no A12 IRQ hook (a12Rise = null)'); eq(t.nes.cpu.irqLine, 0, 'DxROM no irq');
 }
 
 // ======================= MMC4 / VRC2/4 / VRC6 / FME-7 =======================
@@ -781,7 +781,7 @@ function diffTest(name, prgKB, chrKB, opts) {
             }
             eq(n.m.ppuRead(addr), o.m.ppuRead(addr), `${name} diff ppuRead ${addr.toString(16)} step ${i}`);
         } else {
-            if (name === 'Mapper4' || name === 'Mapper206') { o.m.scanlineClock && o.m.scanlineClock(); n.m.scanlineClock(); }
+            if (name === 'Mapper4' || name === 'Mapper206') { o.m.scanlineClock && o.m.scanlineClock(); n.m.a12Rise && n.m.a12Rise(); }
         }
         eq(n.m.mirroring, o.m.mirroring, `${name} diff mirroring step ${i}`);
         if (name === 'Mapper4') eq((n.nes.cpu.irqLine & 4) !== 0, o.nes.cpu.irqPending, `${name} diff irq step ${i}`);
