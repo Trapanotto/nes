@@ -89,7 +89,7 @@
    {"path":"oam_read/oam_read.nes","method":"blargg","frames":3000,"note":"on hardware only passes for some of the 4 random CPU/PPU alignments"},
    {"path":"oam_stress/oam_stress.nes","method":"blargg","frames":6000,"note":"about 30 s; on hardware passes only for 1 of 4 CPU/PPU alignments"},
    {"path":"ppu_open_bus/ppu_open_bus.nes","method":"blargg","frames":3000},
-   {"path":"ppu_read_buffer/test_ppu_read_buffer.nes","method":"visual","frames":2400,"known":{"ea06d5ee1cbe":{"status":"FAIL","message":"Failed #35: STA $2000,Y with Y=7 must issue a dummy read to $2007 (only failed test: \"Failed tests: 35\")"}},"note":"CNROM, about 20 s; text uses a DTE-compressed custom font (not ASCII) so it cannot be decoded; classified by framebuffer hash of the final screen, otherwise UNKNOWN"}
+   {"path":"ppu_read_buffer/test_ppu_read_buffer.nes","method":"visual","frames":2400,"known":{"205d91e02719":{"status":"PASS","message":"Passed (all 4 DMA/poke rows OK, final 'Passed' screen checked by eye)"},"ea06d5ee1cbe":{"status":"FAIL","message":"Failed #35: STA $2000,Y with Y=7 must issue a dummy read to $2007 (only failed test: \"Failed tests: 35\")"}},"note":"CNROM, about 20 s; text uses a DTE-compressed custom font (not ASCII) so it cannot be decoded; classified by framebuffer hash of the final screen, otherwise UNKNOWN"}
   ],
   "apu": [
    {"path":"apu_test/rom_singles/1-len_ctr.nes","method":"blargg","frames":3000},

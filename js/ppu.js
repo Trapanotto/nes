@@ -16,6 +16,12 @@
 // Register side effects take place between run() calls; NES.syncPPU() runs
 // the PPU up to the CPU access cycle before a register access.
 const NMI_DELAY_DOTS = 3;       // vblank NMI edge -> CPU sees it ~1 CPU cycle later
+const OPEN_BUS_DECAY_DOTS = 3200000;   // ~600 ms of PPU dots
+// Palette RAM contents at power-on (values of blargg's console, power_up_palette test)
+const POWER_UP_PALETTE = [
+    0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D, 0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+    0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14, 0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08
+];
 
 class PPU {
     constructor(nes) {
@@ -48,34 +54,42 @@ class PPU {
         // Output
         this.frameBuffer = new Uint32Array(256 * 240);
 
-        this.reset();
+        // Open-bus decay: dotClock of the last refresh with a 1, per bit
+        this.openBusTime = new Float64Array(8);
+
+        // Region
+        this.pal = false;
+        this.preLine = 261;     // pre-render line (NTSC 261, PAL 311)
+
+        // MMC3-style A12 hook (mapper with a12Rise(), or null)
+        this.a12Mapper = null;
+
+        this.powerOn();
     }
 
-    reset() {
+    setA12Hook(mapper) {
+        this.a12Mapper = mapper;
+    }
+
+    // Power-on state. Palette RAM gets the values of a real console (the
+    // table from blargg's power_up_palette test); VRAM and OAM are cleared.
+    powerOn() {
         this.cycle = 0;
         this.scanline = 0;
         this.frame = 0;
-
-        // Registers
-        this.ctrl = 0;      // $2000
-        this.mask = 0;      // $2001
-        this.status = 0;    // $2002 bits 5 (overflow) and 6 (sprite 0 hit); bit 7 is nmiOccurred
-        this.oamAddr = 0;   // $2003
-
-        // Internal registers
-        this.v = 0;         // Current VRAM address (15 bits)
-        this.t = 0;         // Temporary VRAM address (15 bits)
-        this.x = 0;         // Fine X scroll (3 bits)
-        this.w = 0;         // Write toggle (1 bit)
-        this.f = 0;         // Even/odd frame flag
-
-        this.dataBuffer = 0;   // PPUDATA read buffer
-        this.openBus = 0;      // PPU I/O data latch (returned by write-only registers)
+        this.dotClock = 0;      // dots executed since power-on (absolute PPU clock)
 
         this.vram.fill(0);
-        this.palette.fill(0);
+        for (let i = 0; i < 32; i++) this.palette[i] = POWER_UP_PALETTE[i];
         this.oam.fill(0);
         this.secondaryOam.fill(0);
+
+        this.v = 0;         // Current VRAM address (15 bits)
+        this.oamAddr = 0;   // $2003
+        this.status = 0;    // $2002 bits 5 (overflow) and 6 (sprite 0 hit); bit 7 is nmiOccurred
+        this.nmiOccurred = false;   // vblank flag ($2002 bit 7)
+        this.openBus = 0;      // PPU I/O data latch ("decay register")
+        this.openBusTime.fill(-1e15);
 
         // Fetch latches
         this.ntByte = 0;
@@ -92,23 +106,75 @@ class PPU {
         this.spriteLine.fill(0);
         this.spriteLineDirty = true;
         this.spriteLineEmpty = true;
-
-        this.frameBuffer.fill(0);
-        this.frameReady = false;
-
-        // NMI
-        this.nmiOccurred = false;   // vblank flag ($2002 bit 7)
-        this.nmiOutput = false;     // $2000 bit 7
-        this.nmiPrevious = false;
-        this.nmiDelay = 0;
-        this.vblSuppress = false;   // $2002 read on the dot the flag would be set
-
-        // Sprite 0 hit
         this.sprite0Hit = false;
         this.sprite0Present = false;
 
+        this.frameBuffer.fill(0);
+        this.frameReady = false;
+        this.vblSuppress = false;   // $2002 read on the dot the flag would be set
+        this.lastDataRead = -100;   // dotClock of the last $2007 read
+        this.lastDataValue = 0;
+
+        this.reset();
+    }
+
+    // Reset button (NESdev "PPU power up state"): PPUCTRL, PPUMASK, the
+    // scroll (t / fine X), the write toggle, the read buffer and the odd-frame
+    // flag are cleared; OAMADDR, v, the status flags, VRAM, OAM and palette
+    // keep their contents. The dot counter keeps running.
+    reset() {
+        this.ctrl = 0;      // $2000
+        this.mask = 0;      // $2001
+        this.t = 0;         // Temporary VRAM address (15 bits)
+        this.x = 0;         // Fine X scroll (3 bits)
+        this.w = 0;         // Write toggle (1 bit)
+        this.f = 0;         // Even/odd frame flag
+        this.dataBuffer = 0;   // PPUDATA read buffer
+
+        this.nmiOutput = false;     // $2000 bit 7
+        this.nmiPrevious = false;
+        this.nmiDelay = 0;
+
         this.mirrorMode = -1;
         this.updatePaletteColors();
+    }
+
+    // 'ntsc': 262 lines, odd-frame dot skip. 'pal': 312 lines (vblank from
+    // line 241 to the pre-render line 311), no skipped dot, emphasis bits
+    // for red and green swapped.
+    setRegion(region) {
+        this.pal = region === 'pal';
+        this.preLine = this.pal ? 311 : 261;
+        if (this.scanline > this.preLine) { this.scanline = this.preLine; this.cycle = 0; }
+        this.updatePaletteColors();
+    }
+
+    // Open bus ("decay register"): a bit reads back as 0 once it has not been
+    // refreshed with a 1 for about 600 ms.
+    openBusDecay() {
+        const ob = this.openBus;
+        if (ob === 0) return 0;
+        const limit = this.dotClock - OPEN_BUS_DECAY_DOTS;
+        let v = ob;
+        for (let b = 0; b < 8; b++) {
+            if (((ob >> b) & 1) && this.openBusTime[b] < limit) v &= ~(1 << b);
+        }
+        this.openBus = v;
+        return v;
+    }
+
+    // Refresh the bits in `mask` with the bits of `val`.
+    openBusSet(val, mask) {
+        const now = this.dotClock;
+        for (let b = 0; b < 8; b++) {
+            if (((mask & val) >> b) & 1) this.openBusTime[b] = now;
+        }
+        this.openBus = (this.openBus & ~mask) | (val & mask);
+    }
+
+    // CPU write to a PPU register (also the OAM DMA writes to $2004)
+    openBusWrite(val) {
+        this.openBusSet(val, 0xFF);
     }
 
     // ------------------------------------------------------------------
@@ -138,7 +204,9 @@ class PPU {
     // ------------------------------------------------------------------
     colorFor(val) {
         const m = this.mask;
-        return PALETTE_ABGR_EMPH[((m & 0xE0) << 1) | (val & ((m & 1) ? 0x30 : 0x3F))];
+        let e = (m >> 5) & 7;
+        if (this.pal) e = (e & 4) | ((e & 1) << 1) | ((e >> 1) & 1);   // PAL: bit 5 = green, bit 6 = red
+        return PALETTE_ABGR_EMPH[(e << 6) | (val & ((m & 1) ? 0x30 : 0x3F))];
     }
 
     updatePaletteColors() {
@@ -172,14 +240,14 @@ class PPU {
     readRegister(addr) {
         switch (addr) {
             case 0x2002: { // PPUSTATUS
-                let result = (this.status & 0x60) | (this.openBus & 0x1F);
+                let result = (this.status & 0x60) | (this.openBusDecay() & 0x1F);
                 if (this.nmiOccurred) result |= 0x80;
                 // Reading on the dot the flag gets set: reads 0, flag and NMI suppressed
                 if (this.scanline === 241 && this.cycle === 1) this.vblSuppress = true;
                 this.nmiOccurred = false;
                 this.nmiChange(0);
                 this.w = 0;
-                this.openBus = result;
+                this.openBusSet(result, 0xE0);
                 return result;
             }
 
@@ -191,11 +259,16 @@ class PPU {
                     val = this.oam[this.oamAddr];
                     if ((this.oamAddr & 3) === 2) val &= 0xE3; // unimplemented attribute bits
                 }
-                this.openBus = val;
+                this.openBusSet(val, 0xFF);
                 return val;
             }
 
             case 0x2007: { // PPUDATA
+                // A second read on the very next CPU cycle (indexed dummy read
+                // + real read) comes before the PPU has completed the first
+                // one's VRAM fetch: it is ignored and sees the same value.
+                if (this.dotClock - this.lastDataRead < 5) return this.lastDataValue;
+                this.lastDataRead = this.dotClock;
                 const v = this.v & 0x3FFF;
                 let value;
                 if (v < 0x3F00) {
@@ -203,21 +276,22 @@ class PPU {
                     this.dataBuffer = this.ppuRead(v);
                 } else {
                     // Palette reads are immediate; the buffer gets the nametable byte underneath
-                    value = (this.readPalette(v) & 0x3F) | (this.openBus & 0xC0);
+                    value = (this.readPalette(v) & 0x3F) | (this.openBusDecay() & 0xC0);
                     this.dataBuffer = this.ppuRead(v - 0x1000);
                 }
                 this.v = (this.v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
-                this.openBus = value;
+                this.openBusSet(value, v < 0x3F00 ? 0xFF : 0x3F);
+                this.lastDataValue = value;
                 return value;
             }
 
             default: // write-only registers
-                return this.openBus;
+                return this.openBusDecay();
         }
     }
 
     writeRegister(addr, val) {
-        this.openBus = val;
+        this.openBusWrite(val);
         switch (addr) {
             case 0x2000: // PPUCTRL
                 this.ctrl = val;
@@ -319,6 +393,7 @@ class PPU {
 
     // Advance the PPU by n dots.
     run(n) {
+        this.dotClock += n;
         while (n > 0) {
             if (this.nmiDelay > 0) { this.tickSlow(); n--; continue; }
 
@@ -746,7 +821,8 @@ class PPU {
             ctrl: this.ctrl, mask: this.mask, status: this.status, oamAddr: this.oamAddr,
             v: this.v, t: this.t, x: this.x, w: this.w, f: this.f,
             cycle: this.cycle, scanline: this.scanline, frame: this.frame,
-            dataBuffer: this.dataBuffer, openBus: this.openBus,
+            dataBuffer: this.dataBuffer, openBus: this.openBus, openBusTime: Array.from(this.openBusTime),
+            dotClock: this.dotClock, vblSuppress: this.vblSuppress,
             vram: Array.from(this.vram),
             palette: Array.from(this.palette),
             oam: Array.from(this.oam),
@@ -771,7 +847,10 @@ class PPU {
             this.cycle = state.cycle; this.scanline = state.scanline; this.frame = state.frame;
         }
         this.dataBuffer = state.dataBuffer;
+        this.dotClock = state.dotClock || 0;
         this.openBus = state.openBus || 0;
+        if (state.openBusTime) this.openBusTime.set(state.openBusTime);
+        else this.openBusTime.fill(this.dotClock);
         this.vram.fill(0);
         this.vram.set(state.vram);
         this.palette.set(state.palette);
@@ -789,7 +868,7 @@ class PPU {
         this.nmiOccurred = state.nmiOccurred; this.nmiOutput = state.nmiOutput;
         this.nmiPrevious = state.nmiPrevious; this.nmiDelay = state.nmiDelay;
         this.sprite0Hit = state.sprite0Hit; this.sprite0Present = state.sprite0Present;
-        this.vblSuppress = false;
+        this.vblSuppress = !!state.vblSuppress;
         this.frameReady = false;
         this.spriteLineDirty = true;
         this.mirrorMode = -1;

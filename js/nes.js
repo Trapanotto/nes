@@ -1,6 +1,38 @@
 // ============================================================================
 // NES - Main emulator class
 // ============================================================================
+// Timing model
+// ------------
+// The CPU is the master: cpu.cycles counts CPU cycles since power-on, and
+// every bus access is one cycle (see cpu.js). PPU and APU run lazily behind
+// it and are caught up only when something must see their exact state:
+//
+//  PPU  ppu.dotClock = dots executed so far. syncPPUTo(c) runs the PPU to
+//       dotFor(c): NTSC 3 dots per CPU cycle, PAL 16/5 (fractions are carried
+//       exactly by computing from a base point). Before a PPU register access,
+//       mapper register write or OAM-DMA write in CPU cycle k the PPU is run
+//       to dotFor(k) (the dots of cycle k itself run afterwards). `eventCycle`
+//       is the first CPU cycle at which a PPU event the CPU must see without
+//       touching a register can happen (vblank/NMI, frame end, mapper IRQ);
+//       the CPU syncs to its interrupt poll point once that cycle is reached.
+//
+//  APU  APU contract (for js/apu.js):
+//       * apu.step() is called exactly once per CPU cycle, in order. `apuCycle`
+//         is the number of CPU cycles stepped so far (absolute, like cpu.cycles).
+//       * Before any access to $4000-$4017 (read or write, including $4015,
+//         $4016 and $4017) in CPU cycle k, apu.step() has been called for all
+//         cycles < k and not yet for cycle k: the register access happens
+//         *before* the APU step of its own cycle (for a write: the APU sees
+//         the new value from the step of the write cycle on).
+//       * At each interrupt poll (end of the second-to-last cycle p-1 of an
+//         instruction, p = poll point) the APU has been stepped for all
+//         cycles < p, so an IRQ the APU asserts (cpu.setIRQ) during cycle p-1
+//         is taken after the current instruction.
+//       * apu.reset(soft): soft === true for the reset button (nes.reset()),
+//         false at power-on (nes.powerOn(), loadROM).
+//       * apu.setRegion('ntsc'|'pal') is called by setRegion() if it exists.
+//       * DMC DMA: see scheduleDmcDma() / dmcDmaDone() below. Until the APU
+//         uses them, the old path (apu adding cpu.stallCycles) still works.
 class NES {
     constructor() {
         this.cpu = new CPU(this);
@@ -12,12 +44,11 @@ class NES {
 
         this.ram = new Uint8Array(2048);
         this.cpu.ram = this.ram;
-        // The PPU runs lazily: ppuLag = dots the PPU is behind the start of the
-        // current CPU step (negative after a mid-instruction sync). It is caught
-        // up when the lag reaches ppuDeadline (next NMI / IRQ relevant dot) and
-        // before every PPU register access, OAM DMA and mapper register write.
-        this.ppuLag = 0;
-        this.ppuDeadline = 0;
+        this.eventCycle = 0;        // CPU cycle by which the PPU must be synced (see above)
+        this.apuCycle = 0;          // CPU cycles the APU has been stepped
+        this.ppuBaseCycle = 0;      // dotFor(c) = ppuBaseDot + (c - ppuBaseCycle) * ratio
+        this.ppuBaseDot = 0;
+        this.pal = false;
         this.running = false;
         this.paused = false;
         this.mapperClock = false;
@@ -25,26 +56,70 @@ class NES {
         this.frameRate = 60.0988;   // video frames per second for the current region
     }
 
-    // Region skeleton: PPU/APU pick up the timing through their own setRegion().
+    // ---------------------------------------------------------------- region
     setRegion(region) {
         this.region = region === 'pal' ? 'pal' : 'ntsc';
         this.frameRate = this.region === 'pal' ? 50.007 : 60.0988;
+        // Rebase the CPU -> PPU clock conversion at the current point
+        this.ppuBaseCycle = this.cpu.cycles;
+        this.ppuBaseDot = this.ppu.dotClock;
+        this.pal = this.region === 'pal';
         if (this.ppu.setRegion) this.ppu.setRegion(this.region);
         if (this.apu.setRegion) this.apu.setRegion(this.region);
+        this.updateEventCycle();
     }
 
-    // Returns 'ntsc' or 'pal' for an iNES header (Uint8Array of 16 bytes).
-    detectRegion(header) {
+    // Returns 'ntsc' or 'pal' for an iNES header (Uint8Array of 16 bytes) and
+    // an optional file name: NES 2.0 timing byte, iNES byte 9 bit 0, then
+    // name tags such as "(Europe)" / "(E)" / "(USA)"; default NTSC.
+    detectRegion(header, name) {
+        if (header && header.length >= 16) {
+            if ((header[7] & 0x0C) === 0x08) {
+                // NES 2.0: byte 12 bits 0-1 = 0 NTSC, 1 PAL, 2 multi-region, 3 Dendy
+                const t = header[12] & 3;
+                if (t === 1 || t === 3) return 'pal';
+                if (t === 0) return 'ntsc';
+            } else if (header[12] === 0 && header[13] === 0 && header[14] === 0 && header[15] === 0) {
+                // iNES 1.0 (bytes 12-15 zero, so byte 9 is not garbage from an old dumper)
+                if (header[9] & 1) return 'pal';
+            }
+        }
+        if (name) {
+            const tags = [];
+            const re = /[(\[]([^)\]]*)[)\]]/g;
+            let m;
+            while ((m = re.exec(name))) for (const t of m[1].split(/[,+]/)) tags.push(t.trim().toLowerCase());
+            const NTSC = ['world', 'usa', 'u', 'us', 'japan', 'j', 'ju', 'ue', 'jue', 'ntsc', 'canada', 'korea', 'brazil'];
+            const PAL = ['e', 'europe', 'pal', 'germany', 'g', 'france', 'f', 'spain', 's', 'italy', 'i', 'sweden', 'sw',
+                'australia', 'a', 'uk', 'netherlands', 'nl', 'scandinavia', 'eu', 'ger', 'fra', 'spa', 'ita', 'swe', 'aus'];
+            if (tags.some(t => NTSC.includes(t))) return 'ntsc';
+            if (tags.some(t => PAL.includes(t))) return 'pal';
+        }
         return 'ntsc';
     }
 
-    reset() {
+    // ---------------------------------------------------------------- power / reset
+    // Power-on: everything to its initial state.
+    powerOn() {
         this.ram.fill(0);
-        this.ppuLag = 0;
-        this.ppuDeadline = 0;
-        this.cpu.reset();
+        this.ppu.powerOn();
+        this.ppuBaseCycle = 0;
+        this.ppuBaseDot = 0;
+        this.apuCycle = 0;
+        this.apu.reset(false);
+        this.cpu.powerOn();
+        this.updateEventCycle();
+    }
+
+    // Reset button: RAM, VRAM, palette, OAM and cartridge state survive; the
+    // CPU runs its reset sequence, the PPU clears its registers.
+    reset() {
+        this.syncPPUTo(this.cpu.cycles);
+        this.syncAPU(this.cpu.cycles);
         this.ppu.reset();
-        this.apu.reset();
+        this.apu.reset(true);
+        this.cpu.reset();
+        this.updateEventCycle();
     }
 
     loadROM(data, opts) {
@@ -89,8 +164,11 @@ class NES {
         this.mapper.battery = !!(flags6 & 0x02);
         // Optional per-instruction hook for mappers with CPU-cycle IRQ counters
         this.mapperClock = typeof this.mapper.cpuClock === 'function';
-        this.setRegion(opts && opts.region && opts.region !== 'auto' ? opts.region : this.detectRegion(header));
-        this.reset();
+        // Optional PPU A12 hook (MMC3 IRQ counter)
+        this.ppu.setA12Hook(typeof this.mapper.a12Rise === 'function' ? this.mapper : null);
+        const name = opts && opts.name;
+        this.setRegion(opts && opts.region && opts.region !== 'auto' ? opts.region : this.detectRegion(header, name));
+        this.powerOn();
 
         return {
             prgSize: prgSize,
@@ -101,129 +179,191 @@ class NES {
         };
     }
 
-    // Run the PPU up to the CPU cycle on which the current bus access
-    // happens, so register reads/writes see (and act at) the right dot.
-    syncPPU() {
-        const t = this.ppuLag + this.cpu.accessCycleOffset() * 3;
-        if (t > 0) {
-            this.ppu.run(t);
-            this.ppuLag -= t;
-        }
+    // ---------------------------------------------------------------- PPU / APU catch-up
+    // PPU dot count that corresponds to the start of CPU cycle c
+    dotFor(c) {
+        const d = c - this.ppuBaseCycle;
+        return this.ppuBaseDot + (this.pal ? Math.floor(d * 16 / 5) : d * 3);
     }
 
+    // First CPU cycle c with dotFor(c) >= dot, or a little earlier
+    cycleForDot(dot) {
+        const d = dot - this.ppuBaseDot;
+        return this.ppuBaseCycle + (this.pal ? Math.floor(d * 5 / 16) : Math.floor(d / 3));
+    }
+
+    updateEventCycle() {
+        const ppu = this.ppu;
+        this.eventCycle = this.cycleForDot(ppu.dotClock + ppu.dotsToNextEvent());
+    }
+
+    // Run the PPU up to the start of CPU cycle c.
+    syncPPUTo(c) {
+        const n = this.dotFor(c) - this.ppu.dotClock;
+        if (n > 0) this.ppu.run(n);
+        this.updateEventCycle();
+    }
+
+    // Run the PPU up to the CPU cycle of the current bus access.
+    syncPPU() {
+        const n = this.dotFor(this.cpu.cycles) - this.ppu.dotClock;
+        if (n > 0) this.ppu.run(n);
+    }
+
+    // Sync the PPU if an event is due by CPU cycle c (interrupt checks).
+    syncEvents(c) {
+        if (c >= this.eventCycle) this.syncPPUTo(c);
+    }
+
+    // Step the APU for all CPU cycles < c.
+    syncAPU(c) {
+        const apu = this.apu;
+        let k = this.apuCycle;
+        while (k < c) { apu.step(); k++; }
+        this.apuCycle = k;
+    }
+
+    // ---------------------------------------------------------------- DMC DMA
+    // DMC DMA contract (for js/apu.js):
+    //   nes.scheduleDmcDma(cycle, addr): the DMC reader wants the bus from
+    //     absolute CPU cycle `cycle` on (e.g. the cycle on which its sample
+    //     buffer becomes empty) to fetch `addr`. Pass cycle = Infinity to cancel.
+    //     The CPU halts on its first read cycle >= cycle: halt cycle, dummy
+    //     cycle, an alignment cycle if needed (the DMA read is on an even
+    //     cycle), then the DMA read; the halted read is repeated on each of
+    //     these cycles (side effects on $2007 / $4016 / $4015 as on hardware).
+    //     Inside an OAM DMA the DMC read takes 2 cycles.
+    //   apu.dmcDmaDone(value, cycle) is then called with the fetched byte and
+    //     the CPU cycle of the DMA read; the APU has been stepped for all
+    //     cycles < cycle at that moment.
+    //   Until the APU calls scheduleDmcDma it may keep fetching itself and
+    //   adding cpu.stallCycles (applied before the next instruction).
+    scheduleDmcDma(cycle, addr) {
+        this.cpu.dmcDmaAt = cycle;
+        this.cpu.dmcDmaAddr = addr & 0xFFFF;
+    }
+
+    dmcDmaDone(value, cycle) {
+        this.syncAPU(cycle);
+        if (this.apu.dmcDmaDone) this.apu.dmcDmaDone(value, cycle);
+    }
+
+    // ---------------------------------------------------------------- CPU bus
     cpuRead(addr) {
-        addr &= 0xFFFF;
         if (addr < 0x2000) {
             return this.ram[addr & 0x7FF];
-        } else if (addr >= 0x4020) {
+        } else if (addr >= 0x6000) {
             return this.mapper.cpuRead(addr);
         } else if (addr < 0x4000) {
             this.syncPPU();
             const val = this.ppu.readRegister(0x2000 + (addr & 7));
-            this.ppuDeadline = this.ppu.dotsToNextEvent();
+            this.updateEventCycle();
             return val;
-        } else if (addr === 0x4015) {
-            return this.apu.readStatus();
-        } else if (addr === 0x4016) {
-            // Upper bits are open bus (normally $40 from the address high byte)
-            return ((addr >> 8) & 0xE0) | this.controller1.read();
-        } else if (addr === 0x4017) {
-            return ((addr >> 8) & 0xE0) | this.controller2.read();
+        } else if (addr < 0x4018) {
+            this.syncAPU(this.cpu.cycles);
+            if (addr === 0x4015) {
+                // bit 5 is not driven
+                return (this.apu.readStatus() & 0xDF) | (this.cpu.bus & 0x20);
+            } else if (addr === 0x4016) {
+                return (this.cpu.bus & 0xE0) | this.controller1.read();
+            } else if (addr === 0x4017) {
+                return (this.cpu.bus & 0xE0) | this.controller2.read();
+            }
         }
-        // Unmapped: open bus, approximated by the high byte of the address
-        // (the last value on the bus for absolute addressing)
-        return addr >> 8;
+        // Write-only / unmapped: open bus (last value on the data bus)
+        return this.cpu.bus;
     }
 
     cpuWrite(addr, val) {
-        addr &= 0xFFFF;
         if (addr < 0x2000) {
             this.ram[addr & 0x7FF] = val;
         } else if (addr >= 0x4020) {
-            // Bank switches / mirroring changes act at the write cycle
+            // Bank switches / mirroring changes / IRQ registers act at the write cycle
             if (addr >= 0x8000 || addr < 0x6000) {
                 this.syncPPU();
                 this.mapper.cpuWrite(addr, val);
-                this.ppuDeadline = this.ppu.dotsToNextEvent();
+                this.updateEventCycle();
             } else {
                 this.mapper.cpuWrite(addr, val);
             }
         } else if (addr < 0x4000) {
             this.syncPPU();
             this.ppu.writeRegister(0x2000 + (addr & 7), val);
-            this.ppuDeadline = this.ppu.dotsToNextEvent();
-        } else if (addr < 0x4014) {
-            this.apu.writeRegister(addr, val);
+            this.updateEventCycle();
         } else if (addr === 0x4014) {
-            // OAM DMA
+            // OAM DMA: runs before the next CPU read cycle (cpu.oamDma)
+            this.cpu.oamDmaPage = val;
             this.syncPPU();
-            const page = val << 8;
-            for (let i = 0; i < 256; i++) {
-                this.ppu.oam[this.ppu.oamAddr] = this.cpuRead(page + i);
-                this.ppu.oamAddr = (this.ppu.oamAddr + 1) & 0xFF;
-            }
-            this.cpu.stallCycles += 513 + (this.cpu.cycles & 1);
-        } else if (addr === 0x4015 || addr === 0x4017) {
-            this.apu.writeRegister(addr, val);
         } else if (addr === 0x4016) {
+            this.syncAPU(this.cpu.cycles);
             this.controller1.write(val);
             this.controller2.write(val);
+        } else if (addr < 0x4018) {
+            this.syncAPU(this.cpu.cycles);
+            this.apu.writeRegister(addr, val);
         }
     }
 
+    // ---------------------------------------------------------------- frame loop
     // Runs until the PPU completes a frame (start of vblank, scanline 241)
     // and returns the frame buffer.
     stepFrame() {
-        const cpu = this.cpu, ppu = this.ppu, apu = this.apu;
-        let cycles = 0;
+        const cpu = this.cpu, ppu = this.ppu;
         ppu.frameReady = false;
+        const limit = cpu.cycles + 60000;
 
-        while (!ppu.frameReady && cycles < 60000) {
-            const cpuCycles = cpu.step();
-            cycles += cpuCycles;
-
-            // PPU runs at 3x CPU clock; catch it up once an event is due
-            const lag = this.ppuLag + cpuCycles * 3;
-            if (lag >= this.ppuDeadline) {
-                ppu.run(lag);
-                this.ppuLag = 0;
-                this.ppuDeadline = ppu.dotsToNextEvent();
-            } else {
-                this.ppuLag = lag;
+        if (this.mapperClock) {
+            // Mappers with CPU-cycle IRQ counters are clocked after each step
+            const mapper = this.mapper;
+            while (!ppu.frameReady && cpu.cycles < limit) {
+                const c = cpu.cycles;
+                cpu.step();
+                mapper.cpuClock(cpu.cycles - c);
             }
-
-            // APU runs at CPU clock rate (frame counter is handled internally)
-            for (let i = 0; i < cpuCycles; i++) {
-                apu.step();
-            }
-
-            if (this.mapperClock) this.mapper.cpuClock(cpuCycles);
+        } else {
+            while (!ppu.frameReady && cpu.cycles < limit) cpu.step();
         }
         ppu.frameReady = false;
 
         return ppu.frameBuffer;
     }
 
+    // ---------------------------------------------------------------- save states
     saveState() {
         return {
             ram: Array.from(this.ram),
             cpu: this.cpu.saveState(),
             ppu: this.ppu.saveState(),
             apu: this.apu.saveState(),
-            mapper: this.mapper && this.mapper.saveState ? this.mapper.saveState() : null
+            mapper: this.mapper && this.mapper.saveState ? this.mapper.saveState() : null,
+            timing: {
+                region: this.region, apuCycle: this.apuCycle,
+                ppuBaseCycle: this.ppuBaseCycle, ppuBaseDot: this.ppuBaseDot
+            }
         };
     }
 
     loadState(state) {
         if (!state) return;
         this.ram.set(state.ram);
-        this.ppuLag = 0;
-        this.ppuDeadline = 0;
         this.cpu.loadState(state.cpu);
         this.ppu.loadState(state.ppu);
         this.apu.loadState(state.apu);
         if (this.mapper && this.mapper.loadState && state.mapper) {
             this.mapper.loadState(state.mapper);
         }
+        const t = state.timing;
+        if (t) {
+            if (t.region && t.region !== this.region) this.setRegion(t.region);
+            this.apuCycle = t.apuCycle;
+            this.ppuBaseCycle = t.ppuBaseCycle;
+            this.ppuBaseDot = t.ppuBaseDot;
+        } else {
+            // Old state without timing: restart the lazy clocks at the CPU's position
+            this.apuCycle = this.cpu.cycles;
+            this.ppuBaseCycle = this.cpu.cycles;
+            this.ppuBaseDot = this.ppu.dotClock;
+        }
+        this.updateEventCycle();
     }
 }

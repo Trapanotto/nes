@@ -1,28 +1,27 @@
 // ============================================================================
 // CPU - 6502 Processor (Ricoh 2A03 without decimal mode)
 // ============================================================================
+// Cycle-accurate at the bus level: every CPU cycle is one call of read() or
+// write() (dummy reads and dummy writes included), and each access advances
+// `cycles` by one. `cycles` is an absolute count since power-on; during an
+// access it holds the index of the access cycle itself, so NES.syncPPU() /
+// NES.syncAPU() can run the PPU / APU exactly up to that cycle. RAM and ROM
+// accesses take a fast path; only I/O accesses go through the NES bus.
+//
+// Interrupts are polled at the end of the second-to-last cycle of each
+// instruction (for taken branches without page crossing: before the operand
+// fetch only). At that point the PPU (if an event is due) and the APU are
+// caught up, and the decision is stored in `intPending`; the next step()
+// then runs the 7-cycle interrupt sequence instead of an instruction.
+//
 // IRQ sources for CPU.setIRQ(mask, asserted)
 const IRQ_FRAME = 1;   // APU frame counter
 const IRQ_DMC = 2;     // APU DMC channel
 const IRQ_MAPPER = 4;  // cartridge (e.g. MMC3 scanline counter)
 
-// Base cycle count per opcode (without page-crossing / branch penalties).
-// Used to estimate on which cycle of an instruction a bus access happens.
-const CPU_CYCLES = new Uint8Array([
-    7,6,2,8,3,3,5,5,3,2,2,2,4,4,6,6, 2,5,2,8,4,4,6,6,2,4,2,7,4,4,7,7,
-    6,6,2,8,3,3,5,5,4,2,2,2,4,4,6,6, 2,5,2,8,4,4,6,6,2,4,2,7,4,4,7,7,
-    6,6,2,8,3,3,5,5,3,2,2,2,3,4,6,6, 2,5,2,8,4,4,6,6,2,4,2,7,4,4,7,7,
-    6,6,2,8,3,3,5,5,4,2,2,2,5,4,6,6, 2,5,2,8,4,4,6,6,2,4,2,7,4,4,7,7,
-    2,6,2,6,3,3,3,3,2,2,2,2,4,4,4,4, 2,6,2,6,4,4,4,4,2,5,2,5,5,5,5,5,
-    2,6,2,6,3,3,3,3,2,2,2,2,4,4,4,4, 2,5,2,5,4,4,4,4,2,4,2,4,4,4,4,4,
-    2,6,2,8,3,3,5,5,2,2,2,2,4,4,6,6, 2,5,2,8,4,4,6,6,2,4,2,7,4,4,7,7,
-    2,6,2,8,3,3,5,5,2,2,2,2,4,4,6,6, 2,5,2,8,4,4,6,6,2,4,2,7,4,4,7,7
-]);
-
 class CPU {
     constructor(nes) {
         this.nes = nes;
-        // Initialize registers without reading reset vector
         this.A = 0;
         this.X = 0;
         this.Y = 0;
@@ -35,71 +34,104 @@ class CPU {
         this.B = 0;
         this.V = 0;
         this.N = 0;
-        this.cycles = 0;
-        this.stallCycles = 0;
+        this.cycles = 0;        // absolute CPU cycle count (index of the current bus cycle)
+        this.stallCycles = 0;   // legacy DMC DMA stall (cycles without bus access, applied before the next step)
         this.irqPending = false;
         this.irqLine = 0;
-        this.nmiPending = false;
-        this.irqInhibit = 1;    // I flag as seen by the interrupt poll (CLI/SEI/PLP act one instruction late)
-        this.jammed = false;    // KIL/JAM opcode executed
+        this.nmiPending = false;   // NMI edge latched (set by the PPU)
+        this.irqInhibit = 1;       // I flag as seen by the interrupt poll (CLI/SEI/PLP act one instruction late)
+        this.intPending = 0;       // poll result: 0 none, 1 IRQ, 2 NMI -> next step() runs the sequence
+        this.pollEarly = 0;        // set by a taken branch without page crossing
+        this.oamDmaPage = -1;      // pending OAM DMA ($4014 write), page number
+        this.bus = 0;              // last value on the CPU data bus (open bus)
+        this.jammed = false;       // KIL/JAM opcode executed
         this.jamWarned = false;
-        this.stepStart = 0;     // cycle count at the start of the current step()
-        this.instrBase = 2;     // base cycle count of the current opcode
+        // DMC DMA request (see NES.scheduleDmcDma): absolute cycle from which
+        // the DMC wants the bus, and the address to fetch.
+        this.dmcDmaAt = Infinity;
+        this.dmcDmaAddr = 0;
         // Internal RAM (shared with the NES object, which sets it)
         this.ram = (nes && nes.ram) ? nes.ram : new Uint8Array(2048);
     }
 
-    reset() {
-        this.A = 0;      // Accumulator
-        this.X = 0;      // X Register
-        this.Y = 0;      // Y Register
-        this.SP = 0xFD;  // Stack Pointer
-        this.PC = 0;     // Program Counter
-
-        // Flags
-        this.C = 0;  // Carry
-        this.Z = 0;  // Zero
-        this.I = 1;  // Interrupt Disable
-        this.D = 0;  // Decimal (unused in NES)
-        this.B = 0;  // Break
-        this.V = 0;  // Overflow
-        this.N = 0;  // Negative
-
+    // Power-on state, followed by the reset sequence.
+    powerOn() {
+        this.A = 0; this.X = 0; this.Y = 0;
+        this.SP = 0;
+        this.C = 0; this.Z = 0; this.I = 1; this.D = 0; this.B = 0; this.V = 0; this.N = 0;
+        this.PC = 0;
         this.cycles = 0;
+        this.bus = 0;
+        this.resetSequence();
+    }
+
+    // Reset button: only I is set and S decremented by 3 (the reset sequence
+    // is an interrupt sequence whose stack writes are turned into reads).
+    reset() {
+        this.resetSequence();
+    }
+
+    resetSequence() {
         this.stallCycles = 0;
         this.irqPending = false;
         this.irqLine = 0;
         this.nmiPending = false;
-        this.irqInhibit = 1;
+        this.intPending = 0;
+        this.pollEarly = 0;
+        this.oamDmaPage = -1;
+        this.dmcDmaAt = Infinity;
         this.jammed = false;
-        this.stepStart = 0;
-        this.instrBase = 2;
-
-        // Read reset vector (only call after mapper is loaded)
+        // 2 dummy reads of PC, 3 suppressed pushes (reads of the stack)
+        this.cycles += 5;
+        this.SP = (this.SP - 3) & 0xFF;
+        this.I = 1;
+        this.irqInhibit = 1;
         if (this.nes && this.nes.mapper && this.nes.mapper.prgRom) {
-            this.PC = this.read16(0xFFFC);
+            const lo = this.read(0xFFFC);
+            this.PC = lo | (this.read(0xFFFD) << 8);
+        } else {
+            this.cycles += 2;
         }
     }
 
+    // ---------------------------------------------------------------- bus
     read(addr) {
-        if (addr < 0x2000) return this.ram[addr & 0x7FF];
-        if (addr >= 0x8000 && addr < 0x10000) return this.nes.mapper.cpuRead(addr);
-        return this.nes.cpuRead(addr);
+        let v;
+        if (addr < 0x2000) v = this.ram[addr & 0x7FF];
+        else if (addr >= 0x8000) v = this.nes.mapper.cpuRead(addr);
+        else v = this.nes.cpuRead(addr);
+        if (this.cycles >= this.dmcDmaAt) return this.dmcHalt(addr, v);
+        this.cycles++;
+        this.bus = v;
+        return v;
     }
 
     write(addr, val) {
-        this.nes.cpuWrite(addr, val & 0xFF);
+        this.bus = val;
+        if (addr < 0x2000) this.ram[addr & 0x7FF] = val;
+        else this.nes.cpuWrite(addr, val);
+        this.cycles++;
+    }
+
+    // Dummy read without using the value (skips the call for RAM/ROM, which
+    // have no read side effects).
+    dummy(addr) {
+        if (addr < 0x2000 || addr >= 0x8000) {
+            if (this.cycles >= this.dmcDmaAt) { this.read(addr); return; }
+            this.cycles++;
+        } else {
+            this.read(addr);
+        }
     }
 
     read16(addr) {
-        return this.read(addr) | (this.read(addr + 1) << 8);
+        return this.read(addr) | (this.read((addr + 1) & 0xFFFF) << 8);
     }
 
-    read16Bug(addr) {
-        // JMP indirect bug - doesn't cross page boundary
-        const lo = this.read(addr);
-        const hi = this.read((addr & 0xFF00) | ((addr + 1) & 0xFF));
-        return lo | (hi << 8);
+    fetch() {
+        const pc = this.PC;
+        this.PC = (pc + 1) & 0xFFFF;
+        return this.read(pc);
     }
 
     push(val) {
@@ -107,20 +139,66 @@ class CPU {
         this.SP = (this.SP - 1) & 0xFF;
     }
 
-    push16(val) {
-        this.push((val >> 8) & 0xFF);
-        this.push(val & 0xFF);
-    }
-
     pull() {
         this.SP = (this.SP + 1) & 0xFF;
         return this.read(0x100 | this.SP);
     }
 
-    pull16() {
-        return this.pull() | (this.pull() << 8);
+    // ---------------------------------------------------------------- DMA
+    // DMC DMA: the CPU is halted on a read cycle at or after dmcDmaAt. The
+    // halted read is repeated on the halt and dummy cycles (and an alignment
+    // cycle if the DMA read would fall on a put cycle); then the DMC byte is
+    // read and the CPU's read is repeated for real.
+    // `v` is the value of the read already performed on the halt cycle.
+    dmcHalt(addr, v) {
+        this.dmcDmaAt = Infinity;
+        this.cycles++;                                   // halt cycle (read performed above)
+        this.read(addr);                                 // dummy cycle
+        if ((this.cycles & 1) !== 0) this.read(addr);    // alignment: DMA read on a get (even) cycle
+        this.dmcDmaRead();
+        return this.read(addr);
     }
 
+    // The DMA read cycle itself.
+    dmcDmaRead() {
+        const nes = this.nes;
+        const a = this.dmcDmaAddr;
+        let v;
+        if (a >= 0x8000) v = nes.mapper.cpuRead(a);
+        else if (a < 0x2000) v = this.ram[a & 0x7FF];
+        else v = nes.cpuRead(a);
+        const at = this.cycles;
+        this.cycles++;
+        this.bus = v;
+        nes.dmcDmaDone(v, at);
+    }
+
+    // OAM DMA: halt cycle, optional alignment cycle, 256 get/put pairs.
+    oamDma() {
+        const page = this.oamDmaPage << 8;
+        this.oamDmaPage = -1;
+        const ppu = this.nes.ppu;
+        this.dummy(this.PC);                       // halt cycle
+        if ((this.cycles & 1) !== 0) this.dummy(this.PC);   // alignment
+        for (let i = 0; i < 256; i++) {
+            const v = this.read(page | i);
+            if (this.cycles >= this.dmcDmaAt) this.dmcDuringOam();
+            ppu.oam[ppu.oamAddr] = v;
+            ppu.oamAddr = (ppu.oamAddr + 1) & 0xFF;
+            ppu.openBusWrite(v);
+            this.cycles++;
+        }
+    }
+
+    // DMC DMA that falls inside an OAM DMA: the DMC read takes a get cycle
+    // and one more cycle realigns the OAM DMA (2 extra cycles).
+    dmcDuringOam() {
+        this.dmcDmaAt = Infinity;
+        this.dmcDmaRead();
+        this.cycles++;
+    }
+
+    // ---------------------------------------------------------------- flags
     getFlags() {
         let flags = 0x20; // Bit 5 always set
         if (this.C) flags |= 0x01;
@@ -147,10 +225,6 @@ class CPU {
         this.N = (val & 0x80) ? 1 : 0;
     }
 
-    pagesDiffer(a, b) {
-        return (a & 0xFF00) !== (b & 0xFF00);
-    }
-
     triggerNMI() {
         this.nmiPending = true;
     }
@@ -162,30 +236,34 @@ class CPU {
         else this.irqLine &= ~mask;
     }
 
-    // Legacy IRQ request (kept until all sources use setIRQ). The request
-    // stays pending while I is set and is cleared when the IRQ is taken.
+    // Legacy IRQ request (kept for old callers). The request stays pending
+    // while I is set and is cleared when the IRQ is taken.
     triggerIRQ() {
         this.irqPending = true;
     }
 
-    handleInterrupt() {
-        if (this.nmiPending) {
-            this.nmiPending = false;
-            this.push16(this.PC);
-            this.B = 0;
-            this.push(this.getFlags() & ~0x10);
-            this.I = 1;
-            this.PC = this.read16(0xFFFA);
-            this.cycles += 7;
-        } else if ((this.irqPending || this.irqLine !== 0) && !this.irqInhibit) {
-            this.irqPending = false;
-            this.push16(this.PC);
-            this.B = 0;
-            this.push(this.getFlags() & ~0x10);
-            this.I = 1;
-            this.PC = this.read16(0xFFFE);
-            this.cycles += 7;
-        }
+    // 7-cycle IRQ / NMI sequence (BRK shares the tail). An NMI that is
+    // latched before the vector fetch hijacks an IRQ/BRK sequence.
+    interrupt(nmi) {
+        this.dummy(this.PC);
+        this.dummy(this.PC);
+        this.push(this.PC >> 8);
+        this.push(this.PC & 0xFF);
+        this.vectorTail(nmi ? 1 : 0, 0x20);
+        this.irqPending = false;
+    }
+
+    // Push P, then fetch the vector (NMI if one is latched by now).
+    vectorTail(nmi, pFlags) {
+        this.nes.syncEvents(this.cycles);
+        if (this.nmiPending) nmi = 1;
+        this.push((this.getFlags() & ~0x30) | pFlags);
+        this.I = 1;
+        let vec = 0xFFFE;
+        if (nmi) { vec = 0xFFFA; this.nmiPending = false; }
+        const lo = this.read(vec);
+        this.PC = lo | (this.read(vec + 1) << 8);
+        this.irqInhibit = 1;
     }
 
     saveState() {
@@ -194,563 +272,144 @@ class CPU {
             C: this.C, Z: this.Z, I: this.I, D: this.D, B: this.B, V: this.V, N: this.N,
             cycles: this.cycles, stallCycles: this.stallCycles,
             irqPending: this.irqPending, irqLine: this.irqLine, nmiPending: this.nmiPending,
-            irqInhibit: this.irqInhibit, jammed: this.jammed
+            irqInhibit: this.irqInhibit, jammed: this.jammed,
+            intPending: this.intPending, oamDmaPage: this.oamDmaPage, bus: this.bus,
+            dmcDmaAt: this.dmcDmaAt === Infinity ? -1 : this.dmcDmaAt, dmcDmaAddr: this.dmcDmaAddr
         };
     }
 
     loadState(state) {
         this.A = state.A; this.X = state.X; this.Y = state.Y; this.SP = state.SP; this.PC = state.PC;
         this.C = state.C; this.Z = state.Z; this.I = state.I; this.D = state.D; this.B = state.B; this.V = state.V; this.N = state.N;
-        this.cycles = state.cycles; this.stallCycles = state.stallCycles;
-        this.irqPending = state.irqPending; this.irqLine = state.irqLine || 0; this.nmiPending = state.nmiPending;
+        this.cycles = state.cycles; this.stallCycles = state.stallCycles | 0;
+        this.irqPending = !!state.irqPending; this.irqLine = state.irqLine || 0; this.nmiPending = !!state.nmiPending;
         this.irqInhibit = state.irqInhibit !== undefined ? state.irqInhibit : this.I;
         this.jammed = !!state.jammed;
+        this.intPending = state.intPending | 0;
+        this.oamDmaPage = state.oamDmaPage !== undefined ? state.oamDmaPage : -1;
+        this.bus = state.bus | 0;
+        this.dmcDmaAt = (state.dmcDmaAt === undefined || state.dmcDmaAt < 0) ? Infinity : state.dmcDmaAt;
+        this.dmcDmaAddr = state.dmcDmaAddr | 0;
+        this.pollEarly = 0;
     }
 
-    // Executes one instruction (preceded by an interrupt sequence if one is
-    // pending) and returns the CPU cycles used. A pending DMA stall is
-    // returned as a whole instead.
+    // Executes one instruction, or the interrupt sequence if the previous
+    // poll requested one (a pending OAM DMA / legacy stall comes first).
+    // Returns the CPU cycles used.
     step() {
+        const start = this.cycles;
         if (this.stallCycles > 0) {
-            const s = this.stallCycles;
+            this.cycles += this.stallCycles;
             this.stallCycles = 0;
-            this.cycles += s;
-            return s;
         }
+        if (this.oamDmaPage >= 0) this.oamDma();
+
+        if (this.intPending !== 0) {
+            const nmi = this.intPending === 2;
+            this.intPending = 0;
+            this.interrupt(nmi);
+            return this.cycles - start;
+        }
+
         if (this.jammed) {
+            // A jammed CPU ignores interrupts; time still passes
             this.cycles += 2;
-            return 2;
+            const nes = this.nes;
+            if (this.cycles >= nes.eventCycle) nes.syncPPUTo(this.cycles);
+            if (nes.apuCycle < this.cycles) nes.syncAPU(this.cycles);
+            return this.cycles - start;
         }
 
-        const startCycles = this.cycles;
-        this.stepStart = startCycles;
+        const opcode = this.fetch();
+        let inhibit = this.I;
+        this.execute(opcode);
+        // CLI, SEI and PLP change I after the poll of their last cycle
+        if (opcode !== 0x58 && opcode !== 0x78 && opcode !== 0x28) inhibit = this.I;
+        this.irqInhibit = inhibit;
 
-        if (this.nmiPending || ((this.irqPending || this.irqLine !== 0) && !this.irqInhibit)) {
-            this.handleInterrupt();
-        }
-
-        const opcode = this.read(this.PC);
-        this.PC = (this.PC + 1) & 0xFFFF;
-        this.instrBase = CPU_CYCLES[opcode];
-
-        const prevI = this.I;
-        this.executeOpcode(opcode);
-        // CLI, SEI and PLP change I after the interrupt poll of their last cycle
-        this.irqInhibit = (opcode === 0x58 || opcode === 0x78 || opcode === 0x28) ? prevI : this.I;
-
-        return this.cycles - startCycles;
+        // Interrupt poll at the end of the second-to-last cycle
+        const poll = this.cycles - 1 - this.pollEarly;
+        this.pollEarly = 0;
+        const nes = this.nes;
+        if (poll >= nes.eventCycle) nes.syncPPUTo(poll);
+        if (nes.apuCycle < poll) nes.syncAPU(poll);
+        if (this.nmiPending) this.intPending = 2;
+        else if ((this.irqLine !== 0 || this.irqPending) && !inhibit) this.intPending = 1;
+        return this.cycles - start;
     }
 
-    // CPU cycles of the current step that precede the cycle on which the
-    // current bus access happens (approximation: the access is on the
-    // instruction's last cycle, which holds for loads/stores to I/O).
-    accessCycleOffset() {
-        return this.cycles - this.stepStart + this.instrBase - 1;
+    // ---------------------------------------------------------------- addressing
+    // Each helper performs the cycles of its addressing mode up to (not
+    // including) the data access and returns the effective address.
+    zpx() { const b = this.fetch(); this.dummy(b); return (b + this.X) & 0xFF; }
+    zpy() { const b = this.fetch(); this.dummy(b); return (b + this.Y) & 0xFF; }
+    abs() { const lo = this.fetch(); return lo | (this.fetch() << 8); }
+    // Indexed, read access: dummy read of the un-fixed address on page cross
+    absR(idx) {
+        const lo = this.fetch(), hi = this.fetch() << 8;
+        const s = lo + idx;
+        if (s > 0xFF) this.dummy(hi | (s & 0xFF));
+        return (hi + s) & 0xFFFF;
+    }
+    // Indexed, write / read-modify-write: the dummy read always happens
+    absW(idx) {
+        const lo = this.fetch(), hi = this.fetch() << 8;
+        const s = lo + idx;
+        this.dummy(hi | (s & 0xFF));
+        return (hi + s) & 0xFFFF;
+    }
+    izx() {
+        const b = this.fetch();
+        this.dummy(b);
+        const p = (b + this.X) & 0xFF;
+        const lo = this.read(p);
+        return lo | (this.read((p + 1) & 0xFF) << 8);
+    }
+    izyR() {
+        const p = this.fetch();
+        const lo = this.read(p), hi = this.read((p + 1) & 0xFF) << 8;
+        const s = lo + this.Y;
+        if (s > 0xFF) this.dummy(hi | (s & 0xFF));
+        return (hi + s) & 0xFFFF;
+    }
+    izyW() {
+        const p = this.fetch();
+        const lo = this.read(p), hi = this.read((p + 1) & 0xFF) << 8;
+        const s = lo + this.Y;
+        this.dummy(hi | (s & 0xFF));
+        return (hi + s) & 0xFFFF;
+    }
+    // Implied / accumulator: dummy read of the next byte
+    impl() { this.dummy(this.PC); }
+
+    branch(cond) {
+        const off = this.fetch();
+        if (!cond) return;
+        const old = this.PC;
+        const pc = (old + (off < 128 ? off : off - 256)) & 0xFFFF;
+        this.dummy(old);
+        if ((old ^ pc) & 0xFF00) this.dummy((old & 0xFF00) | (pc & 0xFF));
+        else this.pollEarly = 1;
+        this.PC = pc;
     }
 
-    // Addressing modes
-    addrImmediate() { const addr = this.PC; this.PC = (addr + 1) & 0xFFFF; return addr; }
-    addrZeroPage() { const pc = this.PC; this.PC = (pc + 1) & 0xFFFF; return this.read(pc); }
-    addrZeroPageX() { const pc = this.PC; this.PC = (pc + 1) & 0xFFFF; return (this.read(pc) + this.X) & 0xFF; }
-    addrZeroPageY() { const pc = this.PC; this.PC = (pc + 1) & 0xFFFF; return (this.read(pc) + this.Y) & 0xFF; }
-    addrAbsolute() { const addr = this.read16(this.PC); this.PC = (this.PC + 2) & 0xFFFF; return addr; }
-    addrAbsoluteX(checkPage = true) {
-        const base = this.read16(this.PC);
-        this.PC = (this.PC + 2) & 0xFFFF;
-        const addr = (base + this.X) & 0xFFFF;
-        if (checkPage && this.pagesDiffer(base, addr)) this.cycles++;
-        return addr;
+    // ---------------------------------------------------------------- ALU
+    ora(v) { this.A |= v; this.setZN(this.A); }
+    and(v) { this.A &= v; this.setZN(this.A); }
+    eor(v) { this.A ^= v; this.setZN(this.A); }
+    lda(v) { this.A = v; this.setZN(v); }
+    ldx(v) { this.X = v; this.setZN(v); }
+    ldy(v) { this.Y = v; this.setZN(v); }
+    lax(v) { this.A = v; this.X = v; this.setZN(v); }
+    bit(v) {
+        this.Z = (this.A & v) === 0 ? 1 : 0;
+        this.V = (v >> 6) & 1;
+        this.N = v >> 7;
     }
-    addrAbsoluteY(checkPage = true) {
-        const base = this.read16(this.PC);
-        this.PC = (this.PC + 2) & 0xFFFF;
-        const addr = (base + this.Y) & 0xFFFF;
-        if (checkPage && this.pagesDiffer(base, addr)) this.cycles++;
-        return addr;
-    }
-    addrIndirectX() {
-        const pc = this.PC;
-        this.PC = (pc + 1) & 0xFFFF;
-        const base = (this.read(pc) + this.X) & 0xFF;
-        return this.read(base) | (this.read((base + 1) & 0xFF) << 8);
-    }
-    addrIndirectY(checkPage = true) {
-        const pc = this.PC;
-        this.PC = (pc + 1) & 0xFFFF;
-        const base = this.read(pc);
-        const lo = this.read(base);
-        const hi = this.read((base + 1) & 0xFF);
-        const baseAddr = lo | (hi << 8);
-        const addr = (baseAddr + this.Y) & 0xFFFF;
-        if (checkPage && this.pagesDiffer(baseAddr, addr)) this.cycles++;
-        return addr;
-    }
-
-    // Branch helper
-    branch(condition) {
-        const offset = this.read(this.PC);
-        this.PC = (this.PC + 1) & 0xFFFF;
-        if (condition) {
-            const oldPC = this.PC;
-            this.PC = (this.PC + (offset < 128 ? offset : offset - 256)) & 0xFFFF;
-            this.cycles++;
-            if (this.pagesDiffer(oldPC, this.PC)) this.cycles++;
-        }
-    }
-
-    // Compare helper
     compare(a, b) {
-        const result = (a - b) & 0xFF;
         this.C = (a >= b) ? 1 : 0;
-        this.setZN(result);
+        this.setZN((a - b) & 0xFF);
     }
-
-    executeOpcode(op) {
-        let addr, val, result;
-
-        switch (op) {
-            // LDA - Load Accumulator
-            case 0xA9: this.A = this.read(this.addrImmediate()); this.setZN(this.A); this.cycles += 2; break;
-            case 0xA5: this.A = this.read(this.addrZeroPage()); this.setZN(this.A); this.cycles += 3; break;
-            case 0xB5: this.A = this.read(this.addrZeroPageX()); this.setZN(this.A); this.cycles += 4; break;
-            case 0xAD: this.A = this.read(this.addrAbsolute()); this.setZN(this.A); this.cycles += 4; break;
-            case 0xBD: this.A = this.read(this.addrAbsoluteX()); this.setZN(this.A); this.cycles += 4; break;
-            case 0xB9: this.A = this.read(this.addrAbsoluteY()); this.setZN(this.A); this.cycles += 4; break;
-            case 0xA1: this.A = this.read(this.addrIndirectX()); this.setZN(this.A); this.cycles += 6; break;
-            case 0xB1: this.A = this.read(this.addrIndirectY()); this.setZN(this.A); this.cycles += 5; break;
-
-            // LDX - Load X
-            case 0xA2: this.X = this.read(this.addrImmediate()); this.setZN(this.X); this.cycles += 2; break;
-            case 0xA6: this.X = this.read(this.addrZeroPage()); this.setZN(this.X); this.cycles += 3; break;
-            case 0xB6: this.X = this.read(this.addrZeroPageY()); this.setZN(this.X); this.cycles += 4; break;
-            case 0xAE: this.X = this.read(this.addrAbsolute()); this.setZN(this.X); this.cycles += 4; break;
-            case 0xBE: this.X = this.read(this.addrAbsoluteY()); this.setZN(this.X); this.cycles += 4; break;
-
-            // LDY - Load Y
-            case 0xA0: this.Y = this.read(this.addrImmediate()); this.setZN(this.Y); this.cycles += 2; break;
-            case 0xA4: this.Y = this.read(this.addrZeroPage()); this.setZN(this.Y); this.cycles += 3; break;
-            case 0xB4: this.Y = this.read(this.addrZeroPageX()); this.setZN(this.Y); this.cycles += 4; break;
-            case 0xAC: this.Y = this.read(this.addrAbsolute()); this.setZN(this.Y); this.cycles += 4; break;
-            case 0xBC: this.Y = this.read(this.addrAbsoluteX()); this.setZN(this.Y); this.cycles += 4; break;
-
-            // STA - Store Accumulator
-            case 0x85: this.write(this.addrZeroPage(), this.A); this.cycles += 3; break;
-            case 0x95: this.write(this.addrZeroPageX(), this.A); this.cycles += 4; break;
-            case 0x8D: this.write(this.addrAbsolute(), this.A); this.cycles += 4; break;
-            case 0x9D: this.write(this.addrAbsoluteX(false), this.A); this.cycles += 5; break;
-            case 0x99: this.write(this.addrAbsoluteY(false), this.A); this.cycles += 5; break;
-            case 0x81: this.write(this.addrIndirectX(), this.A); this.cycles += 6; break;
-            case 0x91: this.write(this.addrIndirectY(false), this.A); this.cycles += 6; break;
-
-            // STX - Store X
-            case 0x86: this.write(this.addrZeroPage(), this.X); this.cycles += 3; break;
-            case 0x96: this.write(this.addrZeroPageY(), this.X); this.cycles += 4; break;
-            case 0x8E: this.write(this.addrAbsolute(), this.X); this.cycles += 4; break;
-
-            // STY - Store Y
-            case 0x84: this.write(this.addrZeroPage(), this.Y); this.cycles += 3; break;
-            case 0x94: this.write(this.addrZeroPageX(), this.Y); this.cycles += 4; break;
-            case 0x8C: this.write(this.addrAbsolute(), this.Y); this.cycles += 4; break;
-
-            // Transfer instructions
-            case 0xAA: this.X = this.A; this.setZN(this.X); this.cycles += 2; break; // TAX
-            case 0xA8: this.Y = this.A; this.setZN(this.Y); this.cycles += 2; break; // TAY
-            case 0xBA: this.X = this.SP; this.setZN(this.X); this.cycles += 2; break; // TSX
-            case 0x8A: this.A = this.X; this.setZN(this.A); this.cycles += 2; break; // TXA
-            case 0x9A: this.SP = this.X; this.cycles += 2; break; // TXS
-            case 0x98: this.A = this.Y; this.setZN(this.A); this.cycles += 2; break; // TYA
-
-            // Stack operations
-            case 0x48: this.push(this.A); this.cycles += 3; break; // PHA
-            case 0x08: this.push(this.getFlags() | 0x10); this.cycles += 3; break; // PHP
-            case 0x68: this.A = this.pull(); this.setZN(this.A); this.cycles += 4; break; // PLA
-            case 0x28: this.setFlags(this.pull()); this.cycles += 4; break; // PLP
-
-            // ADC - Add with Carry
-            case 0x69: val = this.read(this.addrImmediate()); this.adc(val); this.cycles += 2; break;
-            case 0x65: val = this.read(this.addrZeroPage()); this.adc(val); this.cycles += 3; break;
-            case 0x75: val = this.read(this.addrZeroPageX()); this.adc(val); this.cycles += 4; break;
-            case 0x6D: val = this.read(this.addrAbsolute()); this.adc(val); this.cycles += 4; break;
-            case 0x7D: val = this.read(this.addrAbsoluteX()); this.adc(val); this.cycles += 4; break;
-            case 0x79: val = this.read(this.addrAbsoluteY()); this.adc(val); this.cycles += 4; break;
-            case 0x61: val = this.read(this.addrIndirectX()); this.adc(val); this.cycles += 6; break;
-            case 0x71: val = this.read(this.addrIndirectY()); this.adc(val); this.cycles += 5; break;
-
-            // SBC - Subtract with Carry
-            case 0xE9: val = this.read(this.addrImmediate()); this.sbc(val); this.cycles += 2; break;
-            case 0xE5: val = this.read(this.addrZeroPage()); this.sbc(val); this.cycles += 3; break;
-            case 0xF5: val = this.read(this.addrZeroPageX()); this.sbc(val); this.cycles += 4; break;
-            case 0xED: val = this.read(this.addrAbsolute()); this.sbc(val); this.cycles += 4; break;
-            case 0xFD: val = this.read(this.addrAbsoluteX()); this.sbc(val); this.cycles += 4; break;
-            case 0xF9: val = this.read(this.addrAbsoluteY()); this.sbc(val); this.cycles += 4; break;
-            case 0xE1: val = this.read(this.addrIndirectX()); this.sbc(val); this.cycles += 6; break;
-            case 0xF1: val = this.read(this.addrIndirectY()); this.sbc(val); this.cycles += 5; break;
-
-            // AND
-            case 0x29: this.A &= this.read(this.addrImmediate()); this.setZN(this.A); this.cycles += 2; break;
-            case 0x25: this.A &= this.read(this.addrZeroPage()); this.setZN(this.A); this.cycles += 3; break;
-            case 0x35: this.A &= this.read(this.addrZeroPageX()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x2D: this.A &= this.read(this.addrAbsolute()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x3D: this.A &= this.read(this.addrAbsoluteX()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x39: this.A &= this.read(this.addrAbsoluteY()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x21: this.A &= this.read(this.addrIndirectX()); this.setZN(this.A); this.cycles += 6; break;
-            case 0x31: this.A &= this.read(this.addrIndirectY()); this.setZN(this.A); this.cycles += 5; break;
-
-            // EOR
-            case 0x49: this.A ^= this.read(this.addrImmediate()); this.setZN(this.A); this.cycles += 2; break;
-            case 0x45: this.A ^= this.read(this.addrZeroPage()); this.setZN(this.A); this.cycles += 3; break;
-            case 0x55: this.A ^= this.read(this.addrZeroPageX()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x4D: this.A ^= this.read(this.addrAbsolute()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x5D: this.A ^= this.read(this.addrAbsoluteX()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x59: this.A ^= this.read(this.addrAbsoluteY()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x41: this.A ^= this.read(this.addrIndirectX()); this.setZN(this.A); this.cycles += 6; break;
-            case 0x51: this.A ^= this.read(this.addrIndirectY()); this.setZN(this.A); this.cycles += 5; break;
-
-            // ORA
-            case 0x09: this.A |= this.read(this.addrImmediate()); this.setZN(this.A); this.cycles += 2; break;
-            case 0x05: this.A |= this.read(this.addrZeroPage()); this.setZN(this.A); this.cycles += 3; break;
-            case 0x15: this.A |= this.read(this.addrZeroPageX()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x0D: this.A |= this.read(this.addrAbsolute()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x1D: this.A |= this.read(this.addrAbsoluteX()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x19: this.A |= this.read(this.addrAbsoluteY()); this.setZN(this.A); this.cycles += 4; break;
-            case 0x01: this.A |= this.read(this.addrIndirectX()); this.setZN(this.A); this.cycles += 6; break;
-            case 0x11: this.A |= this.read(this.addrIndirectY()); this.setZN(this.A); this.cycles += 5; break;
-
-            // CMP - Compare Accumulator
-            case 0xC9: this.compare(this.A, this.read(this.addrImmediate())); this.cycles += 2; break;
-            case 0xC5: this.compare(this.A, this.read(this.addrZeroPage())); this.cycles += 3; break;
-            case 0xD5: this.compare(this.A, this.read(this.addrZeroPageX())); this.cycles += 4; break;
-            case 0xCD: this.compare(this.A, this.read(this.addrAbsolute())); this.cycles += 4; break;
-            case 0xDD: this.compare(this.A, this.read(this.addrAbsoluteX())); this.cycles += 4; break;
-            case 0xD9: this.compare(this.A, this.read(this.addrAbsoluteY())); this.cycles += 4; break;
-            case 0xC1: this.compare(this.A, this.read(this.addrIndirectX())); this.cycles += 6; break;
-            case 0xD1: this.compare(this.A, this.read(this.addrIndirectY())); this.cycles += 5; break;
-
-            // CPX - Compare X
-            case 0xE0: this.compare(this.X, this.read(this.addrImmediate())); this.cycles += 2; break;
-            case 0xE4: this.compare(this.X, this.read(this.addrZeroPage())); this.cycles += 3; break;
-            case 0xEC: this.compare(this.X, this.read(this.addrAbsolute())); this.cycles += 4; break;
-
-            // CPY - Compare Y
-            case 0xC0: this.compare(this.Y, this.read(this.addrImmediate())); this.cycles += 2; break;
-            case 0xC4: this.compare(this.Y, this.read(this.addrZeroPage())); this.cycles += 3; break;
-            case 0xCC: this.compare(this.Y, this.read(this.addrAbsolute())); this.cycles += 4; break;
-
-            // BIT - Bit Test
-            case 0x24:
-                val = this.read(this.addrZeroPage());
-                this.Z = (this.A & val) === 0 ? 1 : 0;
-                this.V = (val & 0x40) ? 1 : 0;
-                this.N = (val & 0x80) ? 1 : 0;
-                this.cycles += 3;
-                break;
-            case 0x2C:
-                val = this.read(this.addrAbsolute());
-                this.Z = (this.A & val) === 0 ? 1 : 0;
-                this.V = (val & 0x40) ? 1 : 0;
-                this.N = (val & 0x80) ? 1 : 0;
-                this.cycles += 4;
-                break;
-
-            // INC - Increment Memory
-            case 0xE6: addr = this.addrZeroPage(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 5; break;
-            case 0xF6: addr = this.addrZeroPageX(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
-            case 0xEE: addr = this.addrAbsolute(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
-            case 0xFE: addr = this.addrAbsoluteX(false); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 7; break;
-
-            // INX, INY
-            case 0xE8: this.X = (this.X + 1) & 0xFF; this.setZN(this.X); this.cycles += 2; break;
-            case 0xC8: this.Y = (this.Y + 1) & 0xFF; this.setZN(this.Y); this.cycles += 2; break;
-
-            // DEC - Decrement Memory
-            case 0xC6: addr = this.addrZeroPage(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 5; break;
-            case 0xD6: addr = this.addrZeroPageX(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
-            case 0xCE: addr = this.addrAbsolute(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
-            case 0xDE: addr = this.addrAbsoluteX(false); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 7; break;
-
-            // DEX, DEY
-            case 0xCA: this.X = (this.X - 1) & 0xFF; this.setZN(this.X); this.cycles += 2; break;
-            case 0x88: this.Y = (this.Y - 1) & 0xFF; this.setZN(this.Y); this.cycles += 2; break;
-
-            // ASL - Arithmetic Shift Left
-            case 0x0A: this.C = (this.A >> 7) & 1; this.A = (this.A << 1) & 0xFF; this.setZN(this.A); this.cycles += 2; break;
-            case 0x06: addr = this.addrZeroPage(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 5; break;
-            case 0x16: addr = this.addrZeroPageX(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
-            case 0x0E: addr = this.addrAbsolute(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
-            case 0x1E: addr = this.addrAbsoluteX(false); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 7; break;
-
-            // LSR - Logical Shift Right
-            case 0x4A: this.C = this.A & 1; this.A = (this.A >> 1) & 0xFF; this.setZN(this.A); this.cycles += 2; break;
-            case 0x46: addr = this.addrZeroPage(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 5; break;
-            case 0x56: addr = this.addrZeroPageX(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
-            case 0x4E: addr = this.addrAbsolute(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
-            case 0x5E: addr = this.addrAbsoluteX(false); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 7; break;
-
-            // ROL - Rotate Left
-            case 0x2A: result = ((this.A << 1) | this.C) & 0xFF; this.C = (this.A >> 7) & 1; this.A = result; this.setZN(this.A); this.cycles += 2; break;
-            case 0x26: addr = this.addrZeroPage(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.setZN(result); this.cycles += 5; break;
-            case 0x36: addr = this.addrZeroPageX(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.setZN(result); this.cycles += 6; break;
-            case 0x2E: addr = this.addrAbsolute(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.setZN(result); this.cycles += 6; break;
-            case 0x3E: addr = this.addrAbsoluteX(false); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.setZN(result); this.cycles += 7; break;
-
-            // ROR - Rotate Right
-            case 0x6A: result = ((this.A >> 1) | (this.C << 7)) & 0xFF; this.C = this.A & 1; this.A = result; this.setZN(this.A); this.cycles += 2; break;
-            case 0x66: addr = this.addrZeroPage(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.setZN(result); this.cycles += 5; break;
-            case 0x76: addr = this.addrZeroPageX(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.setZN(result); this.cycles += 6; break;
-            case 0x6E: addr = this.addrAbsolute(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.setZN(result); this.cycles += 6; break;
-            case 0x7E: addr = this.addrAbsoluteX(false); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.setZN(result); this.cycles += 7; break;
-
-            // JMP
-            case 0x4C: this.PC = this.addrAbsolute(); this.cycles += 3; break;
-            case 0x6C: this.PC = this.read16Bug(this.read16(this.PC)); this.cycles += 5; break;
-
-            // JSR
-            case 0x20:
-                this.push16((this.PC + 1) & 0xFFFF);
-                this.PC = this.read16(this.PC);
-                this.cycles += 6;
-                break;
-
-            // RTS
-            case 0x60:
-                this.PC = (this.pull16() + 1) & 0xFFFF;
-                this.cycles += 6;
-                break;
-
-            // RTI
-            case 0x40:
-                this.setFlags(this.pull());
-                this.PC = this.pull16();
-                this.cycles += 6;
-                break;
-
-            // Branch instructions
-            case 0x10: this.branch(!this.N); this.cycles += 2; break; // BPL
-            case 0x30: this.branch(this.N); this.cycles += 2; break;  // BMI
-            case 0x50: this.branch(!this.V); this.cycles += 2; break; // BVC
-            case 0x70: this.branch(this.V); this.cycles += 2; break;  // BVS
-            case 0x90: this.branch(!this.C); this.cycles += 2; break; // BCC
-            case 0xB0: this.branch(this.C); this.cycles += 2; break;  // BCS
-            case 0xD0: this.branch(!this.Z); this.cycles += 2; break; // BNE
-            case 0xF0: this.branch(this.Z); this.cycles += 2; break;  // BEQ
-
-            // Flag instructions
-            case 0x18: this.C = 0; this.cycles += 2; break; // CLC
-            case 0x38: this.C = 1; this.cycles += 2; break; // SEC
-            case 0x58: this.I = 0; this.cycles += 2; break; // CLI
-            case 0x78: this.I = 1; this.cycles += 2; break; // SEI
-            case 0xB8: this.V = 0; this.cycles += 2; break; // CLV
-            case 0xD8: this.D = 0; this.cycles += 2; break; // CLD
-            case 0xF8: this.D = 1; this.cycles += 2; break; // SED
-
-            // BRK
-            case 0x00:
-                this.PC = (this.PC + 1) & 0xFFFF;
-                this.push16(this.PC);
-                this.push(this.getFlags() | 0x10);
-                this.I = 1;
-                this.PC = this.read16(0xFFFE);
-                this.cycles += 7;
-                break;
-
-            // NOP
-            case 0xEA: this.cycles += 2; break;
-
-            // Unofficial NOPs
-            case 0x1A: case 0x3A: case 0x5A: case 0x7A: case 0xDA: case 0xFA:
-                this.cycles += 2; break;
-            case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2:
-                this.read(this.addrImmediate()); this.cycles += 2; break;
-            case 0x04: case 0x44: case 0x64:
-                this.read(this.addrZeroPage()); this.cycles += 3; break;
-            case 0x14: case 0x34: case 0x54: case 0x74: case 0xD4: case 0xF4:
-                this.read(this.addrZeroPageX()); this.cycles += 4; break;
-            case 0x0C:
-                this.read(this.addrAbsolute()); this.cycles += 4; break;
-            case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC:
-                this.read(this.addrAbsoluteX()); this.cycles += 4; break;
-
-            // Unofficial SBC
-            case 0xEB:
-                val = this.read(this.addrImmediate());
-                this.sbc(val);
-                this.cycles += 2;
-                break;
-
-            // LAX - LDA + LDX
-            case 0xA7: val = this.read(this.addrZeroPage()); this.A = val; this.X = val; this.setZN(val); this.cycles += 3; break;
-            case 0xB7: val = this.read(this.addrZeroPageY()); this.A = val; this.X = val; this.setZN(val); this.cycles += 4; break;
-            case 0xAF: val = this.read(this.addrAbsolute()); this.A = val; this.X = val; this.setZN(val); this.cycles += 4; break;
-            case 0xBF: val = this.read(this.addrAbsoluteY()); this.A = val; this.X = val; this.setZN(val); this.cycles += 4; break;
-            case 0xA3: val = this.read(this.addrIndirectX()); this.A = val; this.X = val; this.setZN(val); this.cycles += 6; break;
-            case 0xB3: val = this.read(this.addrIndirectY()); this.A = val; this.X = val; this.setZN(val); this.cycles += 5; break;
-
-            // SAX - Store A AND X
-            case 0x87: this.write(this.addrZeroPage(), this.A & this.X); this.cycles += 3; break;
-            case 0x97: this.write(this.addrZeroPageY(), this.A & this.X); this.cycles += 4; break;
-            case 0x8F: this.write(this.addrAbsolute(), this.A & this.X); this.cycles += 4; break;
-            case 0x83: this.write(this.addrIndirectX(), this.A & this.X); this.cycles += 6; break;
-
-            // DCP - DEC + CMP
-            case 0xC7: addr = this.addrZeroPage(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 5; break;
-            case 0xD7: addr = this.addrZeroPageX(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 6; break;
-            case 0xCF: addr = this.addrAbsolute(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 6; break;
-            case 0xDF: addr = this.addrAbsoluteX(false); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 7; break;
-            case 0xDB: addr = this.addrAbsoluteY(false); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 7; break;
-            case 0xC3: addr = this.addrIndirectX(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 8; break;
-            case 0xD3: addr = this.addrIndirectY(false); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 8; break;
-
-            // ISC/ISB - INC + SBC
-            case 0xE7: addr = this.addrZeroPage(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 5; break;
-            case 0xF7: addr = this.addrZeroPageX(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 6; break;
-            case 0xEF: addr = this.addrAbsolute(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 6; break;
-            case 0xFF: addr = this.addrAbsoluteX(false); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 7; break;
-            case 0xFB: addr = this.addrAbsoluteY(false); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 7; break;
-            case 0xE3: addr = this.addrIndirectX(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 8; break;
-            case 0xF3: addr = this.addrIndirectY(false); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 8; break;
-
-            // SLO - ASL + ORA
-            case 0x07: addr = this.addrZeroPage(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 5; break;
-            case 0x17: addr = this.addrZeroPageX(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 6; break;
-            case 0x0F: addr = this.addrAbsolute(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 6; break;
-            case 0x1F: addr = this.addrAbsoluteX(false); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 7; break;
-            case 0x1B: addr = this.addrAbsoluteY(false); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 7; break;
-            case 0x03: addr = this.addrIndirectX(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 8; break;
-            case 0x13: addr = this.addrIndirectY(false); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 8; break;
-
-            // RLA - ROL + AND
-            case 0x27: addr = this.addrZeroPage(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 5; break;
-            case 0x37: addr = this.addrZeroPageX(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 6; break;
-            case 0x2F: addr = this.addrAbsolute(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 6; break;
-            case 0x3F: addr = this.addrAbsoluteX(false); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 7; break;
-            case 0x3B: addr = this.addrAbsoluteY(false); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 7; break;
-            case 0x23: addr = this.addrIndirectX(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 8; break;
-            case 0x33: addr = this.addrIndirectY(false); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 8; break;
-
-            // SRE - LSR + EOR
-            case 0x47: addr = this.addrZeroPage(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 5; break;
-            case 0x57: addr = this.addrZeroPageX(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 6; break;
-            case 0x4F: addr = this.addrAbsolute(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 6; break;
-            case 0x5F: addr = this.addrAbsoluteX(false); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 7; break;
-            case 0x5B: addr = this.addrAbsoluteY(false); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 7; break;
-            case 0x43: addr = this.addrIndirectX(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 8; break;
-            case 0x53: addr = this.addrIndirectY(false); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 8; break;
-
-            // RRA - ROR + ADC
-            case 0x67: addr = this.addrZeroPage(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 5; break;
-            case 0x77: addr = this.addrZeroPageX(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 6; break;
-            case 0x6F: addr = this.addrAbsolute(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 6; break;
-            case 0x7F: addr = this.addrAbsoluteX(false); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 7; break;
-            case 0x7B: addr = this.addrAbsoluteY(false); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 7; break;
-            case 0x63: addr = this.addrIndirectX(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 8; break;
-            case 0x73: addr = this.addrIndirectY(false); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 8; break;
-
-            // ANC
-            case 0x0B: case 0x2B:
-                this.A &= this.read(this.addrImmediate());
-                this.setZN(this.A);
-                this.C = (this.A >> 7) & 1;
-                this.cycles += 2;
-                break;
-
-            // ALR
-            case 0x4B:
-                this.A &= this.read(this.addrImmediate());
-                this.C = this.A & 1;
-                this.A = (this.A >> 1) & 0xFF;
-                this.setZN(this.A);
-                this.cycles += 2;
-                break;
-
-            // ARR
-            case 0x6B:
-                this.A &= this.read(this.addrImmediate());
-                this.A = ((this.A >> 1) | (this.C << 7)) & 0xFF;
-                this.setZN(this.A);
-                this.C = (this.A >> 6) & 1;
-                this.V = ((this.A >> 6) ^ (this.A >> 5)) & 1;
-                this.cycles += 2;
-                break;
-
-            // AXS
-            case 0xCB:
-                val = this.read(this.addrImmediate());
-                this.X = ((this.A & this.X) - val) & 0xFF;
-                this.C = (this.A & this.X) >= val ? 1 : 0;
-                this.setZN(this.X);
-                this.cycles += 2;
-                break;
-
-            // LAX #imm (ATX/LXA; unstable magic constant, $FF assumed)
-            case 0xAB:
-                val = this.read(this.addrImmediate());
-                this.A = val; this.X = val; this.setZN(val);
-                this.cycles += 2;
-                break;
-
-            // XAA/ANE #imm (unstable; magic constant $EE)
-            case 0x8B:
-                val = this.read(this.addrImmediate());
-                this.A = (this.A | 0xEE) & this.X & val;
-                this.setZN(this.A);
-                this.cycles += 2;
-                break;
-
-            // LAS abs,Y
-            case 0xBB:
-                val = this.read(this.addrAbsoluteY()) & this.SP;
-                this.A = val; this.X = val; this.SP = val; this.setZN(val);
-                this.cycles += 4;
-                break;
-
-            // SHY abs,X / SHX abs,Y / AHX (SHA) abs,Y and (ind),Y / TAS (SHS) abs,Y:
-            // store reg & (high byte of base address + 1); on a page cross the
-            // high byte of the target address is replaced by the stored value
-            case 0x9C: this.storeHigh(this.read16(this.PC), this.X, this.Y); this.PC = (this.PC + 2) & 0xFFFF; this.cycles += 5; break;
-            case 0x9E: this.storeHigh(this.read16(this.PC), this.Y, this.X); this.PC = (this.PC + 2) & 0xFFFF; this.cycles += 5; break;
-            case 0x9F: this.storeHigh(this.read16(this.PC), this.Y, this.A & this.X); this.PC = (this.PC + 2) & 0xFFFF; this.cycles += 5; break;
-            case 0x9B:
-                this.SP = this.A & this.X;
-                this.storeHigh(this.read16(this.PC), this.Y, this.SP);
-                this.PC = (this.PC + 2) & 0xFFFF;
-                this.cycles += 5;
-                break;
-            case 0x93: {
-                const zp = this.read(this.PC);
-                this.PC = (this.PC + 1) & 0xFFFF;
-                const base = this.read(zp) | (this.read((zp + 1) & 0xFF) << 8);
-                this.storeHigh(base, this.Y, this.A & this.X);
-                this.cycles += 6;
-                break;
-            }
-
-            // KIL/JAM: the CPU locks up until reset
-            case 0x02: case 0x12: case 0x22: case 0x32: case 0x42: case 0x52:
-            case 0x62: case 0x72: case 0x92: case 0xB2: case 0xD2: case 0xF2:
-                this.PC = (this.PC - 1) & 0xFFFF;
-                this.jammed = true;
-                if (!this.jamWarned) {
-                    this.jamWarned = true;
-                    console.warn(`CPU jammed: opcode ${op.toString(16)} at ${this.PC.toString(16)}`);
-                }
-                this.cycles += 2;
-                break;
-
-            default:
-                // Unreachable: every opcode is handled above
-                this.cycles += 2;
-                break;
-        }
-    }
-
-    // Helper for SHX/SHY/SHA/TAS: base address + index, value & (H + 1)
-    storeHigh(base, index, reg) {
-        let addr = (base + index) & 0xFFFF;
-        const val = reg & (((base >> 8) + 1) & 0xFF);
-        if ((base & 0xFF00) !== (addr & 0xFF00)) addr = (addr & 0xFF) | (val << 8);
-        this.write(addr, val);
-    }
-
     adc(val) {
         const sum = this.A + val + this.C;
         this.C = sum > 0xFF ? 1 : 0;
@@ -758,8 +417,371 @@ class CPU {
         this.A = sum & 0xFF;
         this.setZN(this.A);
     }
+    sbc(val) { this.adc(val ^ 0xFF); }
 
-    sbc(val) {
-        this.adc(val ^ 0xFF);
+    // Shift/rotate values (set C, return result)
+    asl(v) { this.C = v >> 7; return (v << 1) & 0xFF; }
+    lsr(v) { this.C = v & 1; return v >> 1; }
+    rol(v) { const r = ((v << 1) | this.C) & 0xFF; this.C = v >> 7; return r; }
+    ror(v) { const r = (v >> 1) | (this.C << 7); this.C = v & 1; return r; }
+
+    // Read-modify-write on memory: read, write the old value back, write the
+    // new one. `op`: 0 ASL 1 ROL 2 LSR 3 ROR 4 DEC 5 INC; unofficial combos
+    // 6 SLO 7 RLA 8 SRE 9 RRA 10 DCP 11 ISC.
+    rmw(addr, op) {
+        let v = this.read(addr);
+        this.write(addr, v);
+        switch (op) {
+            case 0: v = this.asl(v); this.setZN(v); break;
+            case 1: v = this.rol(v); this.setZN(v); break;
+            case 2: v = this.lsr(v); this.setZN(v); break;
+            case 3: v = this.ror(v); this.setZN(v); break;
+            case 4: v = (v - 1) & 0xFF; this.setZN(v); break;
+            case 5: v = (v + 1) & 0xFF; this.setZN(v); break;
+            case 6: v = this.asl(v); this.ora(v); break;
+            case 7: v = this.rol(v); this.and(v); break;
+            case 8: v = this.lsr(v); this.eor(v); break;
+            case 9: v = this.ror(v); this.adc(v); break;
+            case 10: v = (v - 1) & 0xFF; this.compare(this.A, v); break;
+            default: v = (v + 1) & 0xFF; this.sbc(v); break;
+        }
+        this.write(addr, v);
+    }
+
+    // SHY abs,X / SHX abs,Y / SHA abs,Y and (ind),Y / TAS abs,Y:
+    // store reg & (high byte of base address + 1); on a page cross the high
+    // byte of the target address is replaced by the stored value.
+    storeHigh(base, index, reg) {
+        const s = (base & 0xFF) + index;
+        this.dummy((base & 0xFF00) | (s & 0xFF));
+        let addr = (base + index) & 0xFFFF;
+        const val = reg & (((base >> 8) + 1) & 0xFF);
+        if (s > 0xFF) addr = (addr & 0xFF) | (val << 8);
+        this.write(addr, val);
+    }
+
+    // ---------------------------------------------------------------- opcodes
+    execute(op) {
+        let addr, v;
+        switch (op) {
+            // ---- loads
+            case 0xA9: this.lda(this.fetch()); break;
+            case 0xA5: this.lda(this.read(this.fetch())); break;
+            case 0xB5: this.lda(this.read(this.zpx())); break;
+            case 0xAD: this.lda(this.read(this.abs())); break;
+            case 0xBD: this.lda(this.read(this.absR(this.X))); break;
+            case 0xB9: this.lda(this.read(this.absR(this.Y))); break;
+            case 0xA1: this.lda(this.read(this.izx())); break;
+            case 0xB1: this.lda(this.read(this.izyR())); break;
+
+            case 0xA2: this.ldx(this.fetch()); break;
+            case 0xA6: this.ldx(this.read(this.fetch())); break;
+            case 0xB6: this.ldx(this.read(this.zpy())); break;
+            case 0xAE: this.ldx(this.read(this.abs())); break;
+            case 0xBE: this.ldx(this.read(this.absR(this.Y))); break;
+
+            case 0xA0: this.ldy(this.fetch()); break;
+            case 0xA4: this.ldy(this.read(this.fetch())); break;
+            case 0xB4: this.ldy(this.read(this.zpx())); break;
+            case 0xAC: this.ldy(this.read(this.abs())); break;
+            case 0xBC: this.ldy(this.read(this.absR(this.X))); break;
+
+            // ---- stores
+            case 0x85: this.write(this.fetch(), this.A); break;
+            case 0x95: this.write(this.zpx(), this.A); break;
+            case 0x8D: this.write(this.abs(), this.A); break;
+            case 0x9D: this.write(this.absW(this.X), this.A); break;
+            case 0x99: this.write(this.absW(this.Y), this.A); break;
+            case 0x81: this.write(this.izx(), this.A); break;
+            case 0x91: this.write(this.izyW(), this.A); break;
+
+            case 0x86: this.write(this.fetch(), this.X); break;
+            case 0x96: this.write(this.zpy(), this.X); break;
+            case 0x8E: this.write(this.abs(), this.X); break;
+
+            case 0x84: this.write(this.fetch(), this.Y); break;
+            case 0x94: this.write(this.zpx(), this.Y); break;
+            case 0x8C: this.write(this.abs(), this.Y); break;
+
+            // ---- transfers
+            case 0xAA: this.impl(); this.X = this.A; this.setZN(this.X); break; // TAX
+            case 0xA8: this.impl(); this.Y = this.A; this.setZN(this.Y); break; // TAY
+            case 0xBA: this.impl(); this.X = this.SP; this.setZN(this.X); break; // TSX
+            case 0x8A: this.impl(); this.A = this.X; this.setZN(this.A); break; // TXA
+            case 0x9A: this.impl(); this.SP = this.X; break; // TXS
+            case 0x98: this.impl(); this.A = this.Y; this.setZN(this.A); break; // TYA
+
+            // ---- stack
+            case 0x48: this.impl(); this.push(this.A); break; // PHA
+            case 0x08: this.impl(); this.push(this.getFlags() | 0x10); break; // PHP
+            case 0x68: this.impl(); this.dummy(0x100 | this.SP); this.lda(this.pull()); break; // PLA
+            case 0x28: this.impl(); this.dummy(0x100 | this.SP); this.setFlags(this.pull()); break; // PLP
+
+            // ---- ALU
+            case 0x69: this.adc(this.fetch()); break;
+            case 0x65: this.adc(this.read(this.fetch())); break;
+            case 0x75: this.adc(this.read(this.zpx())); break;
+            case 0x6D: this.adc(this.read(this.abs())); break;
+            case 0x7D: this.adc(this.read(this.absR(this.X))); break;
+            case 0x79: this.adc(this.read(this.absR(this.Y))); break;
+            case 0x61: this.adc(this.read(this.izx())); break;
+            case 0x71: this.adc(this.read(this.izyR())); break;
+
+            case 0xE9: case 0xEB: this.sbc(this.fetch()); break;
+            case 0xE5: this.sbc(this.read(this.fetch())); break;
+            case 0xF5: this.sbc(this.read(this.zpx())); break;
+            case 0xED: this.sbc(this.read(this.abs())); break;
+            case 0xFD: this.sbc(this.read(this.absR(this.X))); break;
+            case 0xF9: this.sbc(this.read(this.absR(this.Y))); break;
+            case 0xE1: this.sbc(this.read(this.izx())); break;
+            case 0xF1: this.sbc(this.read(this.izyR())); break;
+
+            case 0x29: this.and(this.fetch()); break;
+            case 0x25: this.and(this.read(this.fetch())); break;
+            case 0x35: this.and(this.read(this.zpx())); break;
+            case 0x2D: this.and(this.read(this.abs())); break;
+            case 0x3D: this.and(this.read(this.absR(this.X))); break;
+            case 0x39: this.and(this.read(this.absR(this.Y))); break;
+            case 0x21: this.and(this.read(this.izx())); break;
+            case 0x31: this.and(this.read(this.izyR())); break;
+
+            case 0x49: this.eor(this.fetch()); break;
+            case 0x45: this.eor(this.read(this.fetch())); break;
+            case 0x55: this.eor(this.read(this.zpx())); break;
+            case 0x4D: this.eor(this.read(this.abs())); break;
+            case 0x5D: this.eor(this.read(this.absR(this.X))); break;
+            case 0x59: this.eor(this.read(this.absR(this.Y))); break;
+            case 0x41: this.eor(this.read(this.izx())); break;
+            case 0x51: this.eor(this.read(this.izyR())); break;
+
+            case 0x09: this.ora(this.fetch()); break;
+            case 0x05: this.ora(this.read(this.fetch())); break;
+            case 0x15: this.ora(this.read(this.zpx())); break;
+            case 0x0D: this.ora(this.read(this.abs())); break;
+            case 0x1D: this.ora(this.read(this.absR(this.X))); break;
+            case 0x19: this.ora(this.read(this.absR(this.Y))); break;
+            case 0x01: this.ora(this.read(this.izx())); break;
+            case 0x11: this.ora(this.read(this.izyR())); break;
+
+            case 0xC9: this.compare(this.A, this.fetch()); break;
+            case 0xC5: this.compare(this.A, this.read(this.fetch())); break;
+            case 0xD5: this.compare(this.A, this.read(this.zpx())); break;
+            case 0xCD: this.compare(this.A, this.read(this.abs())); break;
+            case 0xDD: this.compare(this.A, this.read(this.absR(this.X))); break;
+            case 0xD9: this.compare(this.A, this.read(this.absR(this.Y))); break;
+            case 0xC1: this.compare(this.A, this.read(this.izx())); break;
+            case 0xD1: this.compare(this.A, this.read(this.izyR())); break;
+
+            case 0xE0: this.compare(this.X, this.fetch()); break;
+            case 0xE4: this.compare(this.X, this.read(this.fetch())); break;
+            case 0xEC: this.compare(this.X, this.read(this.abs())); break;
+            case 0xC0: this.compare(this.Y, this.fetch()); break;
+            case 0xC4: this.compare(this.Y, this.read(this.fetch())); break;
+            case 0xCC: this.compare(this.Y, this.read(this.abs())); break;
+
+            case 0x24: this.bit(this.read(this.fetch())); break;
+            case 0x2C: this.bit(this.read(this.abs())); break;
+
+            // ---- increments / decrements
+            case 0xE8: this.impl(); this.X = (this.X + 1) & 0xFF; this.setZN(this.X); break;
+            case 0xC8: this.impl(); this.Y = (this.Y + 1) & 0xFF; this.setZN(this.Y); break;
+            case 0xCA: this.impl(); this.X = (this.X - 1) & 0xFF; this.setZN(this.X); break;
+            case 0x88: this.impl(); this.Y = (this.Y - 1) & 0xFF; this.setZN(this.Y); break;
+
+            // ---- accumulator shifts
+            case 0x0A: this.impl(); this.A = this.asl(this.A); this.setZN(this.A); break;
+            case 0x4A: this.impl(); this.A = this.lsr(this.A); this.setZN(this.A); break;
+            case 0x2A: this.impl(); this.A = this.rol(this.A); this.setZN(this.A); break;
+            case 0x6A: this.impl(); this.A = this.ror(this.A); this.setZN(this.A); break;
+
+            // ---- read-modify-write (official + unofficial), by addressing mode
+            case 0x06: case 0x26: case 0x46: case 0x66: case 0xC6: case 0xE6:
+            case 0x07: case 0x27: case 0x47: case 0x67: case 0xC7: case 0xE7:
+                this.rmw(this.fetch(), RMW_OP[op]); break;
+            case 0x16: case 0x36: case 0x56: case 0x76: case 0xD6: case 0xF6:
+            case 0x17: case 0x37: case 0x57: case 0x77: case 0xD7: case 0xF7:
+                this.rmw(this.zpx(), RMW_OP[op]); break;
+            case 0x0E: case 0x2E: case 0x4E: case 0x6E: case 0xCE: case 0xEE:
+            case 0x0F: case 0x2F: case 0x4F: case 0x6F: case 0xCF: case 0xEF:
+                this.rmw(this.abs(), RMW_OP[op]); break;
+            case 0x1E: case 0x3E: case 0x5E: case 0x7E: case 0xDE: case 0xFE:
+            case 0x1F: case 0x3F: case 0x5F: case 0x7F: case 0xDF: case 0xFF:
+                this.rmw(this.absW(this.X), RMW_OP[op]); break;
+            case 0x1B: case 0x3B: case 0x5B: case 0x7B: case 0xDB: case 0xFB:
+                this.rmw(this.absW(this.Y), RMW_OP[op]); break;
+            case 0x03: case 0x23: case 0x43: case 0x63: case 0xC3: case 0xE3:
+                this.rmw(this.izx(), RMW_OP[op]); break;
+            case 0x13: case 0x33: case 0x53: case 0x73: case 0xD3: case 0xF3:
+                this.rmw(this.izyW(), RMW_OP[op]); break;
+
+            // ---- jumps / subroutines
+            case 0x4C: { // JMP abs
+                const lo = this.fetch();
+                this.PC = lo | (this.read(this.PC) << 8);
+                break;
+            }
+            case 0x6C: { // JMP (ind), page-wrap bug
+                const p = this.abs();
+                const lo = this.read(p);
+                this.PC = lo | (this.read((p & 0xFF00) | ((p + 1) & 0xFF)) << 8);
+                break;
+            }
+            case 0x20: { // JSR
+                const lo = this.fetch();
+                this.dummy(0x100 | this.SP);
+                this.push(this.PC >> 8);
+                this.push(this.PC & 0xFF);
+                this.PC = lo | (this.read(this.PC) << 8);
+                break;
+            }
+            case 0x60: { // RTS
+                this.impl();
+                this.dummy(0x100 | this.SP);
+                const lo = this.pull();
+                this.PC = lo | (this.pull() << 8);
+                this.dummy(this.PC);
+                this.PC = (this.PC + 1) & 0xFFFF;
+                break;
+            }
+            case 0x40: { // RTI
+                this.impl();
+                this.dummy(0x100 | this.SP);
+                this.setFlags(this.pull());
+                const lo = this.pull();
+                this.PC = lo | (this.pull() << 8);
+                break;
+            }
+            case 0x00: // BRK
+                this.fetch();
+                this.push(this.PC >> 8);
+                this.push(this.PC & 0xFF);
+                this.vectorTail(0, 0x30);
+                break;
+
+            // ---- branches
+            case 0x10: this.branch(!this.N); break; // BPL
+            case 0x30: this.branch(this.N); break;  // BMI
+            case 0x50: this.branch(!this.V); break; // BVC
+            case 0x70: this.branch(this.V); break;  // BVS
+            case 0x90: this.branch(!this.C); break; // BCC
+            case 0xB0: this.branch(this.C); break;  // BCS
+            case 0xD0: this.branch(!this.Z); break; // BNE
+            case 0xF0: this.branch(this.Z); break;  // BEQ
+
+            // ---- flags
+            case 0x18: this.impl(); this.C = 0; break; // CLC
+            case 0x38: this.impl(); this.C = 1; break; // SEC
+            case 0x58: this.impl(); this.I = 0; break; // CLI
+            case 0x78: this.impl(); this.I = 1; break; // SEI
+            case 0xB8: this.impl(); this.V = 0; break; // CLV
+            case 0xD8: this.impl(); this.D = 0; break; // CLD
+            case 0xF8: this.impl(); this.D = 1; break; // SED
+
+            // ---- NOPs (official and unofficial)
+            case 0xEA: case 0x1A: case 0x3A: case 0x5A: case 0x7A: case 0xDA: case 0xFA:
+                this.impl(); break;
+            case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2:
+                this.fetch(); break;
+            case 0x04: case 0x44: case 0x64:
+                this.read(this.fetch()); break;
+            case 0x14: case 0x34: case 0x54: case 0x74: case 0xD4: case 0xF4:
+                this.read(this.zpx()); break;
+            case 0x0C:
+                this.read(this.abs()); break;
+            case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC:
+                this.read(this.absR(this.X)); break;
+
+            // ---- unofficial loads / stores
+            case 0xA7: this.lax(this.read(this.fetch())); break;
+            case 0xB7: this.lax(this.read(this.zpy())); break;
+            case 0xAF: this.lax(this.read(this.abs())); break;
+            case 0xBF: this.lax(this.read(this.absR(this.Y))); break;
+            case 0xA3: this.lax(this.read(this.izx())); break;
+            case 0xB3: this.lax(this.read(this.izyR())); break;
+
+            case 0x87: this.write(this.fetch(), this.A & this.X); break;
+            case 0x97: this.write(this.zpy(), this.A & this.X); break;
+            case 0x8F: this.write(this.abs(), this.A & this.X); break;
+            case 0x83: this.write(this.izx(), this.A & this.X); break;
+
+            // ---- unofficial immediate ops
+            case 0x0B: case 0x2B: // ANC
+                this.and(this.fetch());
+                this.C = this.A >> 7;
+                break;
+            case 0x4B: // ALR
+                this.A &= this.fetch();
+                this.A = this.lsr(this.A);
+                this.setZN(this.A);
+                break;
+            case 0x6B: // ARR
+                this.A &= this.fetch();
+                this.A = (this.A >> 1) | (this.C << 7);
+                this.setZN(this.A);
+                this.C = (this.A >> 6) & 1;
+                this.V = ((this.A >> 6) ^ (this.A >> 5)) & 1;
+                break;
+            case 0xCB: { // AXS: X = (A & X) - imm, carry like CMP
+                v = this.fetch();
+                const t = this.A & this.X;
+                this.C = t >= v ? 1 : 0;
+                this.X = (t - v) & 0xFF;
+                this.setZN(this.X);
+                break;
+            }
+            case 0xAB: // LAX #imm (ATX/LXA; unstable magic constant, $FF assumed)
+                this.lax(this.fetch());
+                break;
+            case 0x8B: // XAA/ANE #imm (unstable; magic constant $EE)
+                v = this.fetch();
+                this.A = (this.A | 0xEE) & this.X & v;
+                this.setZN(this.A);
+                break;
+            case 0xBB: // LAS abs,Y
+                v = this.read(this.absR(this.Y)) & this.SP;
+                this.A = v; this.X = v; this.SP = v; this.setZN(v);
+                break;
+
+            // ---- unofficial unstable stores
+            case 0x9C: this.storeHigh(this.abs(), this.X, this.Y); break;          // SHY abs,X
+            case 0x9E: this.storeHigh(this.abs(), this.Y, this.X); break;          // SHX abs,Y
+            case 0x9F: this.storeHigh(this.abs(), this.Y, this.A & this.X); break; // SHA abs,Y
+            case 0x9B: // TAS abs,Y
+                addr = this.abs();
+                this.SP = this.A & this.X;
+                this.storeHigh(addr, this.Y, this.SP);
+                break;
+            case 0x93: { // SHA (ind),Y
+                const p = this.fetch();
+                const lo = this.read(p);
+                const base = lo | (this.read((p + 1) & 0xFF) << 8);
+                this.storeHigh(base, this.Y, this.A & this.X);
+                break;
+            }
+
+            // ---- KIL/JAM: the CPU locks up until reset
+            default:
+                this.PC = (this.PC - 1) & 0xFFFF;
+                this.jammed = true;
+                if (!this.jamWarned) {
+                    this.jamWarned = true;
+                    console.warn(`CPU jammed: opcode ${op.toString(16)} at ${this.PC.toString(16)}`);
+                }
+                this.cycles++;
+                break;
+        }
     }
 }
+
+// Read-modify-write operation per opcode (see CPU.rmw)
+const RMW_OP = new Uint8Array(256);
+(function () {
+    const groups = [[0x06, 0], [0x26, 1], [0x46, 2], [0x66, 3], [0xC6, 4], [0xE6, 5],
+        [0x07, 6], [0x27, 7], [0x47, 8], [0x67, 9], [0xC7, 10], [0xE7, 11]];
+    for (const [base, op] of groups) {
+        // zp, zp,X, abs, abs,X (+0x00, +0x10, +0x08, +0x18) and for the unofficial
+        // ones also (ind,X) -4, (ind),Y +0x0C, abs,Y +0x14
+        for (const d of [0x00, 0x10, 0x08, 0x18]) RMW_OP[base + d] = op;
+        if (base & 1) { RMW_OP[base - 4] = op; RMW_OP[base + 0x0C] = op; RMW_OP[base + 0x14] = op; }
+    }
+})();
