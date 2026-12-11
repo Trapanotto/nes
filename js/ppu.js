@@ -9,12 +9,18 @@
 //    from bgLine (+ fine X), the per-line sprite buffer and a palette table
 //    of final colours;
 //  - dots with side effects (vblank set/clear, copyX + sprite evaluation at
-//    257, the MMC3 scanline clock at 260, copyY on the pre-render line, the
-//    NMI delay countdown) are executed one at a time by tickSlow();
+//    257, the A12 rises of the line (computed at 257, see computeA12), copyY
+//    on the pre-render line, the odd-frame skip decision, the NMI delay
+//    countdown) are executed one at a time by tickSlow();
 //  - everything else (hblank idle dots, vblank lines) is skipped in one step;
 //    visible lines with rendering disabled are filled with the backdrop.
 // Register side effects take place between run() calls; NES.syncPPU() runs
 // the PPU up to the CPU access cycle before a register access.
+// MMC3-style IRQs: a mapper with a12Rise() gets one call per filtered rising
+// edge of PPU address line A12 (rendering fetches and CPU $2006/$2007
+// accesses); dotsToNextEvent() predicts the next rise so the CPU syncs in time.
+// PAL (setRegion('pal')): 312 lines (pre-render line 311), no odd-frame skip,
+// red/green emphasis bits swapped; the 16/5 dot ratio lives in NES.dotFor().
 const NMI_DELAY_DOTS = 2;       // NMI edge -> latched by the CPU (a $2002 read or NMI disable within this window suppresses it)
 const OPEN_BUS_DECAY_DOTS = 3200000;   // ~600 ms of PPU dots
 const A12_FILTER_DOTS = 10;            // MMC3 ignores A12 rises after less than ~3 CPU cycles low

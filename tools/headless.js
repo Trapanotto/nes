@@ -62,7 +62,7 @@ function loadRom(code, file) {
     const nes = newNES(code);
     const buf = fs.readFileSync(file);
     const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    nes.loadROM(ab);
+    nes.loadROM(ab, { name: path.basename(file) });   // region: auto (header, then file name)
     nes.running = true;
     nes.paused = false;
     return nes;

@@ -18,7 +18,7 @@ const { ROOT, loadJsSource, newNES } = require('./lib-load');
 // ---------------------------------------------------------------- options
 const argv = process.argv.slice(2);
 const VALUE_OPTS = new Set(['--suite-dir', '--filter', '--json', '--baseline', '--compare', '--manifest', '--group', '--frames', '--shots', '--core-root']);
-const FLAG_OPTS = new Set(['--list', '--verbose', '--update-baseline', '--strict', '--reset-clears-ram', '--help']);
+const FLAG_OPTS = new Set(['--list', '--verbose', '--update-baseline', '--strict', '--help']);
 const opts = {};
 for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -40,7 +40,6 @@ if (opts.help) {
   --update-baseline      store the current status per ROM (with --filter: only updates those ROMs)
   --compare <file>       exit 1 only if a ROM that passed in the baseline now fails/errors; lists improvements
   --strict               exit 1 if any ROM is not PASS
-  --reset-clears-ram     do not preserve RAM across the emulated reset button (raw nes.reset() behaviour)
   --frames <n>           override the frame limit of every ROM
   --core-root <dir>      load the core from <dir>/js instead of this checkout (e.g. a mutated copy, to validate the runner)
   --shots <dir>          write a PNG of the final frame for every UNKNOWN / TIMEOUT ROM
@@ -85,19 +84,16 @@ function loadNes(code, file, entry) {
     const nes = newNES(code);
     const buf = fs.readFileSync(file);
     const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    if (entry.region && entry.region !== 'ntsc') nes.loadROM(ab, { region: entry.region });
-    else nes.loadROM(ab);
+    // Region from the manifest, else auto-detection (header, then file name) like the front end
+    nes.loadROM(ab, { region: entry.region || 'auto', name: path.basename(file) });
     nes.running = true;
     nes.paused = false;
     return nes;
 }
 
-// The emulator's nes.reset() also clears the 2 KB RAM (power-cycle semantics). A real reset button keeps
-// RAM, and Blargg's reset tests rely on that (they keep a flag there), so by default the runner restores it.
+// The reset button: nes.reset() is a warm reset (RAM, VRAM and cartridge state survive).
 function warmReset(nes) {
-    const ram = Uint8Array.prototype.slice.call(nes.ram);
     nes.reset();
-    if (!opts['reset-clears-ram']) nes.ram.set(ram);
 }
 
 // Decode the 4 nametables as ASCII tiles (tile index == ASCII code in these ROMs' CHR fonts).
@@ -353,12 +349,16 @@ for (const e of selected) {
     const r = runEntry(code, e);
     r.path = e.key; r.group = e.group; r.method = e.method; r.ms = Date.now() - t;
     if (e.region) r.region = e.region;
+    // expectedFail: the ROM tests behaviour the emulator deliberately does not model (e.g. the other MMC3
+    // revision). A FAIL is then reported as XFAIL, an unexpected PASS as XPASS.
+    if (e.expectedFail && r.status === 'FAIL') { r.status = 'XFAIL'; r.message = `expected (${e.expectedFail}): ` + (r.message || ''); }
+    else if (e.expectedFail && r.status === 'PASS') { r.status = 'XPASS'; r.message = `unexpected pass (expectedFail: ${e.expectedFail}): ` + (r.message || ''); }
     results.push(r);
 }
 const elapsed = (Date.now() - t0) / 1000;
 
 // ---------------------------------------------------------------- report
-const STATUSES = ['PASS', 'FAIL', 'ERROR', 'TIMEOUT', 'UNKNOWN'];
+const STATUSES = ['PASS', 'FAIL', 'XFAIL', 'XPASS', 'ERROR', 'TIMEOUT', 'UNKNOWN'];
 const W = Math.max(...results.map(r => r.path.length), 10);
 const MSG = opts.verbose ? 400 : 110;
 const totals = {};
@@ -412,5 +412,5 @@ if (opts.compare) {
     console.log(regress.length ? `${regress.length} REGRESSION(S)` : `no regressions (${improve.length} improvement(s))`);
     if (regress.length) exitCode = 1;
 }
-if (opts.strict && all.PASS !== results.length) exitCode = 1;
+if (opts.strict && all.PASS + all.XFAIL !== results.length) exitCode = 1;
 process.exit(exitCode);

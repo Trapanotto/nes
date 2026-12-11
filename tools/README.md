@@ -17,6 +17,8 @@ Each ROM runs 600 frames with scripted input (Start at frames 120-125, 240-245, 
   `node tools/headless.js --src html backup/index.original.html --check tools/golden-original.json`
 - Extras: `--frames N` (default 600), `--rom <substring>` to filter ROMs.
 
+The ROM file name is passed to `loadROM` (region auto-detection as in the front end): `DuckTales (Europe).nes` runs as
+PAL (NES 2.0 header byte 12), the other four as NTSC; the benchmark's DuckTales fps are therefore PAL frames (312 lines).
 `golden.json` is the current reference. `golden-original.json` was recorded from `backup/index.original.html`
 (only comparable with `--src html`). Hashes depend on the emulated behaviour, so intentional behaviour
 changes (bug fixes) require re-recording.
@@ -49,7 +51,7 @@ and reports PASS / FAIL / ERROR / TIMEOUT / UNKNOWN per ROM, grouped into cpu / 
 
 Suite location: `--suite-dir <dir>`, env `NES_TEST_ROMS`, default `<project>/test-roms/suite` (missing -> hint + exit 2).
 Other options: `--manifest`, `--baseline <file>`, `--strict` (exit 1 if anything is not PASS), `--frames <n>` (override all
-frame limits), `--shots <dir>` (PNG of the last frame of every UNKNOWN/TIMEOUT ROM), `--reset-clears-ram`,
+frame limits), `--shots <dir>` (PNG of the last frame of every UNKNOWN/TIMEOUT ROM),
 `--core-root <dir>` (load `<dir>/js`, e.g. a deliberately broken copy to check that the runner notices).
 `--update-baseline` together with `--filter`/`--group` only updates the selected ROMs.
 
@@ -57,9 +59,8 @@ Result detection (`method` in `tools/testroms.json`):
 
 - `blargg` - the `$6000` protocol: `DE B0 61` at `$6001-$6003`, `$6000` = `$80` running / `$81` press reset / else result
   code (0 = pass), text at `$6004` (read directly from `mapper.prgRam`). On `$81` the runner waits 10 frames and calls
-  `nes.reset()` once. Because `nes.reset()` also clears the 2 KB RAM (a real reset button does not, and the reset tests keep
-  state there), the runner restores RAM after the reset ("warm reset"); `--reset-clears-ram` shows the raw behaviour (those
-  ROMs then wait forever -> TIMEOUT). Other reset side effects (A/X/Y/SP zeroed, VRAM cleared) are the core's and are not hidden.
+  `nes.reset()` once. `nes.reset()` is a warm reset like the console's reset button (RAM, VRAM, cartridge state and A/X/Y
+  survive, SP -= 3, I set, PPU/APU registers reset); `nes.powerOn()` (called by `loadROM`) is the cold start.
 - `nestest` - automation mode: `PC=$C000`, `P=$24`, `SP=$FD`, 7 cycles; before every instruction PC, A, X, Y, P (bits 4/5
   ignored), SP and `CYC` are compared with `nestest.log` (PPU columns ignored). Reports the first mismatching line with
   expected/actual state and the instruction before it; at the end `$02/$03` must be 0. Only `cpu.step()` is run (no PPU/APU).
@@ -70,8 +71,12 @@ Result detection (`method` in `tools/testroms.json`):
 - `visual` - nothing decodable: fixed number of frames, UNKNOWN with the framebuffer hash. A manifest `known` table can map a
   hash that was checked by eye to a verdict (only used for `ppu_read_buffer`, whose font is DTE-compressed and not ASCII).
 
-PAL ROMs (`"region": "pal"`) are loaded with `nes.loadROM(buffer, {region: 'pal'})`; the core ignores the option for now, so
-`pal_apu_tests` are expected to fail until PAL exists. Skipped on purpose (see `skipped` in the manifest): demos / visual-only
+ROMs are loaded with `nes.loadROM(buffer, {region: entry.region || 'auto', name: <file name>})`, so the manifest's
+`"region": "pal"` forces PAL and everything else is auto-detected (NES 2.0 byte 12, iNES byte 9, then name tags such as
+`(E)`/`(Europe)`/`PAL`). The core's PAL PPU/CPU timing exists (312 lines, 16/5 dots per cycle); `pal_apu_tests` still fail
+until `js/apu.js` implements `apu.setRegion('pal')`. A manifest entry with `"expectedFail": "<reason>"` reports a FAIL as
+`XFAIL` (and a PASS as `XPASS`); used for the MMC3 revisions the core does not emulate (`6-MMC6`, `6-MMC3_alt`,
+`5.MMC3_rev_A`; the core is a Sharp MMC3 with A12-driven IRQ). `--strict` accepts PASS and XFAIL. Skipped on purpose (see `skipped` in the manifest): demos / visual-only
 ROMs, ROMs for unsupported mappers (MMC5, FDS, VRC...), interactive `read_joy3/test_buttons`, older duplicates of the CPU
 tests (`instr_test-v3`, `nes_instr_test`, `blargg_nes_cpu_test5`) and the combined multi-test ROMs whose `rom_singles` are run
 instead. Note: `power_up_palette` tests values of the author's console, the `5/6` MMC3 pairs are revision-exclusive (at

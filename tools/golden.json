@@ -4,11 +4,11 @@
       "60": "a11809980b17b82a",
       "180": "6054dec58b6dda4c",
       "300": "ec35798560457093",
-      "450": "e1ccf0d23c733cb7",
+      "450": "73e86a8e0f7d1464",
       "600": "75a9b1e1eb34dd3c"
     },
-    "ram": "cd09b23c2a9b993c",
-    "audio": "2af6a39b5c6d47a0"
+    "ram": "8d761d8a75f9e6c0",
+    "audio": "c9505fc4d1994425"
   },
   "Legend of Zelda, The (U) (PRG0) [!].nes": {
     "checkpoints": {
@@ -19,7 +19,7 @@
       "600": "2dbdd995c68f46ce"
     },
     "ram": "81417190ee2ecb77",
-    "audio": "21008cb87f801d90"
+    "audio": "f1a9460e6630e00f"
   },
   "Super Mario Bros. (World).nes": {
     "checkpoints": {
@@ -40,8 +40,8 @@
       "450": "22fd7269290c95a3",
       "600": "3e0b18b8bec28890"
     },
-    "ram": "c7166d0232d92da5",
-    "audio": "aeccdc5a8e85a63d"
+    "ram": "0230519c6dbd5df7",
+    "audio": "2a9d39d88a0b2098"
   },
   "Zelda II - The Adventure of Link (U) [!].nes": {
     "checkpoints": {
@@ -51,7 +51,7 @@
       "450": "22d16326923d6ef8",
       "600": "d3621e5466541cd7"
     },
-    "ram": "4c99fc5c8adad5b9",
-    "audio": "6a7bb184ad391aad"
+    "ram": "e2a482a3fcc9581c",
+    "audio": "173595da4ea06672"
   }
 }

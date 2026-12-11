@@ -188,13 +188,16 @@ class NES {
     // PPU dot count that corresponds to the start of CPU cycle c
     dotFor(c) {
         const d = c - this.ppuBaseCycle;
-        return this.ppuBaseDot + (this.pal ? Math.floor(d * 16 / 5) : d * 3);
+        // PAL: floor(d * 16 / 5) = 3d + floor(d / 5); integer math keeps the
+        // PPU's dot counters small-integer typed (Math.floor made them doubles
+        // and cost ~25 % speed). d stays < 2^31: stepFrame() rebases.
+        return this.ppuBaseDot + (this.pal ? d * 3 + ((d / 5) | 0) : d * 3);
     }
 
     // First CPU cycle c with dotFor(c) >= dot, or a little earlier
     cycleForDot(dot) {
         const d = dot - this.ppuBaseDot;
-        return this.ppuBaseCycle + (this.pal ? Math.floor(d * 5 / 16) : Math.floor(d / 3));
+        return this.ppuBaseCycle + (this.pal ? ((d * 5 / 16) | 0) : ((d / 3) | 0));   // d >= 0, < 2^31 (see stepFrame)
     }
 
     updateEventCycle() {
@@ -234,13 +237,18 @@ class NES {
     //     absolute CPU cycle `cycle` on (e.g. the cycle on which its sample
     //     buffer becomes empty) to fetch `addr`. Pass cycle = Infinity to cancel.
     //     The CPU halts on its first read cycle >= cycle: halt cycle, dummy
-    //     cycle, an alignment cycle if needed (the DMA read is on an even
-    //     cycle), then the DMA read; the halted read is repeated on each of
+    //     cycle, an alignment cycle if needed (the DMA read is on a get =
+    //     odd cycle), then the DMA read; the halted read is repeated on each of
     //     these cycles (side effects on $2007 / $4016 / $4015 as on hardware).
     //     Inside an OAM DMA the DMC read takes 2 cycles.
     //   apu.dmcDmaDone(value, cycle) is then called with the fetched byte and
     //     the CPU cycle of the DMA read; the APU has been stepped for all
     //     cycles < cycle at that moment.
+    //   The APU is stepped lazily (at register accesses and interrupt polls),
+    //   so it should schedule *ahead*: e.g. when the sample buffer is filled,
+    //   predict the cycle at which the output unit will empty it again, and on
+    //   a $4015 enable with an empty buffer schedule for the proper cycle. A
+    //   cycle already in the past halts the CPU on its next read.
     //   Until the APU calls scheduleDmcDma it may keep fetching itself and
     //   adding cpu.stallCycles (applied before the next instruction).
     scheduleDmcDma(cycle, addr) {
@@ -316,6 +324,14 @@ class NES {
         const cpu = this.cpu, ppu = this.ppu;
         ppu.frameReady = false;
         const limit = cpu.cycles + 60000;
+        // Keep dotFor()'s cycle delta small (its PAL path uses 32-bit `| 0`);
+        // the base moves by a multiple of 5 cycles, so it stays exact.
+        if (cpu.cycles - this.ppuBaseCycle > 0x10000000) {
+            this.syncPPUTo(cpu.cycles);    // ppu.dotClock >= the new base dot (cycleForDot needs d >= 0)
+            const d = Math.floor((cpu.cycles - this.ppuBaseCycle) / 5) * 5;
+            this.ppuBaseDot = this.dotFor(this.ppuBaseCycle + d);
+            this.ppuBaseCycle += d;
+        }
 
         if (this.mapperClock) {
             // Mappers with CPU-cycle IRQ counters are clocked after each step
