@@ -1,0 +1,457 @@
+'use strict';
+// Synthetic, spec-driven self-test for the Namco 129/163 (mapper 19) and
+// Konami VRC7 (mapper 85) implementations in js/mappers.js.  Run from the
+// project root:   node tools/n163-vrc7-selftest.js
+// Fake ROMs with random bytes; every expectation is written out from the NESdev
+// wiki rules (INES Mapper 019, Namco 163 audio, VRC7, VRC7 audio, VRC IRQ),
+// not taken from the implementation.  Exit code != 0 on failure.
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const { loadJsSource, newNES } = require('./lib-load');
+
+const NAMES = ['Mapper19', 'Mapper85'];
+function loadClasses(file) {
+    const ctx = vm.createContext({ IRQ_MAPPER: 4, console });
+    vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
+    const out = {};
+    for (const n of NAMES) out[n] = vm.runInContext(`typeof ${n} === 'undefined' ? null : ${n}`, ctx);
+    return out;
+}
+const C = loadClasses(path.join(__dirname, '..', 'js', 'mappers.js'));
+
+// ---- helpers ----
+let rngState = 12345;
+function rnd() {
+    rngState ^= rngState << 13; rngState >>>= 0;
+    rngState ^= rngState >>> 17;
+    rngState ^= rngState << 5; rngState >>>= 0;
+    return rngState;
+}
+function randBytes(n, seed) {
+    const save = rngState; rngState = seed;
+    const a = new Uint8Array(n);
+    for (let i = 0; i < n; i++) a[i] = rnd() & 0xFF;
+    rngState = save;
+    return a;
+}
+function fakeNes() {
+    return { cpu: { cycles: 0, irqLine: 0, setIRQ(mask, on) { if (on) this.irqLine |= mask; else this.irqLine &= ~mask; } } };
+}
+function make(name, prgKB, chrKB, submapper) {
+    const nes = fakeNes();
+    const m = new C[name](nes);
+    m.submapper = submapper | 0;
+    const prg = randBytes(prgKB * 1024, 1000 + prgKB);
+    const chr = randBytes(chrKB * 1024, 2000 + chrKB);
+    m.load(prg, chr, 0, false);
+    return { m, prg, chr, nes };
+}
+
+let failures = 0, checks = 0;
+function eq(actual, expected, msg) {
+    checks++;
+    if (actual !== expected) {
+        failures++;
+        if (failures < 60) console.log(`FAIL ${msg}: got ${actual}, expected ${expected}`);
+    }
+}
+function ok(cond, msg) { eq(!!cond, true, msg); }
+function near(actual, expected, relTol, msg) {
+    checks++;
+    if (!(Math.abs(actual - expected) <= Math.abs(expected) * relTol)) {
+        failures++;
+        if (failures < 60) console.log(`FAIL ${msg}: got ${actual}, expected ${expected} (+-${relTol * 100}%)`);
+    }
+}
+const irqOn = t => (t.nes.cpu.irqLine & 4) !== 0;
+function cyclesToIrq(t, limit) {
+    for (let i = 1; i <= limit; i++) { t.m.cpuClock(1); if (irqOn(t)) return i; }
+    return -1;
+}
+function checkPrg(t, banks8, msg) {
+    const n = t.prg.length >> 13;
+    for (let s = 0; s < 4; s++) {
+        for (const off of [0, 1, 0x155, 0x1FFF]) {
+            eq(t.m.cpuRead(0x8000 + s * 0x2000 + off), t.prg[(banks8[s] % n) * 8192 + off], `${msg} prg slot ${s} off ${off}`);
+        }
+    }
+}
+// expected source of one 1 KB pattern slot: ['chr', bank] or ['ciram', page]
+function checkChrSlots(t, ciram, slots, msg) {
+    const nch = t.chr.length >> 10;
+    for (let s = 0; s < 8; s++) {
+        for (const off of [0, 0x123, 0x3FF]) {
+            const [kind, b] = slots[s];
+            const exp = kind === 'chr' ? t.chr[(b % nch) * 1024 + off] : ciram[b * 1024 + off];
+            eq(t.m.ppuRead(s * 0x400 + off), exp, `${msg} chr slot ${s} (${kind} ${b}) off ${off}`);
+        }
+    }
+}
+
+// ============================ Namco 163 =====================================
+function n163Banking() {
+    const t = make('Mapper19', 256, 256);     // 32 PRG banks, 256 CHR banks
+    const m = t.m, w = (a, v) => m.cpuWrite(a, v);
+    checkPrg(t, [0, 0, 0, 31], 'N163 power-on');
+    // $E000 / $E800 / $F000: 6-bit 8 KB banks at $8000 / $A000 / $C000, $E000 fixed last
+    w(0xE000, 5); w(0xE800, 7); w(0xF000, 9);
+    checkPrg(t, [5, 7, 9, 31], 'N163 prg');
+    w(0xE7FF, 0x40 | 0x3F); w(0xEFFF, 0xC0 | 30); w(0xF7FF, 0xC0 | 2);   // upper bits are not bank bits; register mirrors
+    checkPrg(t, [63, 30, 2, 31], 'N163 prg masked/mirrors');
+    eq(m.audio.disabled, true, 'N163 $E000 bit 6 disables sound');
+    w(0xE000, 1); eq(m.audio.disabled, false, 'N163 $E000 bit 6 clear enables sound');
+
+    // CHR: 8 registers at $8000 + n*$800 (any address in the $800 range)
+    const regs = [3, 17, 100, 255 - 40, 0xDF, 1, 2, 0x80];
+    for (let i = 0; i < 8; i++) w(0x8000 + i * 0x800 + (i * 0x111 & 0x7FF), regs[i]);
+    const ciram = m.ntMem.subarray(0, 4096);
+    checkChrSlots(t, ciram, regs.map(v => ['chr', v]), 'N163 chr');
+    // $E0-$FF with $E800 bits 6/7 clear -> CIRAM page (value & 1)
+    w(0xE800, 0x00);
+    for (let i = 0; i < 8; i++) w(0x8000 + i * 0x800, 0xE0 + i);
+    checkChrSlots(t, ciram, [0, 1, 2, 3, 4, 5, 6, 7].map(i => ['ciram', i & 1]), 'N163 chr ciram');
+    m.ppuWrite(0x0405, 0x5A); eq(ciram[0x400 + 5], 0x5A, 'N163 CIRAM pattern slot is writable');
+    eq(m.ppuRead(0x0C05), 0x5A, 'N163 CIRAM page shared between slots');
+    // bit 6 set: $0000-$0FFF use CHR banks $E0-$E3, bit 7 clear: $1000-$1FFF still CIRAM
+    w(0xE800, 0x40);
+    checkChrSlots(t, ciram, [['chr', 0xE0], ['chr', 0xE1], ['chr', 0xE2], ['chr', 0xE3], ['ciram', 0], ['ciram', 1], ['ciram', 0], ['ciram', 1]], 'N163 E800=40');
+    w(0xE800, 0x80);
+    checkChrSlots(t, ciram, [['ciram', 0], ['ciram', 1], ['ciram', 0], ['ciram', 1], ['chr', 0xE4], ['chr', 0xE5], ['chr', 0xE6], ['chr', 0xE7]], 'N163 E800=80');
+    checkPrg(t, [1, 0, 2, 31], 'N163 $E800 also sets the $A000 bank');
+    const before = m.ppuRead(0x1005);
+    m.ppuWrite(0x1005, before ^ 0xFF); eq(m.ppuRead(0x1005), before, 'N163 CHR ROM slot not writable');
+
+    // Nametables $C000/$C800/$D000/$D800: < $E0 = CHR bank (read-only), >= $E0 = CIRAM page (bit 0), regardless of $E800
+    w(0xE800, 0xC0);
+    w(0xC000, 0x10); w(0xC800 + 0x7FF, 0xE1); w(0xD000, 0xFE); w(0xD800, 0xDF);
+    eq(m.mirroring, 5, 'N163 mirroring = mapper-defined');
+    eq(m.ntMap[0], 4096 + 0x10 * 1024, 'N163 nt0 -> CHR bank $10');
+    eq(m.ntMap[1], 0x400, 'N163 nt1 -> CIRAM page 1');
+    eq(m.ntMap[2], 0, 'N163 nt2 ($FE) -> CIRAM page 0');
+    eq(m.ntMap[3], 4096 + 0xDF * 1024, 'N163 nt3 -> CHR bank $DF');
+    eq(m.ntReadOnly, 0b1001, 'N163 CHR-ROM nametables are read-only');
+    for (const off of [0, 0x3C0, 0x3FF]) {
+        eq(m.ntMem[m.ntMap[0] + off], t.chr[0x10 * 1024 + off], `N163 nt0 data off ${off}`);
+        eq(m.ntMem[m.ntMap[3] + off], t.chr[0xDF * 1024 + off], `N163 nt3 data off ${off}`);
+    }
+    // small CHR ROM: bank numbers wrap
+    const u = make('Mapper19', 128, 32);     // 32 CHR banks
+    u.m.cpuWrite(0xC000, 33); eq(u.m.ntMap[0], 4096 + 1 * 1024, 'N163 nt bank wraps modulo CHR size');
+    u.m.cpuWrite(0x8000, 34); eq(u.m.ppuRead(0x10), u.chr[2 * 1024 + 0x10], 'N163 chr bank wraps modulo CHR size');
+}
+
+function n163PrgRam() {
+    const t = make('Mapper19', 128, 128), m = t.m;
+    const tryWrite = (wpv) => {
+        m.cpuWrite(0xF800, wpv);
+        const res = [];
+        for (let k = 0; k < 4; k++) {
+            const a = 0x6000 + k * 0x800 + 0x123;
+            const old = m.cpuRead(a);
+            m.cpuWrite(a, old ^ 0xA5);
+            res.push(m.cpuRead(a) !== old ? 1 : 0);
+        }
+        return res.join('');
+    };
+    eq(tryWrite(0x40), '1111', 'N163 $F800=$40: all writable');
+    eq(tryWrite(0x41), '0111', 'N163 $F800=$41: $6000-$67FF protected');
+    eq(tryWrite(0x4A), '1010', 'N163 $F800=$4A: $6800 and $7800 protected');
+    eq(tryWrite(0x4F), '0000', 'N163 $F800=$4F: all protected');
+    eq(tryWrite(0x00), '0000', 'N163 $F800=$00: read-only');
+    eq(tryWrite(0x50), '0000', 'N163 $F800=$50: read-only');
+    eq(tryWrite(0xC0), '0000', 'N163 $F800=$C0: read-only (high nibble must be %0100)');
+    m.battery = true;
+    ok(m.batteryExtra && m.batteryExtra.length === 128 && m.batteryExtra === m.audio.ram, 'N163 battery covers the 128-byte internal RAM');
+    m.battery = false; eq(m.batteryExtra, null, 'N163 no battery -> no extra');
+    eq(m.prgRam.length, 8192, 'N163 prgRam 8K');
+}
+
+function n163Irq() {
+    const mk = () => make('Mapper19', 128, 128);
+    const set = (t, v, en) => { t.m.cpuWrite(0x5000, v & 0xFF); t.m.cpuWrite(0x5800, ((v >> 8) & 0x7F) | (en ? 0x80 : 0)); };
+    for (const v of [0x7FFE, 0x7FF0, 0x7F00, 0x7000, 0x0000 + 0x7FFF - 5000]) {
+        const t = mk(); set(t, v, true);
+        eq(cyclesToIrq(t, 40000), 0x7FFF - v, `N163 irq after $7FFF-${v.toString(16)} cycles`);
+    }
+    let t = mk(); set(t, 0x1234, true);
+    t.m.cpuClock(0x100);
+    eq(t.m.cpuReadLow(0x5000), 0x34, 'N163 counter low read');
+    eq(t.m.cpuReadLow(0x5800), 0x13, 'N163 counter high read (bit 7 = 0)');
+    eq(t.m.cpuReadLow(0x57FF), 0x34, 'N163 $5000 mirror');
+    eq(t.m.cpuReadLow(0x4020), -1, 'N163 $4020 open bus');
+    // stops at $7FFF and stays asserted until a write
+    t = mk(); set(t, 0x7FFD, true); t.m.cpuClock(1); eq(irqOn(t), false, 'N163 not yet');
+    t.m.cpuClock(1); eq(irqOn(t), true, 'N163 asserted at $7FFF');
+    t.m.cpuClock(1000); eq(t.m.cpuReadLow(0x5000) | (t.m.cpuReadLow(0x5800) << 8), 0x7FFF, 'N163 counter stops at $7FFF');
+    t.m.cpuReadLow(0x5000); eq(irqOn(t), true, 'N163 read does not acknowledge');
+    t.m.cpuWrite(0x5000, 0x7F); eq(irqOn(t), false, 'N163 $5000 write acknowledges');
+    // chunked clocking crosses exactly
+    t = mk(); set(t, 0x7FFF - 20, true);
+    t.m.cpuClock(7); t.m.cpuClock(7); t.m.cpuClock(5); eq(irqOn(t), false, 'N163 chunk 19');
+    t.m.cpuClock(7); eq(irqOn(t), true, 'N163 chunk crosses 20');
+    // disabled: no counting, no irq
+    t = mk(); set(t, 0x7FF0, false); t.m.cpuClock(100); eq(irqOn(t), false, 'N163 disabled no irq');
+    eq(t.m.cpuReadLow(0x5000), 0xF0, 'N163 disabled counter frozen');
+    // $5800 write acknowledges; writing $7FFF with enable does not assert
+    t = mk(); set(t, 0x7FFE, true); t.m.cpuClock(5); t.m.cpuWrite(0x5800, 0xFF); eq(irqOn(t), false, 'N163 $5800 write acknowledges');
+    t.m.cpuClock(10); eq(irqOn(t), false, 'N163 counter written as $7FFF stays silent');
+    // savestate keeps the count
+    t = mk(); set(t, 0x7000, true); t.m.cpuClock(1234);
+    const st = t.m.saveState();
+    const u = mk(); ok(u.m.loadState(st), 'N163 state loads');
+    eq(cyclesToIrq(u, 10000), 0x7FFF - 0x7000 - 1234, 'N163 irq timing survives savestate');
+}
+
+function n163RamPort() {
+    const t = make('Mapper19', 128, 128), m = t.m;
+    m.cpuWrite(0xF800, 0x80 | 0x10);
+    for (let i = 0; i < 4; i++) m.cpuWrite(0x4800, 0xA0 + i);
+    for (let i = 0; i < 4; i++) eq(m.audio.ram[0x10 + i], 0xA0 + i, `N163 auto-increment write ${i}`);
+    m.cpuWrite(0xF800, 0x10);
+    m.cpuWrite(0x4FFF, 0x55); m.cpuWrite(0x4800, 0x66);
+    eq(m.audio.ram[0x10], 0x66, 'N163 no auto-increment: same address');
+    eq(m.audio.ram[0x11], 0xA1, 'N163 no auto-increment: next untouched');
+    m.cpuWrite(0xF800, 0x80 | 0x11);
+    eq(m.cpuReadLow(0x4800), 0xA1, 'N163 read 1'); eq(m.cpuReadLow(0x4800), 0xA2, 'N163 read 2 (auto-increment)');
+    m.cpuWrite(0xF800, 0x12);
+    eq(m.cpuReadLow(0x4800), 0xA2, 'N163 read no inc'); eq(m.cpuReadLow(0x4800), 0xA2, 'N163 read no inc again');
+    // no wrap: the address stops at $7F
+    m.cpuWrite(0xF800, 0x80 | 0x7E);
+    m.cpuWrite(0x4800, 1); m.cpuWrite(0x4800, 2); m.cpuWrite(0x4800, 3);
+    eq(m.audio.ram[0x7E], 1, 'N163 $7E'); eq(m.audio.ram[0x7F], 3, 'N163 stops at $7F'); eq(m.audio.ram[0x00], 0, 'N163 no wrap to $00');
+    // $F800 address port does not change the PRG-RAM protection semantics of the same write
+    m.cpuWrite(0xF800, 0x40); m.cpuWrite(0x6000, 0x12); eq(m.cpuRead(0x6000), 0x12, 'N163 $F800=$40 address 0x40 + RAM writable');
+}
+
+// N163 sound helpers
+const CPU_HZ = 1789773;
+function n163Setup(m, chan, freq, lenSamples, waveAddr, volume, count) {
+    const b = 0x40 + (chan - 1) * 8, r = m.audio.ram;
+    const L = (256 - lenSamples) / 4;
+    r[b] = freq & 0xFF; r[b + 2] = (freq >> 8) & 0xFF; r[b + 4] = (L << 2) | ((freq >> 16) & 3);
+    r[b + 1] = 0; r[b + 3] = 0; r[b + 5] = 0;
+    r[b + 6] = waveAddr;
+    r[b + 7] = (volume & 15) | (chan === 8 ? ((count - 1) << 4) : 0);
+}
+function writeSquareWave(m, nibbleAddr, len) {   // first half 15, second half 0 (4-bit samples, low nibble first)
+    for (let i = 0; i < len; i++) {
+        const a = nibbleAddr + i, s = i < len / 2 ? 15 : 0, byte = a >> 1;
+        if (a & 1) m.audio.ram[byte] = (m.audio.ram[byte] & 0x0F) | (s << 4);
+        else m.audio.ram[byte] = (m.audio.ram[byte] & 0xF0) | s;
+    }
+}
+// Average period (CPU cycles) of the level signal from its rising edges.
+function measurePeriod(m, cycles, step) {
+    let prev = m.audioOutput(), first = -1, last = -1, n = 0, mid = null;
+    let lo = Infinity, hi = -Infinity;
+    const levels = [];
+    m.cpuClock(1000);                         // settle (outputs held from before a register change)
+    for (let c = 0; c < cycles; c += step) { m.cpuClock(step); levels.push(m.audioOutput()); }
+    for (const v of levels) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    mid = (lo + hi) / 2;
+    prev = levels[0];
+    for (let i = 1; i < levels.length; i++) {
+        const v = levels[i];
+        if (prev < mid && v >= mid) { if (first < 0) first = i; last = i; n++; }
+        prev = v;
+    }
+    return n > 1 ? (last - first) * step / (n - 1) : -1;
+}
+
+function n163Sound() {
+    // level unit from the wiki: loudest 1-channel N163 square (225 steps p-p) is X dB above the loudest APU square
+    const apuSq = 95.88 / (8128 / 15 + 100);
+    const unitFor = db => apuSq * Math.pow(10, db / 20) / 225;
+    let t = make('Mapper19', 128, 128), m = t.m;
+    m.cpuWrite(0xE000, 0);
+    // 1 channel, 16-sample square at nibble address 0, volume 15
+    writeSquareWave(m, 0, 16);
+    for (const freq of [0x8000, 0x1234, 0x3FFFF >> 2]) {
+        n163Setup(m, 8, freq, 16, 0, 15, 1);
+        const exp = 15 * 65536 * 16 * 1 / freq;         // CPU cycles per period: f = CPU*F / (15*65536*L*C)
+        near(measurePeriod(m, Math.round(exp * 40), 1), exp, 0.01, `N163 1-ch period freq ${freq.toString(16)}`);
+        near(CPU_HZ / measurePeriod(m, Math.round(exp * 40), 1), CPU_HZ * freq / (15 * 65536 * 16 * 1), 0.01, `N163 1-ch f freq ${freq.toString(16)}`);
+    }
+    // 4 channels enabled (C = 3: channels 5-8), only channel 8 audible, 32-sample wave
+    writeSquareWave(m, 0x40, 32);
+    for (const ch of [5, 6, 7]) n163Setup(m, ch, 0x1000, 32, 0, 0, 4);
+    n163Setup(m, 8, 0x6000, 32, 0x40, 15, 4);
+    let exp = 15 * 65536 * 32 * 4 / 0x6000;
+    near(measurePeriod(m, Math.round(exp * 30), 3), exp, 0.01, 'N163 4-ch period');
+    // channel 5 alone audible with 4 channels: same formula
+    n163Setup(m, 8, 0, 32, 0x40, 0, 4); n163Setup(m, 5, 0x9000, 32, 0x40, 15, 4);
+    exp = 15 * 65536 * 32 * 4 / 0x9000;
+    near(measurePeriod(m, Math.round(exp * 30), 3), exp, 0.01, 'N163 4-ch period (channel 5 at $60)');
+    // 8 channels, 18-bit frequency (bits 16-17 used)
+    for (let ch = 1; ch <= 7; ch++) n163Setup(m, ch, 0, 32, 0, 0, 8);
+    n163Setup(m, 8, 0x2C000, 32, 0x40, 15, 8);
+    exp = 15 * 65536 * 32 * 8 / 0x2C000;
+    near(measurePeriod(m, Math.round(exp * 30), 1), exp, 0.01, 'N163 8-ch period, 18-bit frequency');
+
+    // output level: 1 channel, constant sample s, volume v -> (s - 8) * v / 1 channel
+    t = make('Mapper19', 128, 128); m = t.m;
+    m.audio.ram.fill(0x33, 0, 8);               // samples all 3
+    n163Setup(m, 8, 0x100, 16, 0, 9, 1);
+    m.cpuClock(30);
+    near(m.audioOutput(), (3 - 8) * 9 * unitFor(12), 1e-9, 'N163 level (3-8)*9, default 12 dB');
+    // 2 channels: sum / 2
+    m.audio.ram.fill(0xFF, 8, 16);              // samples 15 at nibble 16..31
+    n163Setup(m, 7, 0x100, 16, 16, 4, 2);
+    n163Setup(m, 8, 0x100, 16, 0, 9, 2);
+    m.cpuClock(60);
+    near(m.audioOutput(), ((3 - 8) * 9 + (15 - 8) * 4) / 2 * unitFor(12), 1e-9, 'N163 2-ch level = sum / 2');
+    // sound disable bit: silent and frozen
+    const phaseBefore = m.audio.ram[0x79] | (m.audio.ram[0x7B] << 8);
+    m.cpuWrite(0xE000, 0x40);
+    eq(m.audioOutput(), 0, 'N163 disabled -> 0');
+    m.cpuClock(300);
+    eq(m.audioOutput(), 0, 'N163 disabled stays 0');
+    eq(m.audio.ram[0x79] | (m.audio.ram[0x7B] << 8), phaseBefore, 'N163 disabled: phase frozen');
+    m.cpuWrite(0xE000, 0x00); m.cpuClock(60);
+    ok(m.audioOutput() !== 0, 'N163 re-enabled');
+    // phase advance per update = freq: after k updates of a 1-channel setup phase = k*freq mod (len<<16)
+    t = make('Mapper19', 128, 128); m = t.m;
+    n163Setup(m, 8, 0x12345, 64, 0, 15, 1);
+    m.cpuClock(15 * 10);
+    const ph = m.audio.ram[0x79] | (m.audio.ram[0x7B] << 8) | (m.audio.ram[0x7D] << 16);
+    eq(ph, (10 * 0x12345) % (64 << 16), 'N163 24-bit phase after 10 updates (15 cycles each)');
+    // submappers: 2 = no expansion sound, 4/5 louder
+    for (const [sub, db] of [[2, null], [3, 12], [4, 16.5], [5, 18.75]]) {
+        const u = make('Mapper19', 128, 128, sub);
+        u.m.audio.ram.fill(0x00, 0, 8);
+        n163Setup(u.m, 8, 0x100, 16, 0, 15, 1);
+        u.m.cpuClock(30);
+        near(u.m.audioOutput() + 1, (db === null ? 0 : -8 * 15 * unitFor(db)) + 1, 1e-9, `N163 submapper ${sub} level`);
+    }
+}
+
+function n163SaveState() {
+    const t = make('Mapper19', 256, 256), m = t.m;
+    m.cpuWrite(0xE000, 3); m.cpuWrite(0xE800, 0x40 | 4); m.cpuWrite(0xF000, 5);
+    for (let i = 0; i < 8; i++) m.cpuWrite(0x8000 + i * 0x800, 0xE0 + i * 3);
+    m.cpuWrite(0xC000, 7); m.cpuWrite(0xC800, 0xE1); m.cpuWrite(0xD000, 0xE0); m.cpuWrite(0xD800, 9);
+    m.cpuWrite(0xF800, 0x40); m.cpuWrite(0x6100, 0x77);
+    writeSquareWave(m, 0, 32);
+    for (let i = 0; i < 32; i++) m.audio.ram[16 + i] = (i * 37) & 0xFF;
+    n163Setup(m, 7, 0x5432, 32, 32, 11, 2);
+    n163Setup(m, 8, 0x1234, 32, 0, 15, 2);
+    m.cpuWrite(0x5000, 0x00); m.cpuWrite(0x5800, 0x80 | 0x70);
+    m.cpuClock(1001);
+    m.cpuWrite(0xF800, 0x80 | 0x05);
+    const st = JSON.parse(JSON.stringify(m.saveState()));
+    const u = make('Mapper19', 256, 256);
+    ok(u.m.loadState(st), 'N163 savestate loads');
+    checkPrg(u, [3, 4, 5, 31], 'N163 state prg');
+    for (let s = 0; s < 8; s++) eq(u.m.chrMap[s], m.chrMap[s], `N163 state chr slot ${s}`);
+    for (let s = 0; s < 4; s++) eq(u.m.ntMap[s], m.ntMap[s], `N163 state nt ${s}`);
+    eq(u.m.ntReadOnly, m.ntReadOnly, 'N163 state nt read-only mask');
+    eq(u.m.cpuRead(0x6100), 0x77, 'N163 state prg ram');
+    eq(u.m.mirroring, 5, 'N163 state mirroring');
+    eq(u.m.audio.addr, 5, 'N163 state ram address'); eq(u.m.audio.autoInc, true, 'N163 state auto-increment');
+    // both continue identically, sample by sample
+    let same = true;
+    for (let i = 0; i < 3000; i++) {
+        m.cpuClock(3); u.m.cpuClock(3);
+        if (m.audioOutput() !== u.m.audioOutput() || irqOn(t) !== irqOn(u)) { same = false; break; }
+    }
+    ok(same, 'N163 audio + irq continue identically after a savestate round trip');
+    // foreign state rejected
+    const x = make('Mapper19', 256, 256);
+    const foreign = JSON.parse(JSON.stringify(st)); foreign.mapper = 4;
+    eq(x.m.loadState(foreign), false, 'N163 rejects foreign state');
+    // CHR-RAM board: CHR RAM saved, nametables/pattern slots writable
+    const r = make('Mapper19', 128, 0), rm = r.m;
+    rm.cpuWrite(0x8000, 3); rm.ppuWrite(0x0010, 0x99); eq(rm.ppuRead(0x0010), 0x99, 'N163 CHR RAM writable');
+    rm.cpuWrite(0xC000, 3); eq(rm.ntReadOnly & 1, 0, 'N163 CHR-RAM nametable writable');
+    eq(rm.ntMem[rm.ntMap[0] + 0x10], 0x99, 'N163 CHR-RAM nametable shares CHR RAM');
+    const rs = JSON.parse(JSON.stringify(rm.saveState()));
+    const r2 = make('Mapper19', 128, 0); ok(r2.m.loadState(rs), 'N163 CHR-RAM state loads');
+    eq(r2.m.ppuRead(0x0010), 0x99, 'N163 CHR RAM restored');
+}
+
+// Full-core check: mapper nametables seen by the PPU ($2007 and rendering).
+function buildRom(mapper, prgKB, chrKB, submapper, fillChr, fillPrg) {
+    const h = new Uint8Array(16);
+    h.set([0x4E, 0x45, 0x53, 0x1A, prgKB / 16, chrKB / 8, (mapper & 15) << 4, (mapper & 0xF0) | 0x08]);
+    h[8] = (submapper | 0) << 4;
+    const prg = new Uint8Array(prgKB * 1024), chr = new Uint8Array(chrKB * 1024);
+    fillPrg(prg); fillChr(chr);
+    const rom = new Uint8Array(16 + prg.length + chr.length);
+    rom.set(h); rom.set(prg, 16); rom.set(chr, 16 + prg.length);
+    return rom;
+}
+function n163Ppu() {
+    const code = loadJsSource();
+    const nes = newNES(code);
+    const ntOf = i => (i * 7 + (i >> 5)) & 3;
+    const rom = buildRom(19, 128, 256, 0, chr => {
+        // banks 0-3 = pattern table $0000-$0FFF: tile t is a solid block of colour (t & 3)
+        for (let tile = 0; tile < 256; tile++) {
+            for (let y = 0; y < 8; y++) {
+                chr[tile * 16 + y] = (tile & 1) ? 0xFF : 0;
+                chr[tile * 16 + 8 + y] = (tile & 2) ? 0xFF : 0;
+            }
+        }
+        // bank 8 = a nametable: tile bytes ntOf(i), attributes 0
+        for (let i = 0; i < 0x3C0; i++) chr[8 * 1024 + i] = ntOf(i);
+        for (let i = 0; i < 1024; i++) chr[9 * 1024 + i] = 0xEE;
+    }, prg => {
+        const last = prg.length - 8192;
+        prg[last] = 0x4C; prg[last + 1] = 0x00; prg[last + 2] = 0xE0;      // $E000: JMP $E000
+        prg[prg.length - 4] = 0x00; prg[prg.length - 3] = 0xE0;            // reset vector
+    });
+    const info = nes.loadROM(rom.buffer, { name: 'n163test.nes' });
+    eq(info.mapper, 19, 'N163 rom mapper 19');
+    ok(nes.ppu.ntMem === nes.mapper.ntMem && nes.ppu.vram.buffer === nes.mapper.ntMem.buffer, 'PPU adopted the mapper nametable memory');
+    // every access 4 CPU cycles apart (back-to-back $2007 reads would be merged)
+    const w = (a, v) => { nes.cpu.cycles += 4; nes.cpuWrite(a, v); };
+    const r = a => { nes.cpu.cycles += 4; return nes.cpuRead(a); };
+    for (let i = 0; i < 4; i++) w(0x8000 + i * 0x800, i);             // $0000-$0FFF = CHR banks 0-3
+    w(0xC000, 8); w(0xC800, 0xE0); w(0xD000, 0xE1); w(0xD800, 9);
+    const rd = a => { w(0x2006, a >> 8); w(0x2006, a & 0xFF); r(0x2007); return r(0x2007); };
+    const wr = (a, v) => { w(0x2006, a >> 8); w(0x2006, a & 0xFF); w(0x2007, v); };
+    eq(rd(0x2005), ntOf(5), '$2007 reads CHR-ROM nametable');
+    eq(rd(0x2C10), 0xEE, '$2007 reads CHR bank 9 at $2C00');
+    wr(0x2005, 0x77); eq(rd(0x2005), ntOf(5), 'CHR-ROM nametable ignores $2007 writes');
+    wr(0x2410, 0x42); eq(rd(0x2410), 0x42, 'CIRAM page 0 writable via $2400');
+    eq(nes.ppu.vram[0x10], 0x42, 'CIRAM page 0 = vram[0..$3FF]');
+    wr(0x2810, 0x43); eq(nes.ppu.vram[0x410], 0x43, 'CIRAM page 1 via $2800');
+    w(0xC800, 0xE1); eq(rd(0x2410), 0x43, 'nametable register switch takes effect');
+    // savestate (full core) keeps CIRAM and the mapping
+    const st = nes.saveState();
+    const nes2 = newNES(code); nes2.loadROM(rom.buffer, { name: 'n163test.nes' }); nes2.loadState(JSON.parse(JSON.stringify(st)));
+    const w2 = (a, v) => { nes2.cpu.cycles += 4; nes2.cpuWrite(a, v); };
+    const r2 = a => { nes2.cpu.cycles += 4; return nes2.cpuRead(a); };
+    const rd2 = a => { w2(0x2006, a >> 8); w2(0x2006, a & 0xFF); r2(0x2007); return r2(0x2007); };
+    eq(rd2(0x2410), 0x43, 'full-core savestate: CIRAM + nametable mapping');
+    eq(rd2(0x2005), ntOf(5), 'full-core savestate: CHR nametable');
+    // rendering: background from the CHR-ROM nametable
+    wr(0x3F00, 0x0F); w(0x2007, 0x16); w(0x2007, 0x2A); w(0x2007, 0x12);
+    w(0x2000, 0x00); w(0x2005, 0); w(0x2005, 0); w(0x2001, 0x0A);
+    nes.stepFrame(); nes.stepFrame();
+    const fb = nes.ppu.frameBuffer, pc = nes.ppu.paletteColors;
+    let bad = 0;
+    for (let y = 8; y < 232; y += 7) {
+        for (let x = 0; x < 256; x += 5) {
+            const exp = pc[ntOf((y >> 3) * 32 + (x >> 3))];
+            if (fb[y * 256 + x] !== exp) bad++;
+        }
+    }
+    eq(bad, 0, 'rendered background comes from the CHR-ROM nametable');
+    // a plain mapper afterwards gets plain CIRAM again
+    const nrom = buildRom(0, 32, 8, 0, () => {}, prg => { prg[prg.length - 4] = 0; prg[prg.length - 3] = 0x80; prg[0] = 0x4C; prg[1] = 0; prg[2] = 0x80; });
+    nes.loadROM(nrom.buffer, { name: 'nrom.nes' });
+    ok(nes.ppu.ntMem === nes.ppu.vram && nes.ppu.vram.length === 4096, 'other mappers: ntMem is plain vram');
+    eq(nes.mapperReadLow, false, 'other mappers: no $4020-$5FFF read hook');
+    eq(nes.apu.expAudio, null, 'NROM: no expansion audio');
+}
+
+// ============================ run ===========================================
+const tests = [n163Banking, n163PrgRam, n163Irq, n163RamPort, n163Sound, n163SaveState, n163Ppu];
+if (typeof global.vrc7Tests === 'function') tests.push(...global.vrc7Tests());
+for (const f of tests) {
+    try { f(); } catch (e) { failures++; console.log(`FAIL ${f.name} threw: ${e.stack}`); }
+}
+console.log(`${checks} checks, ${failures} failures`);
+process.exit(failures ? 1 : 0);

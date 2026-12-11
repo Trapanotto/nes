@@ -57,6 +57,7 @@ class NES {
         this.running = false;
         this.paused = false;
         this.mapperClock = false;
+        this.mapperReadLow = false; // mapper has cpuReadLow() for $4020-$5FFF
         this.region = 'ntsc';       // 'ntsc' | 'pal'
         this.frameRate = 60.0988;   // video frames per second for the current region
     }
@@ -163,6 +164,8 @@ class NES {
             console.warn(`Mapper ${mapperNum} not supported, using NROM fallback`);
         }
         this.mapper = new (MapperClass || Mapper)(this);
+        // NES 2.0 submapper (0 for iNES 1.0); read by mappers that have variants (19, 85)
+        this.mapper.submapper = (flags7 & 0x0C) === 0x08 ? header[8] >> 4 : 0;
 
         this.mapper.load(prgRom, chrRom, mirroring, fourScreen);
         // Cartridge has battery-backed PRG RAM ($6000-$7FFF) that should persist
@@ -174,6 +177,10 @@ class NES {
         this.apu.expLast = 0;
         // Optional PPU A12 hook (MMC3 IRQ counter)
         this.ppu.setA12Hook(typeof this.mapper.a12Rise === 'function' ? this.mapper : null);
+        // Optional mapper nametable memory (N163 CHR-ROM nametables, see PPU.setNametableMemory)
+        this.ppu.setNametableMemory(this.mapper.ntMem || null);
+        // Optional reads of $4020-$5FFF (N163 sound RAM / IRQ counter); others read open bus there
+        this.mapperReadLow = typeof this.mapper.cpuReadLow === 'function';
         const name = opts && opts.name;
         this.setRegion(opts && opts.region && opts.region !== 'auto' ? opts.region : this.detectRegion(header, name));
         this.powerOn();
@@ -285,6 +292,9 @@ class NES {
             } else if (addr === 0x4017) {
                 return (this.cpu.bus & 0xE0) | this.controller2.read();
             }
+        } else if (addr >= 0x4020 && this.mapperReadLow) {
+            const v = this.mapper.cpuReadLow(addr);      // byte, or -1 for open bus
+            if (v >= 0) return v;
         }
         // Write-only / unmapped: open bus (last value on the data bus)
         return this.cpu.bus;

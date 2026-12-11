@@ -502,28 +502,42 @@ function hasBatterySram() {
     return !!(mapper && mapper.battery && mapper.prgRam && mapper.prgRam.length === SRAM_SIZE);
 }
 
+// Battery bytes: PRG RAM, plus the mapper's optional extra battery-backed memory
+// (mapper.batteryExtra, e.g. the N163's 128-byte internal RAM) appended.
+function sramBytes() {
+    const m = nes.mapper, extra = m.batteryExtra;
+    if (!extra) return m.prgRam;
+    const out = new Uint8Array(SRAM_SIZE + extra.length);
+    out.set(m.prgRam); out.set(extra, SRAM_SIZE);
+    return out;
+}
+
 function restoreSram() {
     lastSavedSram = '';
     if (!hasBatterySram()) return;
 
-    const prgRam = nes.mapper.prgRam;
+    const prgRam = nes.mapper.prgRam, extra = nes.mapper.batteryExtra;
     try {
         const stored = localStorage.getItem(sramKey());
         if (stored) {
             const bytes = base64ToBytes(stored);
             if (bytes.length === SRAM_SIZE) prgRam.set(bytes);
+            else if (extra && bytes.length === SRAM_SIZE + extra.length) {
+                prgRam.set(bytes.subarray(0, SRAM_SIZE));
+                extra.set(bytes.subarray(SRAM_SIZE));
+            }
         }
     } catch (err) {
         console.warn('Ignoring unreadable battery save', err);
     }
-    lastSavedSram = bytesToBase64(prgRam);
+    lastSavedSram = bytesToBase64(sramBytes());
 }
 
 // Writes battery RAM only when it changed since the last write
 function saveSram() {
     if (!romHash || !hasBatterySram()) return;
 
-    const encoded = bytesToBase64(nes.mapper.prgRam);
+    const encoded = bytesToBase64(sramBytes());
     if (encoded === lastSavedSram) return;
     try {
         localStorage.setItem(sramKey(), encoded);

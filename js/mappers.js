@@ -1443,8 +1443,277 @@ class Mapper69 extends Mapper {
     }
 }
 
+// ============================================================================
+// BEGIN block: Namco 129/163 (mapper 19) and Konami VRC7 (mapper 85), each with
+// its expansion audio.  Self-contained; uses only Mapper, VrcIrq, IRQ_MAPPER and
+// the optional hooks cpuClock / audioClock / audioOutput (see "Expansion audio
+// interface" above) plus two hooks added for N163:
+//   cpuReadLow(addr)  reads of $4020-$5FFF (NES.cpuRead; -1 = open bus)
+//   ntMem / ntMap / ntReadOnly with mirroring === 5: mapper-defined nametables
+//                     (PPU.setNametableMemory, called by NES.loadROM)
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Mapper 19 - Namco 129/163 (NESdev wiki "INES Mapper 019", "Namco 163 audio").
+//  $4800-$4FFF  sound RAM data port (128 bytes; read/write, see N163 audio)
+//  $5000-$57FF  IRQ counter bits 0-7 (r/w)   $5800-$5FFF bits 8-14 + bit 7 enable
+//               (write; a read returns bit 7 = 0: pin 22 is grounded on all
+//               commercial boards).  Writes to either acknowledge the IRQ.
+//  $8000-$BFFF  1 KB CHR banks for PPU $0000-$1FFF (one register per $800)
+//  $C000-$DFFF  nametable banks for $2000/$2400/$2800/$2C00 (one per $800)
+//  $E000-$E7FF  bits 0-5 8 KB PRG at $8000, bit 6 sound disable
+//  $E800-$EFFF  bits 0-5 8 KB PRG at $A000, bit 6 / bit 7: CHR values $E0-$FF
+//               at $0000-$0FFF / $1000-$1FFF use CIRAM (0) or CHR (1)
+//  $F000-$F7FF  bits 0-5 8 KB PRG at $C000;  $E000-$FFFF fixed to the last bank
+//  $F800-$FFFF  PRG-RAM write protect (writes allowed only when the high nibble
+//               is %0100, bits 0-3 protect $6000/$6800/$7000/$7800) and the
+//               sound RAM address port (bits 0-6 address, bit 7 auto-increment)
+// Bank values $00-$DF always select CHR; nametable values $E0-$FF select CIRAM
+// page (value & 1), pattern values $E0-$FF per $E800.  CHR-ROM nametables are
+// read-only.  IRQ: 15-bit up-counter, +1 per CPU cycle while enabled; on
+// reaching $7FFF the IRQ asserts and the counter stops (writing $7FFF does not
+// assert).  The counter is advanced by the cpuClock hook (after each CPU
+// instruction), so a read of $5000/$5800 sees the count at the start of the
+// instruction, like the other CPU-cycle IRQ mappers here.
+// Battery: the 128-byte internal RAM is exposed as `batteryExtra` (saved after
+// the 8 KB PRG RAM by the front end); 8 KB PRG RAM is always present.
+// ----------------------------------------------------------------------------
+
+// N163 audio.  Channel n (1-8) uses sound RAM $40+8*(n-1) .. +7:
+//  +0 freq bits 0-7, +1 phase 0-7, +2 freq 8-15, +3 phase 8-15, +4 bits 0-1 freq
+//  16-17 / bits 2-7 L (length = 256 - 4*L samples), +5 phase 16-23, +6 wave start
+//  (in 4-bit samples), +7 bits 0-3 volume; $7F bits 4-6 = C: channels 8..8-C on.
+// Samples: 4 bits, low nibble first.  One channel is updated every 15 CPU cycles
+// (8, 7, ... 8-C, 8, ...): phase = (phase + freq) mod (length << 16);
+// out = (sample[((phase >> 16) + start) & $FF] - 8) * volume, held until the
+// channel's next update, so f = CPU * freq / (15 * 65536 * length * channels).
+// Mixing: the wiki's emulator recommendation - sum of the channel outputs divided
+// by the number of enabled channels (no channel-switching whine).  Level: the
+// wiki gives the loudest 1-channel N163 square (samples 0/15, volume 15, i.e.
+// 225 steps peak-to-peak) relative to the loudest APU square per game;
+// submappers 3/4/5 = 11-13 / 16-17 / 18-19.5 dB (midpoints used), 2 = no
+// sound; 0/1 (unspecified) use 12 dB, the quietest documented class (also the
+// least prone to clipping in the front end's 2x output gain).
+const N163_DB_BY_SUBMAPPER = [12.0, 12.0, null, 12.0, 16.5, 18.75];
+const APU_SQUARE_LEVEL = 95.88 / (8128 / 15 + 100);   // loudest APU square in the mixer unit (~0.149)
+
+class Namco163Audio {
+    constructor() {
+        this.ram = new Uint8Array(128);
+        this.out = new Int16Array(8);
+        this.unit = 0;
+        this.reset();
+    }
+
+    // Registers only; the RAM keeps its contents (battery / power-on garbage).
+    reset() {
+        this.addr = 0; this.autoInc = false;
+        this.disabled = false;
+        this.cur = 7;           // channel updated next (7 = channel 8 at $78)
+        this.div = 15;          // CPU cycles until that update
+        this.out.fill(0);
+        this.level = 0;
+    }
+
+    setDb(db) { this.unit = db === null ? 0 : APU_SQUARE_LEVEL * Math.pow(10, db / 20) / 225; }
+
+    setAddr(v) { this.addr = v & 0x7F; this.autoInc = (v & 0x80) !== 0; }
+
+    // Auto-increment stops at $7F (no wrap, per the wiki).
+    read() {
+        const v = this.ram[this.addr];
+        if (this.autoInc && this.addr < 0x7F) this.addr++;
+        return v;
+    }
+
+    write(v) {
+        this.ram[this.addr] = v;
+        if (this.autoInc && this.addr < 0x7F) this.addr++;
+    }
+
+    setDisabled(off) {
+        this.disabled = off;
+        if (off) this.level = 0; else this.mix();
+    }
+
+    mix() {
+        const count = ((this.ram[0x7F] >> 4) & 7) + 1;
+        let sum = 0;
+        for (let c = 8 - count; c < 8; c++) sum += this.out[c];
+        this.level = this.disabled ? 0 : sum * this.unit / count;
+    }
+
+    updateChannel() {
+        const r = this.ram, c = this.cur, b = 0x40 + c * 8;
+        const freq = r[b] | (r[b + 2] << 8) | ((r[b + 4] & 3) << 16);
+        const len = (64 - (r[b + 4] >> 2)) << 2;
+        const phase = ((r[b + 1] | (r[b + 3] << 8) | (r[b + 5] << 16)) + freq) % (len << 16);
+        r[b + 1] = phase & 0xFF; r[b + 3] = (phase >> 8) & 0xFF; r[b + 5] = phase >> 16;
+        const pos = ((phase >> 16) + r[b + 6]) & 0xFF;
+        const s = (r[pos >> 1] >> ((pos & 1) << 2)) & 15;
+        this.out[c] = (s - 8) * (r[b + 7] & 15);
+        const count = ((r[0x7F] >> 4) & 7) + 1;
+        this.cur = c > 8 - count ? c - 1 : 7;
+        this.mix();
+    }
+
+    clock(n) {
+        if (this.disabled) return;
+        let d = this.div - n;
+        while (d <= 0) { this.updateChannel(); d += 15; }
+        this.div = d;
+    }
+
+    save() {
+        return { addr: this.addr, autoInc: this.autoInc, cur: this.cur, div: this.div, out: Array.from(this.out) };
+    }
+
+    load(s) {
+        s = s || {};
+        this.addr = s.addr & 0x7F; this.autoInc = !!s.autoInc;
+        this.cur = s.cur >= 0 && s.cur < 8 ? s.cur | 0 : 7;
+        this.div = s.div >= 1 && s.div <= 15 ? s.div | 0 : 15;
+        for (let i = 0; i < 8; i++) this.out[i] = (s.out && s.out[i]) | 0;
+    }
+}
+
+class Mapper19 extends Mapper {
+    constructor(nes) {
+        super(nes);
+        this.id = 19;
+        this.submapper = 0;
+        this.prgReg = new Uint8Array(3);
+        this.chrReg = new Uint8Array(8);
+        this.ntReg = new Uint8Array(4);
+        this.e800 = 0;
+        this.wp = 0;
+        this.irqCounter = 0; this.irqEnabled = false;
+        this.audio = new Namco163Audio();
+        this.ntMem = null;                    // [CIRAM 4 KB | CHR ROM or CHR RAM], see PPU.setNametableMemory
+        this.ntMap = new Int32Array(4);
+        this.ntReadOnly = 0;
+        this.chrSlotWritable = 0;             // bit n: pattern slot n is CIRAM or CHR RAM
+        this.chrIsRam = false;
+    }
+
+    get batteryExtra() { return this.battery ? this.audio.ram : null; }
+
+    load(prgRom, chrRom, mirroring, fourScreen) {
+        const hasChr = !!(chrRom && chrRom.length > 0);
+        const chrLen = hasChr ? Math.ceil(chrRom.length / 1024) * 1024 : 8192;
+        this.ntMem = new Uint8Array(4096 + chrLen);
+        const view = this.ntMem.subarray(4096);
+        if (hasChr) view.set(chrRom); else this.chrRam = view;
+        this.chrIsRam = !hasChr;
+        const db = N163_DB_BY_SUBMAPPER[this.submapper];
+        this.audio.setDb(db === undefined ? N163_DB_BY_SUBMAPPER[0] : db);
+        super.load(prgRom, hasChr ? view : null, 5, false);
+        this.chrData = this.ntMem;            // chrMap offsets index ntMem (CIRAM can be a pattern table)
+    }
+
+    reset() {
+        this.prgReg.fill(0); this.chrReg.fill(0); this.ntReg.fill(0);
+        this.e800 = 0; this.wp = 0;
+        this.irqCounter = 0; this.irqEnabled = false;
+        if (this.nes && this.nes.cpu) this.nes.cpu.setIRQ(IRQ_MAPPER, false);
+        this.audio.reset();
+        this.mirroring = 5;
+    }
+
+    updateBanks() {
+        for (let i = 0; i < 3; i++) this.setPrg8(i, this.prgReg[i]);
+        this.setPrg8(3, this.prgBanks8 - 1);
+        const n = this.chrBanks1;
+        let w = 0;
+        for (let i = 0; i < 8; i++) {
+            const v = this.chrReg[i];
+            if (v >= 0xE0 && ((this.e800 >> (6 + (i >> 2))) & 1) === 0) { this.chrMap[i] = (v & 1) << 10; w |= 1 << i; }
+            else { this.chrMap[i] = 4096 + ((v % n) << 10); if (this.chrIsRam) w |= 1 << i; }
+        }
+        this.chrSlotWritable = w;
+        let ro = 0;
+        for (let i = 0; i < 4; i++) {
+            const v = this.ntReg[i];
+            if (v >= 0xE0) this.ntMap[i] = (v & 1) << 10;
+            else { this.ntMap[i] = 4096 + ((v % n) << 10); if (!this.chrIsRam) ro |= 1 << i; }
+        }
+        this.ntReadOnly = ro;
+        this.mirroring = 5;
+        if (this.nes && this.nes.ppu) this.nes.ppu.nametablesChanged();
+    }
+
+    ppuWrite(addr, val) {
+        addr &= 0x1FFF;
+        const s = addr >> 10;
+        if ((this.chrSlotWritable >> s) & 1) this.chrData[this.chrMap[s] + (addr & 0x3FF)] = val;
+    }
+
+    cpuReadLow(addr) {
+        if (addr < 0x4800) return -1;
+        if (addr < 0x5000) return this.audio.read();
+        if (addr < 0x5800) return this.irqCounter & 0xFF;
+        return this.irqCounter >> 8;                // bit 7: pin 22 (grounded) -> 0
+    }
+
+    cpuWrite(addr, val) {
+        if (addr >= 0x8000) this.writeRegister(addr, val);
+        else if (addr >= 0x6000) {
+            const wp = this.wp;
+            if ((wp & 0xF0) === 0x40 && ((wp >> ((addr - 0x6000) >> 11)) & 1) === 0) this.prgRam[addr - 0x6000] = val;
+        } else if (addr >= 0x4800) {
+            if (addr < 0x5000) { this.audio.write(val); return; }
+            if (addr < 0x5800) this.irqCounter = (this.irqCounter & 0x7F00) | val;
+            else { this.irqCounter = (this.irqCounter & 0xFF) | ((val & 0x7F) << 8); this.irqEnabled = (val & 0x80) !== 0; }
+            this.nes.cpu.setIRQ(IRQ_MAPPER, false);
+        }
+    }
+
+    writeRegister(addr, val) {
+        if (addr < 0xC000) { this.chrReg[(addr - 0x8000) >> 11] = val; this.updateBanks(); }
+        else if (addr < 0xE000) { this.ntReg[(addr - 0xC000) >> 11] = val; this.updateBanks(); }
+        else if (addr < 0xE800) { this.prgReg[0] = val & 0x3F; this.audio.setDisabled((val & 0x40) !== 0); this.updateBanks(); }
+        else if (addr < 0xF000) { this.prgReg[1] = val & 0x3F; this.e800 = val & 0xC0; this.updateBanks(); }
+        else if (addr < 0xF800) { this.prgReg[2] = val & 0x3F; this.updateBanks(); }
+        else { this.wp = val; this.audio.setAddr(val); }
+    }
+
+    cpuClock(cycles) {
+        if (this.irqEnabled && this.irqCounter < 0x7FFF) {
+            const c = this.irqCounter + cycles;
+            if (c >= 0x7FFF) { this.irqCounter = 0x7FFF; this.nes.cpu.setIRQ(IRQ_MAPPER, true); }
+            else this.irqCounter = c;
+        }
+        this.audio.clock(cycles);
+    }
+
+    audioClock(n) { this.audio.clock(n); }
+    audioOutput() { return this.audio.level; }
+
+    saveRegs() {
+        return { prgReg: Array.from(this.prgReg), chrReg: Array.from(this.chrReg), ntReg: Array.from(this.ntReg),
+            e800: this.e800, wp: this.wp, irqCounter: this.irqCounter, irqEnabled: this.irqEnabled,
+            soundOff: this.audio.disabled, soundRam: Array.from(this.audio.ram), audio: this.audio.save() };
+    }
+
+    loadRegs(r) {
+        for (let i = 0; i < 3; i++) this.prgReg[i] = (r.prgReg && r.prgReg[i]) & 0x3F;
+        for (let i = 0; i < 8; i++) this.chrReg[i] = (r.chrReg && r.chrReg[i]) & 0xFF;
+        for (let i = 0; i < 4; i++) this.ntReg[i] = (r.ntReg && r.ntReg[i]) & 0xFF;
+        this.e800 = r.e800 & 0xC0; this.wp = r.wp & 0xFF;
+        this.irqCounter = r.irqCounter & 0x7FFF; this.irqEnabled = !!r.irqEnabled;
+        if (Array.isArray(r.soundRam) && r.soundRam.length === 128) this.audio.ram.set(r.soundRam);
+        this.audio.load(r.audio);
+        this.audio.disabled = !!r.soundOff;
+        this.audio.mix();
+    }
+}
+
+// END block: Namco 163 / VRC7
+// ============================================================================
+
 Object.assign(MAPPER_CLASSES, {
     10: Mapper10,
+    19: Mapper19,
     21: Mapper21,
     22: Mapper22,
     23: Mapper23,

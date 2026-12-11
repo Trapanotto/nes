@@ -60,6 +60,9 @@ class PPU {
         this.paletteColors = new Uint32Array(32);
         // Nametable base offset (into vram) for each of the 4 logical nametables
         this.ntBase = new Int32Array(4);
+        // --- mapper nametable hook (N163; see setNametableMemory) ---
+        this.ntMem = this.vram;     // array the ntBase offsets index (vram itself unless a mapper supplies one)
+        this.ntReadOnly = 0;        // bit n: logical nametable n ignores writes (CHR-ROM mapped)
 
         // Output
         this.frameBuffer = new Uint32Array(256 * 240);
@@ -87,6 +90,23 @@ class PPU {
     setA12Hook(mapper) {
         this.a12Mapper = mapper;
     }
+
+    // ---- mapper nametable hook (optional; N163 CHR-ROM nametables) ----
+    // mem = null: plain CIRAM (this.vram, 4 KB) - the default for every mapper.
+    // mem = Uint8Array supplied by the mapper (mapper.ntMem): its first 4 KB
+    // become the CIRAM (this.vram is a view of them, so savestates and power-on
+    // clearing are unchanged), the rest is mapper memory (e.g. CHR ROM).  While
+    // mapper.mirroring === 5 the four nametable offsets into mem come from
+    // mapper.ntMap[0..3] (multiples of $400) and mapper.ntReadOnly (bit n set:
+    // writes to nametable n are ignored).  The mapper calls nametablesChanged()
+    // after changing ntMap / ntReadOnly.  Other mirroring values work as usual.
+    setNametableMemory(mem) {
+        this.vram = mem ? mem.subarray(0, 4096) : new Uint8Array(4096);
+        this.ntMem = mem || this.vram;
+        this.nametablesChanged();
+    }
+
+    nametablesChanged() { this.mirrorMode = -1; }
 
     // Power-on state. Palette RAM gets the values of a real console (the
     // table from blargg's power_up_palette test); VRAM and OAM are cleared.
@@ -203,9 +223,17 @@ class PPU {
     // Nametable mirroring
     // ------------------------------------------------------------------
     updateMirroring() {
-        const m = this.nes.mapper ? this.nes.mapper.mirroring : 0;
+        const mapper = this.nes.mapper;
+        const m = mapper ? mapper.mirroring : 0;
         const nt = this.ntBase;
+        this.ntReadOnly = 0;
         switch (m) {
+            case 5: {                                                               // mapper-defined (see setNametableMemory)
+                const map = mapper.ntMap;
+                nt[0] = map[0]; nt[1] = map[1]; nt[2] = map[2]; nt[3] = map[3];
+                this.ntReadOnly = mapper.ntReadOnly | 0;
+                break;
+            }
             case 0: nt[0] = 0; nt[1] = 0; nt[2] = 0x400; nt[3] = 0x400; break;      // horizontal
             case 2: nt[0] = 0; nt[1] = 0; nt[2] = 0; nt[3] = 0; break;              // single lower
             case 3: nt[0] = 0x400; nt[1] = 0x400; nt[2] = 0x400; nt[3] = 0x400; break; // single upper
@@ -471,7 +499,7 @@ class PPU {
         if (addr < 0x2000) {
             return this.nes.mapper.ppuRead(addr);
         } else if (addr < 0x3F00) {
-            return this.vram[this.mirrorAddress(addr)];
+            return this.ntMem[this.mirrorAddress(addr)];
         } else {
             return this.readPalette(addr);
         }
@@ -482,7 +510,8 @@ class PPU {
         if (addr < 0x2000) {
             this.nes.mapper.ppuWrite(addr, val);
         } else if (addr < 0x3F00) {
-            this.vram[this.mirrorAddress(addr)] = val;
+            const o = this.mirrorAddress(addr);
+            if (((this.ntReadOnly >> ((addr >> 10) & 3)) & 1) === 0) this.ntMem[o] = val;
         } else {
             this.writePalette(addr, val);
         }
@@ -726,7 +755,7 @@ class PPU {
         if (c0 === 321 && sl < 240) this.fetchSprites();
         if (mapper.mirroring !== this.mirrorMode) this.updateMirroring();
 
-        const vram = this.vram, nt = this.ntBase, bgLine = this.bgLine;
+        const vram = this.ntMem, nt = this.ntBase, bgLine = this.bgLine;
         const bgTable = (this.ctrl & 0x10) << 8;
         let v = this.v;
         let ntByte = this.ntByte, atByte = this.atByte, tileLo = this.tileLo;
