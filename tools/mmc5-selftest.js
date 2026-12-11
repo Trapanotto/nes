@@ -1,0 +1,436 @@
+'use strict';
+// Synthetic, spec-driven self-test for mapper 5 (MMC5).  Run from the project root:
+//   node tools/mmc5-selftest.js
+// Expectations are written out from the NESdev wiki pages "MMC5" / "MMC5 audio",
+// independently of js/mappers.js:
+//  1) mapper level (js/mappers.js alone, fake NES): PRG modes 0-3 with RAM/ROM
+//     select and write protect, CHR modes 0-3 with the A/B sets, $2007 set
+//     ("last written"), nametable mapping / fill mode, ExRAM modes, multiplier;
+//  2) whole core (js/*.js via tools/lib-load.js, fake ROM with an idle loop):
+//     rendered frames compared pixel by pixel with an independent model
+//     (normal / 8x16 B set / extended attributes / fill / ExRAM nametable /
+//     sprites), scanline IRQ timing and in-frame flag;
+//  3) savestate round trips.
+// Exit code != 0 on failure.
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const { loadJsSource, newNES } = require('./lib-load');
+
+const ctx = vm.createContext({ IRQ_MAPPER: 4, console });
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'js', 'mappers.js'), 'utf8'), ctx, { filename: 'mappers.js' });
+const Mapper5 = vm.runInContext('Mapper5', ctx);
+const REGISTRY = vm.runInContext('MAPPER_CLASSES', ctx);
+
+// ---- helpers ----
+function randBytes(n, seed) {
+    let s = seed >>> 0 || 1;
+    const a = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+        s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0;
+        a[i] = s & 0xFF;
+    }
+    return a;
+}
+let failures = 0, checks = 0;
+function eq(actual, expected, msg) {
+    checks++;
+    if (actual !== expected) {
+        failures++;
+        if (failures < 40) console.log(`FAIL ${msg}: got ${actual}, expected ${expected}`);
+    }
+}
+function ok(cond, msg) { eq(!!cond, true, msg); }
+
+function fakeNes() {
+    return {
+        cpu: { cycles: 0, irqLine: 0, setIRQ(mask, on) { if (on) this.irqLine |= mask; else this.irqLine &= ~mask; } },
+        ppu: { vram: new Uint8Array(4096), ctrl: 0, mask: 0, scanline: 0, cycle: 0, dotClock: 0 },
+        syncPPU() {}
+    };
+}
+const PRG_KB = 256, CHR_KB = 256;
+function make(prgKB = PRG_KB, chrKB = CHR_KB, mirroring = 0) {
+    const nes = fakeNes();
+    const m = new Mapper5(nes);
+    const prg = randBytes(prgKB * 1024, 77 + prgKB);
+    const chr = chrKB ? randBytes(chrKB * 1024, 99 + chrKB) : new Uint8Array(0);
+    m.load(prg, chr, mirroring, false);
+    m.nes = nes;
+    return { m, prg, chr, nes };
+}
+const W = (t, a, v) => t.m.cpuWrite(a, v);
+
+// ============================ PRG ==========================================
+// Expected mapping of the five 8K CPU windows ($6000, $8000, $A000, $C000, $E000)
+// from the wiki table: { ram, bank } (bank in 8K units; RAM banks 0-7 of 64K).
+function expectPrg(mode, r) {          // r[0..4] = $5113..$5117
+    const rom = b => ({ ram: false, bank: b & 0x7F });
+    const sel = (v, b) => ((v & 0x80) ? { ram: false, bank: b & 0x7F } : { ram: true, bank: b & 7 });
+    const w = [{ ram: true, bank: r[0] & 7 }];
+    if (mode === 0) {
+        const base = ((r[4] & 0x7F) >> 2) * 4;
+        for (let i = 0; i < 4; i++) w.push(rom(base + i));
+    } else if (mode === 1) {
+        const a = ((r[2] & 0x7F) >> 1) * 2, c = ((r[4] & 0x7F) >> 1) * 2;
+        w.push(sel(r[2], a), sel(r[2], a + 1), rom(c), rom(c + 1));
+    } else if (mode === 2) {
+        const a = ((r[2] & 0x7F) >> 1) * 2;
+        w.push(sel(r[2], a), sel(r[2], a + 1), sel(r[3], r[3]), rom(r[4]));
+    } else {
+        w.push(sel(r[1], r[1]), sel(r[2], r[2]), sel(r[3], r[3]), rom(r[4]));
+    }
+    return w;
+}
+
+function testPrg() {
+    const t = make();
+    const m = t.m;
+    const n8 = PRG_KB / 8;
+    // power-on: mode 3, $5117 = $FF -> last bank at $E000
+    for (const off of [0, 0x1FFC, 0x1FFF]) eq(m.cpuRead(0xE000 + off), t.prg[(n8 - 1) * 8192 + off], 'power-on $E000 = last bank');
+    // fill the 8 RAM banks with a marker through $6000 ($5113), writes enabled by $5102=2/$5103=1
+    W(t, 0x5102, 2); W(t, 0x5103, 1);
+    for (let b = 0; b < 8; b++) {
+        W(t, 0x5113, b);
+        for (const off of [0, 0x123, 0x1FFF]) W(t, 0x6000 + off, (b * 37 + off) & 0xFF);
+    }
+    const ramVal = (b, off) => (b * 37 + off) & 0xFF;
+    let seed = 5;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) >>> 0; return seed >>> 16; };
+    for (let it = 0; it < 400; it++) {
+        const mode = it & 3;
+        const r = [rnd() & 0xFF, rnd() & 0xFF, rnd() & 0xFF, rnd() & 0xFF, rnd() & 0xFF];
+        W(t, 0x5100, mode);
+        for (let i = 0; i < 5; i++) W(t, 0x5113 + i, r[i]);
+        const exp = expectPrg(mode, r);
+        for (let s = 0; s < 5; s++) {
+            for (const off of [0, 0x123, 0x1FFF]) {
+                const e = exp[s];
+                const want = e.ram ? ramVal(e.bank, off) : t.prg[(e.bank % n8) * 8192 + off];
+                eq(m.cpuRead(0x6000 + s * 0x2000 + off), want, `PRG mode ${mode} regs ${r} window ${s} off ${off}`);
+            }
+        }
+    }
+    // $5117 bit 7 cannot select RAM; $5113 bit 7 ignored (always RAM)
+    W(t, 0x5100, 3); W(t, 0x5117, 0x02); W(t, 0x5113, 0x85);
+    eq(m.cpuRead(0xE000), t.prg[2 * 8192], '$5117 always ROM');
+    eq(m.cpuRead(0x6123), ramVal(5, 0x123), '$5113 always RAM (bit 7 ignored)');
+    // RAM mapped at $8000-$DFFF is writable; ROM is not
+    W(t, 0x5114, 0x03);               // RAM bank 3 at $8000
+    W(t, 0x8123, 0xA5); W(t, 0x5113, 3); eq(m.cpuRead(0x6123), 0xA5, 'write through RAM at $8000');
+    W(t, 0x5114, 0x83); const rv = m.cpuRead(0x8000); W(t, 0x8000, rv ^ 0xFF); eq(m.cpuRead(0x8000), rv, 'ROM not writable');
+    // write protect: both registers must hold the magic values
+    for (const [p1, p2, wr] of [[2, 1, true], [0, 1, false], [2, 0, false], [1, 2, false], [3, 1, false], [6, 5, true]]) {
+        W(t, 0x5102, p1); W(t, 0x5103, p2);
+        const before = m.cpuRead(0x6010);
+        W(t, 0x6010, before ^ 0x5A);
+        eq(m.cpuRead(0x6010), wr ? before ^ 0x5A : before, `write protect $5102=${p1} $5103=${p2}`);
+    }
+    // battery path: prgRam (8K) is RAM bank 0
+    W(t, 0x5102, 2); W(t, 0x5103, 1); W(t, 0x5113, 0); W(t, 0x6777, 0x3C);
+    eq(m.prgRam.length, 8192, 'prgRam is 8K'); eq(m.prgRam[0x777], 0x3C, 'prgRam = RAM bank 0');
+    W(t, 0x5113, 4); W(t, 0x6777, 0x11); eq(m.prgRam[0x777], 0x3C, 'other RAM banks outside prgRam');
+}
+
+// ============================ CHR ==========================================
+// 1K CHR bank of PPU slot s (0-7) for set 'A' / 'B', from the wiki register table.
+// regs[i] = { v: byte written to $5120+i, hi: $5130 at that time }
+function expectChr(mode, regs, set, s) {
+    const val = (i, bits) => {
+        const r = regs[i];
+        if (bits === 7) return r.v & 0x7F;                        // 8K: D6-D0
+        if (bits === 8) return r.v;                               // 4K: D7-D0
+        if (bits === 9) return ((r.hi & 1) << 8) | r.v;           // 2K: $5130.0, D7-D0
+        return ((r.hi & 3) << 8) | r.v;                           // 1K: $5130.1-0, D7-D0
+    };
+    if (set === 'A') {
+        if (mode === 0) return val(7, 7) * 8 + s;
+        if (mode === 1) return val(s < 4 ? 3 : 7, 8) * 4 + (s & 3);
+        if (mode === 2) return val([1, 1, 3, 3, 5, 5, 7, 7][s], 9) * 2 + (s & 1);
+        return val(s, 10);
+    }
+    if (mode === 0) return val(11, 7) * 8 + s;
+    if (mode === 1) return val(11, 8) * 4 + (s & 3);
+    if (mode === 2) return val([9, 9, 11, 11, 9, 9, 11, 11][s], 9) * 2 + (s & 1);
+    return val(8 + (s & 3), 10);
+}
+
+function testChr() {
+    for (const chrKB of [256, 1024]) {
+        const t = make(PRG_KB, chrKB);
+        const m = t.m, ppu = t.nes.ppu;
+        const n1 = chrKB;
+        const byte = (bank, off) => t.chr[(bank % n1) * 1024 + off];
+        let seed = 9 + chrKB;
+        const rnd = () => { seed = (seed * 1103515245 + 12345) >>> 0; return seed >>> 16; };
+        for (let it = 0; it < 300; it++) {
+            const mode = it & 3;
+            W(t, 0x5101, mode);
+            const regs = [];
+            const order = Array.from({ length: 12 }, (_, i) => i);
+            if (it & 4) order.reverse();          // last written: B (0..11) or A (reversed)
+            for (const i of order) {
+                const hi = rnd() & 3, v = rnd() & 0xFF;
+                W(t, 0x5130, hi); W(t, 0x5120 + i, v);
+                regs[i] = { v, hi };
+            }
+            W(t, 0x5130, rnd() & 3);                 // later $5130 changes do not alter stored values
+            const lastSet = (it & 4) ? 'A' : 'B';
+            for (let s = 0; s < 8; s++) {
+                for (const off of [0, 0x155, 0x3FF]) {
+                    const a = s * 0x400 + off;
+                    const eA = byte(expectChr(mode, regs, 'A', s), off);
+                    const eB = byte(expectChr(mode, regs, 'B', s), off);
+                    eq(m.sprRead(a), eA, `CHR${chrKB} mode ${mode} sprite slot ${s}`);
+                    ppu.ctrl = 0x00;    // 8x8 sprites: set A for the background too
+                    m.tileMode = 0; eq(m.bgRead(a), eA, `CHR${chrKB} mode ${mode} bg 8x8 slot ${s}`);
+                    ppu.ctrl = 0x20;    // 8x16 sprites: set B for the background
+                    eq(m.bgRead(a), eB, `CHR${chrKB} mode ${mode} bg 8x16 slot ${s}`);
+                    eq(m.ppuRead(a), lastSet === 'A' ? eA : eB, `CHR${chrKB} mode ${mode} $2007 (last ${lastSet}) slot ${s}`);
+                }
+            }
+        }
+    }
+}
+
+// ============================ nametables / ExRAM ==========================
+function testNametables() {
+    const t = make();
+    const m = t.m, vram = t.nes.ppu.vram;
+    // header mirroring until $5105 is written
+    eq(make(PRG_KB, CHR_KB, 1).m.ntMap, 0x44, 'vertical header -> $44');
+    eq(make(PRG_KB, CHR_KB, 0).m.ntMap, 0x50, 'horizontal header -> $50');
+    W(t, 0x5104, 0);                                 // ExRAM as nametable
+    W(t, 0x5106, 0x77); W(t, 0x5107, 0x02);
+    W(t, 0x5105, 0xE4);                              // NT0=CIRAM0, NT1=CIRAM1, NT2=ExRAM, NT3=fill
+    m.ntWrite(0x2005, 0x11); m.ntWrite(0x2405, 0x22); m.ntWrite(0x2805, 0x33); m.ntWrite(0x2C05, 0x44);
+    eq(vram[0x005], 0x11, 'NT0 -> CIRAM 0'); eq(vram[0x405], 0x22, 'NT1 -> CIRAM 1');
+    eq(m.exram[5], 0x33, 'NT2 -> ExRAM'); eq(m.ntRead(0x2C05), 0x77, 'NT3 fill tile (write ignored)');
+    eq(m.ntRead(0x2FC0), 0xAA, 'fill attribute byte = colour in all 4 fields');
+    eq(m.ntRead(0x3405), 0x22, '$3000 mirror');
+    W(t, 0x5105, 0x1B);                              // NT0=fill NT1=ExRAM NT2=CIRAM1 NT3=CIRAM0
+    eq(m.ntRead(0x2005), 0x77, 'NT0 fill'); eq(m.ntRead(0x2405), 0x33, 'NT1 ExRAM');
+    eq(m.ntRead(0x2805), 0x22, 'NT2 CIRAM1'); eq(m.ntRead(0x2C05), 0x11, 'NT3 CIRAM0');
+    // ExRAM modes: CPU access and use as nametable
+    W(t, 0x5104, 2);
+    W(t, 0x5C05, 0x99); eq(m.readLow(0x5C05), 0x99, 'mode 2 CPU read/write');
+    eq(m.ntRead(0x2405), 0, 'mode 2: ExRAM nametable reads 0');
+    m.ntWrite(0x2406, 0x55); eq(m.exram[6], 0, 'mode 2: PPU writes ignored');
+    W(t, 0x5104, 3);
+    W(t, 0x5C05, 0x12); eq(m.readLow(0x5C05), 0x99, 'mode 3 read-only');
+    eq(m.ntRead(0x2405), 0, 'mode 3: nametable reads 0');
+    for (const mode of [0, 1]) {
+        W(t, 0x5104, mode);
+        eq(m.readLow(0x5C05), -1, `mode ${mode}: CPU reads open bus`);
+        eq(m.ntRead(0x2405), 0x99, `mode ${mode}: ExRAM usable as nametable`);
+    }
+    // multiplier
+    for (const [a, b] of [[0, 0], [255, 255], [17, 3], [200, 129], [1, 254]]) {
+        W(t, 0x5205, a); W(t, 0x5206, b);
+        eq(m.readLow(0x5205), (a * b) & 0xFF, `mul ${a}*${b} lo`);
+        eq(m.readLow(0x5206), (a * b) >> 8, `mul ${a}*${b} hi`);
+    }
+    eq(REGISTRY[5], Mapper5, 'registry entry 5');
+}
+
+// ============================ whole core: rendering ========================
+// Fake iNES image: mapper 5, PRG with an idle loop at $E000 (JMP $E000) and all
+// vectors at $E000 / RTI, random CHR.
+function buildRom(prgKB, chrKB) {
+    const h = new Uint8Array(16);
+    h.set([0x4E, 0x45, 0x53, 0x1A, prgKB / 16, chrKB / 8, 0x50, 0x00]);
+    const prg = randBytes(prgKB * 1024, 4242);
+    const last = prg.length - 8192;
+    prg.set([0x4C, 0x00, 0xE0, 0x40], last);                     // $E000 JMP $E000, $E003 RTI
+    prg.set([0x03, 0xE0, 0x00, 0xE0, 0x03, 0xE0], prg.length - 6);  // NMI $E003, RESET $E000, IRQ $E003
+    const chr = randBytes(chrKB * 1024, 31337);
+    const out = new Uint8Array(16 + prg.length + chr.length);
+    out.set(h); out.set(prg, 16); out.set(chr, 16 + prg.length);
+    return { buf: out.buffer, chr };
+}
+const CODE = loadJsSource();
+const BG_PAL = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x10, 0x11, 0x12];
+const SP_PAL = [0x00, 0x13, 0x14, 0x15, 0x00, 0x16, 0x17, 0x18, 0x00, 0x19, 0x1A, 0x1B, 0x00, 0x1C, 0x20, 0x21];
+
+function boot() {
+    const rom = buildRom(64, 256);
+    const nes = newNES(CODE);
+    nes.loadROM(rom.buf, { name: 'mmc5-selftest.nes' });
+    nes.stepFrame(); nes.stepFrame();
+    return { nes, chr: rom.chr };
+}
+// CPU-side register writes (between frames, PPU in vblank)
+function wr(nes, a, v) { nes.cpuWrite(a, v); }
+function ppuAddr(nes, a) { wr(nes, 0x2006, a >> 8); wr(nes, 0x2006, a & 0xFF); }
+function setPalettes(nes) {
+    ppuAddr(nes, 0x3F00);
+    for (const c of BG_PAL) wr(nes, 0x2007, c);
+    for (const c of SP_PAL) wr(nes, 0x2007, c);
+}
+// Render a frame with scroll 0 and return the frame buffer copy
+function renderFrame(nes, ctrl, mask) {
+    wr(nes, 0x2000, ctrl);
+    wr(nes, 0x2005, 0); wr(nes, 0x2005, 0);
+    wr(nes, 0x2001, mask);
+    nes.stepFrame();             // first frame with rendering may start mid-way
+    wr(nes, 0x2000, ctrl); wr(nes, 0x2005, 0); wr(nes, 0x2005, 0);
+    nes.stepFrame();
+    const fb = Uint32Array.from(nes.ppu.frameBuffer);
+    wr(nes, 0x2001, 0);
+    return fb;
+}
+
+// Independent model of the background pixel (x, y) with scroll 0, from the wiki rules.
+// st: { ntMap, fillTile, fillAttr, exMode, ciram, exram, chrMode, regs, ctrl, chrHi }
+function modelBgIndex(st, chr, x, y) {
+    const n1 = chr.length >> 10;
+    const col = x >> 3, row = y >> 3, nt = 0;           // scroll 0: nametable 0 only
+    const src = st.ntMap & 3;
+    const ntOff = row * 32 + col, atOff = 0x3C0 + (row >> 2) * 8 + (col >> 2);
+    let tile, attr;
+    if (src === 3) { tile = st.fillTile; attr = st.fillAttr * 0x55; }
+    else if (src === 2) { tile = st.exMode <= 1 ? st.exram[ntOff] : 0; attr = st.exMode <= 1 ? st.exram[atOff] : 0; }
+    else { tile = st.ciram[src * 0x400 + ntOff]; attr = st.ciram[src * 0x400 + atOff]; }
+    let pal = (attr >> (((row & 2) << 1) | (col & 2))) & 3;
+    const table = (st.ctrl & 0x10) ? 0x1000 : 0;
+    const pa = table + tile * 16 + (y & 7);
+    let lo, hi;
+    if (st.exMode === 1) {
+        const e = st.exram[ntOff];
+        pal = e >> 6;
+        const bank4 = ((st.chrHi & 3) << 6) | (e & 0x3F);
+        const base = ((bank4 * 4) % n1) * 1024;
+        lo = chr[base + (pa & 0xFFF)]; hi = chr[base + ((pa + 8) & 0xFFF)];
+    } else {
+        const set = (st.ctrl & 0x20) ? 'B' : 'A';
+        const rd = a => chr[(expectChr(st.chrMode, st.regs, set, a >> 10) % n1) * 1024 + (a & 0x3FF)];
+        lo = rd(pa); hi = rd(pa + 8);
+    }
+    const b = 7 - (x & 7);
+    const p = ((lo >> b) & 1) | (((hi >> b) & 1) << 1);
+    return p ? pal * 4 + p : 0;
+}
+
+function compareFrame(nes, fb, model, msg, rows = 240) {
+    const pc = nes.ppu.paletteColors;
+    let bad = 0, first = '';
+    for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < 256; x++) {
+            const want = pc[model(x, y)];
+            if (fb[y * 256 + x] !== want) { if (!bad) first = `(${x},${y})`; bad++; }
+        }
+    }
+    eq(bad, 0, `${msg}: mismatching pixels (first ${first})`);
+}
+
+function testRender() {
+    const { nes, chr } = boot();
+    const m = nes.mapper;
+    ok(m.constructor.name === 'Mapper5', 'loadROM picks Mapper5');
+    setPalettes(nes);
+    // CIRAM 0 random tiles + attributes, ExRAM random
+    const rnd = randBytes(4096, 555);
+    ppuAddr(nes, 0x2000);
+    wr(nes, 0x5105, 0x00);
+    for (let i = 0; i < 0x400; i++) wr(nes, 0x2007, rnd[i]);
+    wr(nes, 0x5104, 2);
+    for (let i = 0; i < 0x400; i++) wr(nes, 0x5C00 + i, rnd[0x800 + i]);
+    const regs = [];
+    const setRegs = (mode, seed) => {
+        const r = randBytes(24, seed);
+        wr(nes, 0x5101, mode);
+        for (let i = 0; i < 12; i++) { wr(nes, 0x5130, r[12 + i] & 3); wr(nes, 0x5120 + i, r[i]); regs[i] = { v: r[i], hi: r[12 + i] & 3 }; }
+    };
+    const st = () => ({ ntMap: m.ntMap, fillTile: m.fillTile, fillAttr: m.fillAttr, exMode: m.exMode,
+        ciram: nes.ppu.vram, exram: m.exram, chrMode: m.chrMode, regs, ctrl: nes.ppu.ctrl, chrHi: m.chrHi });
+    for (const mode of [0, 1, 2, 3]) {
+        for (const ctrl of [0x00, 0x10, 0x20, 0x30]) {
+            setRegs(mode, 100 + mode * 7 + ctrl);
+            wr(nes, 0x5104, 0);
+            const fb = renderFrame(nes, ctrl, 0x0A);       // BG only, no left clip
+            const s = st();
+            compareFrame(nes, fb, (x, y) => modelBgIndex(s, chr, x, y), `BG chr mode ${mode} ctrl ${ctrl.toString(16)}`);
+        }
+    }
+    // extended attributes, with different $5130 values
+    for (const hi of [0, 1, 3]) {
+        setRegs(3, 900 + hi);
+        wr(nes, 0x5130, hi);
+        wr(nes, 0x5104, 1);
+        const fb = renderFrame(nes, 0x10, 0x0A);
+        const s = st();
+        compareFrame(nes, fb, (x, y) => modelBgIndex(s, chr, x, y), `ext attribute $5130=${hi}`);
+    }
+    // ExRAM as nametable 0, and fill mode
+    wr(nes, 0x5104, 0); wr(nes, 0x5105, 0x02);
+    let fb = renderFrame(nes, 0x00, 0x0A); let s = st();
+    compareFrame(nes, fb, (x, y) => modelBgIndex(s, chr, x, y), 'ExRAM nametable');
+    wr(nes, 0x5105, 0x03); wr(nes, 0x5106, 0xC3); wr(nes, 0x5107, 0x02);
+    fb = renderFrame(nes, 0x20, 0x0A); s = st();
+    compareFrame(nes, fb, (x, y) => modelBgIndex(s, chr, x, y), 'fill mode');
+
+    // sprites: set A, 8x8 and 8x16 (BG off, sprites only)
+    wr(nes, 0x5105, 0x00);
+    for (const ctrl of [0x00, 0x08, 0x20]) {
+        setRegs(3, 700 + ctrl);
+        const oam = [];
+        // 4 sprites in a row: y, tile, attr, x
+        for (let k = 0; k < 4; k++) oam.push(40 - 1, (0x31 + k * 0x42) & 0xFF, k, 60 + k * 30);
+        wr(nes, 0x2003, 0);
+        for (let i = 0; i < 256; i++) wr(nes, 0x2004, i < 16 ? oam[i] : 0xF8);
+        fb = renderFrame(nes, ctrl, 0x14);
+        const tall = (ctrl & 0x20) !== 0;
+        const n1 = chr.length >> 10;
+        const model = (x, y) => {
+            for (let k = 0; k < 4; k++) {
+                const sx = oam[k * 4 + 3], sy = oam[k * 4] + 1, tile = oam[k * 4 + 1];
+                const h = tall ? 16 : 8;
+                if (x < sx || x >= sx + 8 || y < sy || y >= sy + h) continue;
+                const r = y - sy;
+                let pa;
+                if (tall) pa = ((tile & 1) << 12) + ((tile & 0xFE) + (r >> 3)) * 16 + (r & 7);
+                else pa = ((ctrl & 0x08) << 9) + tile * 16 + r;
+                const rd = a => chr[(expectChr(3, regs, 'A', a >> 10) % n1) * 1024 + (a & 0x3FF)];
+                const b = 7 - (x - sx);
+                const p = ((rd(pa) >> b) & 1) | (((rd(pa + 8) >> b) & 1) << 1);
+                if (p) return 16 + k * 4 + p;
+            }
+            return 0;
+        };
+        compareFrame(nes, fb, model, `sprites ctrl ${ctrl.toString(16)}`);
+    }
+}
+
+// ============================ savestates ===================================
+function testSavestate() {
+    const t = make();
+    const m = t.m;
+    W(t, 0x5102, 2); W(t, 0x5103, 1);
+    W(t, 0x5100, 2); W(t, 0x5101, 2);
+    for (let i = 0; i < 5; i++) W(t, 0x5113 + i, 0x31 * i + 0x45);
+    for (let i = 0; i < 12; i++) { W(t, 0x5130, i & 3); W(t, 0x5120 + i, i * 21); }
+    W(t, 0x5104, 2); W(t, 0x5C10, 0xAB); W(t, 0x5105, 0x9C); W(t, 0x5106, 0x12); W(t, 0x5107, 3);
+    W(t, 0x5113, 6); W(t, 0x6100, 0xCD);
+    W(t, 0x5205, 12); W(t, 0x5206, 34);
+    const s = JSON.parse(JSON.stringify(m.saveState()));
+    const u = make();
+    ok(u.m.loadState(s), 'MMC5 state accepted');
+    for (let a = 0x6000; a < 0x10000; a += 0x0FF1) eq(u.m.cpuRead(a), m.cpuRead(a), `state PRG read ${a.toString(16)}`);
+    for (let a = 0; a < 0x2000; a += 0x101) {
+        eq(u.m.sprRead(a), m.sprRead(a), `state CHR A ${a}`);
+        eq(u.m.ppuRead(a), m.ppuRead(a), `state CHR $2007 ${a}`);
+    }
+    eq(u.m.readLow(0x5C10), 0xAB, 'state ExRAM'); eq(u.m.readLow(0x5205), (12 * 34) & 0xFF, 'state multiplier');
+    eq(u.m.ntMap, 0x9C, 'state $5105'); eq(u.m.fillTile, 0x12, 'state fill tile');
+    const foreign = JSON.parse(JSON.stringify(s)); foreign.mapper = 4;
+    ok(!make().m.loadState(foreign), 'foreign state rejected');
+}
+
+for (const f of [testPrg, testChr, testNametables, testRender, testSavestate]) {
+    const before = failures;
+    try { f(); } catch (e) { failures++; console.log(`EXCEPTION in ${f.name}: ${e.stack}`); }
+    console.log(`${failures === before ? 'ok  ' : 'FAIL'} ${f.name}`);
+}
+console.log(`${checks} checks, ${failures} failures`);
+process.exit(failures ? 1 : 0);

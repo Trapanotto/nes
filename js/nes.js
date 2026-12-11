@@ -57,6 +57,7 @@ class NES {
         this.running = false;
         this.paused = false;
         this.mapperClock = false;
+        this.mapperReadLow = false;
         this.region = 'ntsc';       // 'ntsc' | 'pal'
         this.frameRate = 60.0988;   // video frames per second for the current region
     }
@@ -174,6 +175,10 @@ class NES {
         this.apu.expLast = 0;
         // Optional PPU A12 hook (MMC3 IRQ counter)
         this.ppu.setA12Hook(typeof this.mapper.a12Rise === 'function' ? this.mapper : null);
+        // Optional PPU fetch hooks (MMC5: nametables, ExRAM, CHR sets, scanline IRQ)
+        this.ppu.setExtHook(typeof this.mapper.ntFetch === 'function' ? this.mapper : null);
+        // Optional readable registers in $4020-$5FFF (MMC5): readLow(addr) returns the value or -1 (open bus)
+        this.mapperReadLow = typeof this.mapper.readLow === 'function';
         const name = opts && opts.name;
         this.setRegion(opts && opts.region && opts.region !== 'auto' ? opts.region : this.detectRegion(header, name));
         this.powerOn();
@@ -285,6 +290,9 @@ class NES {
             } else if (addr === 0x4017) {
                 return (this.cpu.bus & 0xE0) | this.controller2.read();
             }
+        } else if (addr >= 0x4020 && this.mapperReadLow) {
+            const v = this.mapper.readLow(addr);
+            if (v >= 0) return v;
         }
         // Write-only / unmapped: open bus (last value on the data bus)
         return this.cpu.bus;
