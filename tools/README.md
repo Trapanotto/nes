@@ -15,6 +15,9 @@ Each ROM runs 600 frames with scripted input (Start at frames 120-125, 240-245, 
   (`abgr` = 0xFFBBGGRR words, the current format — pass `--fb-format abgr`; `rgb` = 0xFFRRGGBB, only for the original.)
 - Run against an HTML file with an inline script (e.g. the original):
   `node tools/headless.js --src html backup/index.original.html --check tools/golden-original.json`
+- FDS images: `--fds-bios <file>` (env `NES_FDS_BIOS`, 8 KB, not in the repo). Without it `.fds` files in the ROM
+  directory are skipped. Dump example:
+  `node tools/headless.js --rom-dir <dir> --fds-bios <bios> --dump-frame N --out <dir> --fb-format abgr`
 - Extras: `--frames N` (default 600), `--rom <substring>` to filter ROMs.
 
 The ROM file name is passed to `loadROM` (region auto-detection as in the front end): `DuckTales (Europe).nes` runs as
@@ -24,18 +27,49 @@ PAL (NES 2.0 header byte 12), the other four as NTSC; the benchmark's DuckTales 
 changes (bug fixes) require re-recording.
 
 Other tools: `node tools/mapper-selftest.js` (mapper spec + differential test against `mappers.orig.js`),
-`node tools/ui-selftest.js` (front-end logic with a fake core), `node tools/audio-dump.js --rom <file.nes> --out x.wav`.
+`node tools/ui-selftest.js` (front-end logic with a fake core), `node tools/audio-dump.js --rom <file.nes> --out x.wav`,
+`node tools/expaudio-selftest.js` (VRC6 / Sunsoft 5B audio end to end), `node tools/mmc5-selftest.js` (MMC5 banks,
+rendering, IRQ, audio), `node tools/n163-vrc7-selftest.js` (N163 / VRC7 spec tests), `node tools/fds-selftest.js`
+(FDS registers, timer IRQ, disk format, audio; `--fds-bios <file>` adds an end-to-end boot with a real BIOS).
 
 ## Mapper self-test coverage for the added mappers (10, 21-26, 69)
 `node tools/mapper-selftest.js` also contains synthetic, spec-driven tests (fake ROMs with random bytes, expectations
 written out independently of the implementation) for MMC4 (10), VRC2/VRC4 (21/22/23/25, every address-line variant),
 VRC6 (24/26) and Sunsoft FME-7 (69): PRG/CHR mapping per register and mode (incl. VRC6 CHR modes 1-3), mirroring, PRG RAM, non-power-of-two bank
 counts, IRQ timing in exact CPU cycles (VRC cycle mode `256-latch`, scanline mode `ceil(341*(256-latch)/3)`, FME-7 `N+1`),
-acknowledge/enable semantics, VRC6 audio (pulse duty/period/digitized/halt/frequency scale, sawtooth sequence, linear mix), Sunsoft 5B audio (tone period/toggle, mixer enables, 3 dB volume table, noise LFSR), expansion-audio savestates (also loading states without audio), and savestate round trips / foreign-state rejection.
+acknowledge/enable semantics, VRC6 audio (pulse duty/period/digitized/halt/frequency scale, sawtooth sequence, linear mix), Sunsoft 5B audio (tone period/toggle, mixer enables, noise LFSR, envelope shapes, 5-bit 1.5 dB volume table with the 4-bit fixed volume V as level 2V+1), expansion-audio savestates (also loading states without audio), and savestate round trips / foreign-state rejection.
 Mapper 22 can additionally be checked with the public test ROM (not in the repo):
 `node tools/headless.js --rom-dir <test-roms/suite/m22chrbankingtest> --dump-frame 200 --out <dir> --fb-format abgr`
 shows the CHR bank number currently mapped at $0400 (frame 200 -> 012, frame 600 -> 037, i.e. the VRC2a `>> 1`).
-Known gaps: Sunsoft 5B envelope generator, VRC6 CHR-ROM nametables ($B003 bit 5) and mode-dependent VRC6 mirroring, VRC2 1-bit $6000 latch (plain RAM instead), MMC5. Expansion audio (VRC6, Sunsoft 5B tone + noise) uses the optional mapper hooks `audioClock(cpuCycles)` / `audioOutput()`, mixed in `APU.step()`.
+Audio notes: VRC6 pulse duty counts down 15..0 and the saw divider is free-running. Sunsoft 5B, MMC5, Namco 163, VRC7 and FDS audio use the optional mapper hooks described below; the APU mixes `audioOutput()` of the mapper (`apu.expAudio`).
+
+Known gaps:
+- VRC6: CHR-ROM nametables ($B003 bit 5) and mode-dependent mirroring; VRC2: 1-bit $6000 latch (plain RAM instead).
+- MMC5: PCM read mode ($5010 bit 0); MMC5A extras ($5207-$520A, $5800); CHR bank bits are not reshuffled on a later mode change (registers are interpreted in the current mode).
+- N163: default mixing level 12 dB (submappers 0/1); channels are averaged, not time-multiplexed.
+- VRC7: operator core is approximate (envelope timing not the chip's counter pattern, not cycle exact); no rhythm or test registers.
+- FDS: no DRAM refresh watchdog IRQ ($4030 bit 1); simplified drive motor model; no 4x envelope speed ($4083 bit 7).
+
+## Optional mapper hooks
+
+The core probes the mapper object for these members (`nes.js` `loadROM`, `ppu.js`). A mapper implements only what it needs.
+
+- `cpuClock(cycles)`: after every CPU instruction, with the cycles it took (IRQ counters, expansion audio).
+- `audioClock(cycles)` / `audioOutput()`: expansion audio. `apu.expAudio` is the mapper; `audioOutput()` (0..1, one APU pulse at volume 15 ~ 0.149) is mixed as its own band-limited step.
+- `a12Rise()`: MMC3-style IRQ, once per filtered rising PPU A12 edge (`PPU.setA12Hook`).
+- `setExtHook` (`PPU.setExtHook`, MMC5-style): `ntFetch(v, slot, line)`, `atFetch(v)`, `bgRead(addr)`, `sprRead(addr)`, `ntRead(addr)` / `ntWrite(addr, val)` for $2007 nametable access, `ppuScanline(sl)` (dot 4 of rendered lines 0-239), and `lineIrq` (true while the CPU is synced at every dot 4).
+- `readLow(addr)`: reads of $4020-$5FFF; returns the value or -1 for open bus.
+- `ioRead(addr)`: reads of $4018-$5FFF (FDS registers).
+- `ntMem` / `ntMap` / `ntReadOnly` with mirroring 5 (`PPU.setNametableMemory`): mapper-defined nametables. `ntMap[0..3]` (multiples of $400) selects the memory per nametable; bit n of `ntReadOnly` makes nametable n ignore writes (N163 CHR-ROM nametables).
+- `batteryExtra`: extra battery RAM, saved after the 8 KB PRG RAM (N163 internal 128-byte RAM).
+
+## Coverage of the new self-tests
+
+- `expaudio-selftest.js`: tiny iNES images whose code sets VRC6 / Sunsoft 5B to a known period; checks the fundamental frequency against the NESdev formula (1 %), the amplitude against an APU pulse, and that a savestate load with non-zero expansion level keeps `apu.expLast` in sync.
+- `mmc5-selftest.js`: mapper level (PRG/CHR modes, RAM protect, nametables, fill, ExRAM, multiplier); whole core with a fake ROM, frames compared pixel by pixel with an independent model (8x16 sets, extended attributes, fill, ExRAM nametable, sprites) plus scanline IRQ timing; audio (pulses, $5015, PCM write mode and IRQ); savestate round trips.
+- `n163-vrc7-selftest.js`: Namco 163 (19) and VRC7 (85) on fake ROMs with random bytes; expectations are written from the NESdev wiki rules, not taken from the implementation.
+- `fds-selftest.js`: MapperFDS with a fake 8 KB BIOS of our own bytes (no real BIOS needed); register behaviour, timer IRQ, `.fds` side to drive byte stream and back, disk writes, audio. `--fds-bios <file>` (or `NES_FDS_BIOS`) adds an end-to-end boot with the real BIOS; without it only that test is skipped.
+
 ## Test-ROM runner (`tools/testroms.js`)
 
 Runs the public NES test-ROM collection against the core in `js/` (loaded via `tools/lib-load.js`, same as `headless.js`)
@@ -50,7 +84,7 @@ and reports PASS / FAIL / ERROR / TIMEOUT / UNKNOWN per ROM, grouped into cpu / 
     node tools/testroms.js --compare tools/testroms-baseline.json   # exit 1 only if a baseline PASS now fails/errors
 
 Suite location: `--suite-dir <dir>`, env `NES_TEST_ROMS`, default `<project>/test-roms/suite` (missing -> hint + exit 2).
-Other options: `--manifest`, `--baseline <file>`, `--strict` (exit 1 if anything is not PASS), `--frames <n>` (override all
+Other options: `--manifest`, `--baseline <file>`, `--strict` (exit 1 unless every ROM is PASS, XFAIL or SKIP), `--fds-bios <file>` (env `NES_FDS_BIOS`; FDS images without it are reported as SKIP), `--frames <n>` (override all
 frame limits), `--shots <dir>` (PNG of the last frame of every UNKNOWN/TIMEOUT ROM),
 `--core-root <dir>` (load `<dir>/js`, e.g. a deliberately broken copy to check that the runner notices).
 `--update-baseline` together with `--filter`/`--group` only updates the selected ROMs.
@@ -69,15 +103,36 @@ Result detection (`method` in `tools/testroms.json`):
   stored in `codeTables`). The verdict must stay on screen unchanged for 20 frames. `crcs` entries (dmc_dma_during_read4) accept
   any of the CRCs given in the ROM source header. `info` entries are informational (UNKNOWN).
 - `visual` - nothing decodable: fixed number of frames, UNKNOWN with the framebuffer hash. A manifest `known` table can map a
-  hash that was checked by eye to a verdict (only used for `ppu_read_buffer`, whose font is DTE-compressed and not ASCII).
+  hash that was checked by eye to a verdict (used for `ppu_read_buffer`, whose font is DTE-compressed and not ASCII, and for
+  the `mmc5test_v2` button states and `exram/mmc5exram`). Entries without a `known` hit stay UNKNOWN.
 
-ROMs are loaded with `nes.loadROM(buffer, {region: entry.region || 'auto', name: <file name>})`, so the manifest's
+Manifest features on top of these:
+
+- `lineVerdict: {re, pass, count}` (screen): one line per sub-test with a mark (fdsirqtests: `O` / `X`). The first capture group
+  must equal `pass` on every matching line, and at least `count` lines must be on screen; failing lines are listed in the message.
+- `count: {pattern, min, max}` (screen): the ROM prints a number; the first capture group must lie in range (`max` optional).
+  read_joy3 `count_errors*` use `min: 1`: zero conflicts would mean DMC DMA does not corrupt $4016 reads on this core.
+- `mapperRev` (any method): passed to `loadROM` as `{mapperRev}`; see the MMC3 revisions below.
+- `buttons` (any method) and `buttonsFrom: <frame>` (visual): buttons are held from the start, or only from the given frame on.
+
+MMC3 revisions: `Mapper4.rev` is `'mmc3b'` (default, Sharp MMC3B/C, "new" IRQ: fires whenever the counter is 0), `'mmc3a'`
+(NEC / Sharp MMC3A, "old" IRQ: fires only if the counter was non-zero or was reloaded via $C001) or `'mmc6'` (old IRQ plus the
+MMC6's 1 KB PRG RAM at $7000-$7FFF). It is chosen by the NES 2.0 submapper (1 = MMC6, 4 = MMC3A; other values = MMC3B) and
+overridden by `loadROM(.., {mapperRev})` or the manifest's `mapperRev` (`'mmc3b'|'mmc3a'|'mmc6'`). Mapper 206 always stays `mmc3b`.
+The MMC3 test ROMs `6-MMC6`, `6-MMC3_alt` and `5.MMC3_rev_A` run with `mapperRev: "mmc3a"`; the revision-exclusive pairs (5/6) are both in the manifest.
+
+ROMs are loaded with `nes.loadROM(buffer, {region: entry.region || 'auto', name: <file name>, mapperRev: entry.mapperRev})`, so the manifest's
 `"region": "pal"` forces PAL and everything else is auto-detected (NES 2.0 byte 12, iNES byte 9, then name tags such as
 `(E)`/`(Europe)`/`PAL`). The core's PAL timing covers PPU/CPU (312 lines, 16/5 dots per cycle) and APU (`apu.setRegion('pal')`:
 frame-sequencer steps, noise/DMC period tables, 1662607 Hz resampling clock); all `pal_apu_tests` pass. A manifest entry with `"expectedFail": "<reason>"` reports a FAIL as
-`XFAIL` (and a PASS as `XPASS`); used for the MMC3 revisions the core does not emulate (`6-MMC6`, `6-MMC3_alt`,
-`5.MMC3_rev_A`; the core is a Sharp MMC3 with A12-driven IRQ). `--strict` accepts PASS and XFAIL. Skipped on purpose (see `skipped` in the manifest): demos / visual-only
-ROMs, ROMs for unsupported mappers (MMC5, FDS, VRC...), interactive `read_joy3/test_buttons`, older duplicates of the CPU
+`XFAIL` (and a PASS as `XPASS`), for behaviour the emulator deliberately does not model. No entry uses it at the moment
+(the MMC3 revisions are selected with `mapperRev` instead). `--strict` accepts PASS, XFAIL and SKIP. Skipped on purpose (see `skipped` in the manifest): demos / visual-only
+ROMs, ROMs for unsupported mappers or peripherals (see `skipped`; the MMC5 and FDS test ROMs are run), interactive `read_joy3/test_buttons`, older duplicates of the CPU
 tests (`instr_test-v3`, `nes_instr_test`, `blargg_nes_cpu_test5`) and the combined multi-test ROMs whose `rom_singles` are run
-instead. Note: `power_up_palette` tests values of the author's console, the `5/6` MMC3 pairs are revision-exclusive (at
-most one can pass), and `oam_stress`/`oam_read` pass on hardware only for some CPU/PPU alignments.
+instead.
+
+Note: `power_up_palette`, `oam_stress` and `oam_read` are PASS in `testroms-baseline.json`. The manifest notes say that
+`power_up_palette` tests values of the author's console and that `oam_stress`/`oam_read` pass on hardware only for some
+CPU/PPU alignments. The four `dmc_tests` ROMs are audible-only and stay UNKNOWN. `mmc5test/mmc5test.nes` has no
+documentation and stays UNKNOWN; `mmc5test_v2` (4 button states) and `exram/mmc5exram.nes` are judged by eye-checked
+frame hashes (`known`). The `5/6` MMC3 pairs are revision-exclusive (at most one can pass).

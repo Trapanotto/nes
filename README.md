@@ -7,7 +7,7 @@ Abhängigkeiten, kein Server: die Seite funktioniert direkt per Doppelklick.
 
 1. Den Ordner herunterladen bzw. das Repository klonen.
 2. `index.html` im Browser öffnen (Doppelklick genügt).
-3. Über **Load ROM** (oder per Drag & Drop einer `.nes`-Datei auf die Seite) ein Spiel laden.
+3. Über **Load ROM** (oder per Drag & Drop einer `.nes`- bzw. `.fds`-Datei auf die Seite) ein Spiel laden.
 
 Die ROM-Dateien sind **nicht** enthalten. Du musst deine eigenen, legal erworbenen
 `.nes`-Dateien mitbringen.
@@ -77,15 +77,29 @@ funktionieren gleichzeitig (z. B. D-Pad und A).
 - **Automatische Pause:** Wechselst du den Tab, pausiert das Spiel und läuft beim Zurückkehren weiter.
 - **Vollbild**, **Stummschalten** und Anzeige von Fehlermeldungen im Statusbereich.
 
-Unterstützte Mapper: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 7 (AxROM),
-9 (MMC2), 10 (MMC4), 11 (Color Dreams), 21, 22, 23, 25 (VRC2/VRC4), 24, 26 (VRC6),
-34 (BNROM / NINA-001), 66 (GxROM), 69 (Sunsoft FME-7), 71 (Camerica), 87, 206 (DxROM / Namco 108).
+Unterstützte Mapper: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 5 (MMC5), 7 (AxROM),
+9 (MMC2), 10 (MMC4), 11 (Color Dreams), 19 (Namco 129/163), 20 (Famicom Disk System, `.fds`),
+21, 22, 23, 25 (VRC2/VRC4), 24, 26 (VRC6), 34 (BNROM / NINA-001), 66 (GxROM),
+69 (Sunsoft FME-7 / 5B), 71 (Camerica), 85 (VRC7), 87, 206 (DxROM / Namco 108).
 
-Die Erweiterungs-Audiokanäle von VRC6 (Mapper 24/26) und Sunsoft 5B (Mapper 69) werden
-wiedergegeben; die Hüllkurve des Sunsoft 5B fehlt. MMC5 ist nicht implementiert.
+Bei MMC3 (Mapper 4) ist standardmäßig die Revision MMC3B aktiv. Über das NES-2.0-Submapper
+lassen sich die Revisionen MMC3A (Submapper 4) und MMC6 (Submapper 1) wählen.
+
+Die Erweiterungs-Audiokanäle werden wiedergegeben: VRC6 (Mapper 24/26), Sunsoft 5B (Mapper 69,
+inklusive Rauschen und Hüllkurve), MMC5 (Mapper 5, Pulskanäle und PCM), Namco 163 (Mapper 19),
+VRC7 (Mapper 85) und das Famicom Disk System. Der FM-Klang des VRC7 ist eine Näherung und nicht die
+exakte Nachbildung des Chips. Bei MMC5 werden Battery Saves nur für die ersten 8 KB des PRG-RAM gesichert.
 
 Hinweis: Spielstände und Battery Saves liegen im `localStorage` des Browsers. Sie
 bleiben nur im selben Browser und Profil erhalten. Browser-Speicher ist begrenzt. Ist er voll, erscheint eine Meldung.
+
+## Famicom Disk System
+
+`.fds`-Images (mit oder ohne fwNES-Header) laufen mit dem FDS-BIOS. Das BIOS ist **nicht** enthalten.
+Die BIOS-Datei (8 KB) lädst du einmal über den Button **FDS-BIOS** (Bereich SYSTEM) oder per Drag & Drop;
+danach wird sie im Browser gespeichert. Wurde ein FDS-Spiel ohne BIOS geöffnet, startet es, sobald das BIOS geladen ist.
+Mit dem Button **DISK** wechselst du die Diskettenseite (`1A` → `1B` → … → `LEER` → wieder `1A`).
+Was ein Spiel auf die Diskette schreibt (z. B. Spielstände), wird pro Spiel im Browser gespeichert. FDS-Audio wird wiedergegeben.
 
 ## Projektstruktur
 
@@ -104,6 +118,10 @@ js/main.js          Browser-Oberfläche: ROM-Laden, Frame-Takt, Eingaben,
 tools/headless.js            Testharness ohne Browser (Regression, Benchmark, Frame-Dump)
 tools/ui-selftest.js         Selbsttest der Oberflächenlogik (Frame-Takt, Speicherung, Tastatur)
 tools/mapper-selftest.js     Selbsttest der Mapper (Spezifikationstests, Vergleich mit mappers.orig.js)
+tools/expaudio-selftest.js   Selbsttest der Erweiterungs-Audiokanäle (VRC6, Sunsoft 5B) über den echten Audio-Pfad
+tools/mmc5-selftest.js       Selbsttest für MMC5 (Bankschaltung, Rendering, Scanline-IRQ, Audio)
+tools/n163-vrc7-selftest.js  Selbsttest für Namco 163 (Mapper 19) und VRC7 (Mapper 85)
+tools/fds-selftest.js        Selbsttest für das Famicom Disk System (Register, Timer-IRQ, Disk-Format, Audio)
 tools/testroms.js            Runner für die öffentliche Test-ROM-Sammlung (PASS / FAIL / ...)
 tools/testroms.json          Manifest der Test-ROMs (Erkennungsmethode, Frame-Limits, Ausnahmen)
 tools/testroms-baseline.json Gespeicherter Status pro Test-ROM (für `--compare`)
@@ -121,12 +139,24 @@ Voraussetzung: Node.js. Alle Befehle werden im Projektwurzelverzeichnis ausgefü
   `node tools/ui-selftest.js`
 - Mapper-Selbsttest (ohne ROM nötig):
   `node tools/mapper-selftest.js`
+- Selbsttest der Erweiterungs-Audiokanäle (ohne ROM nötig):
+  `node tools/expaudio-selftest.js`
+- MMC5-Selbsttest (ohne ROM nötig):
+  `node tools/mmc5-selftest.js`
+- Namco-163- und VRC7-Selbsttest (ohne ROM nötig):
+  `node tools/n163-vrc7-selftest.js`
+- FDS-Selbsttest (ohne ROM nötig; mit `--fds-bios <Datei>` zusätzlich ein End-to-End-Test mit deinem BIOS):
+  `node tools/fds-selftest.js`
 - Regressionstest gegen gespeicherte Hashes (ROMs liegen im Projektwurzelverzeichnis):
   `node tools/headless.js --check tools/golden.json`
 - Test-ROM-Runner (benötigt die Test-ROM-Sammlung, siehe unten):
   `node tools/testroms.js --compare tools/testroms-baseline.json`
 - Benchmark:
   `node tools/headless.js --bench`
+
+Werkzeuge, die `.fds`-Dateien laden (`tools/headless.js`, `tools/testroms.js`), brauchen das FDS-BIOS per
+`--fds-bios <Datei>` oder Umgebungsvariable `NES_FDS_BIOS`. Ohne BIOS werden FDS-Dateien übersprungen
+bzw. als SKIP gemeldet. Das BIOS wird nicht mitgeliefert.
 
 Die Test-ROM-Sammlung wird einmalig in `test-roms/suite` geklont. Der Ordner ist nicht Teil des Repositorys:
 
