@@ -475,7 +475,7 @@ function cycleRegion() {
         loadRomData(lastRom.name, lastRom.buffer);
     } else {
         nes.setRegion(regionChoice);
-        nes.reset();
+        if (nes.powerOn) nes.powerOn(); else nes.reset();   // cold start in the new region
         refreshFrameMs();
     }
 }
