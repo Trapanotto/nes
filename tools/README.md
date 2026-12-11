@@ -73,8 +73,8 @@ Result detection (`method` in `tools/testroms.json`):
 
 ROMs are loaded with `nes.loadROM(buffer, {region: entry.region || 'auto', name: <file name>})`, so the manifest's
 `"region": "pal"` forces PAL and everything else is auto-detected (NES 2.0 byte 12, iNES byte 9, then name tags such as
-`(E)`/`(Europe)`/`PAL`). The core's PAL PPU/CPU timing exists (312 lines, 16/5 dots per cycle); `pal_apu_tests` still fail
-until `js/apu.js` implements `apu.setRegion('pal')`. A manifest entry with `"expectedFail": "<reason>"` reports a FAIL as
+`(E)`/`(Europe)`/`PAL`). The core's PAL timing covers PPU/CPU (312 lines, 16/5 dots per cycle) and APU (`apu.setRegion('pal')`:
+frame-sequencer steps, noise/DMC period tables, 1662607 Hz resampling clock); all `pal_apu_tests` pass. A manifest entry with `"expectedFail": "<reason>"` reports a FAIL as
 `XFAIL` (and a PASS as `XPASS`); used for the MMC3 revisions the core does not emulate (`6-MMC6`, `6-MMC3_alt`,
 `5.MMC3_rev_A`; the core is a Sharp MMC3 with A12-driven IRQ). `--strict` accepts PASS and XFAIL. Skipped on purpose (see `skipped` in the manifest): demos / visual-only
 ROMs, ROMs for unsupported mappers (MMC5, FDS, VRC...), interactive `read_joy3/test_buttons`, older duplicates of the CPU

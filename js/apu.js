@@ -35,19 +35,75 @@ const TRIANGLE_TABLE = new Uint8Array([
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 ]);
 
-// Noise channel period lookup (NTSC, in CPU cycles)
+// Noise channel period lookup (in CPU cycles), NTSC and PAL
 const NOISE_TABLE = new Uint16Array([4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068]);
+const NOISE_TABLE_PAL = new Uint16Array([4, 8, 14, 30, 60, 88, 118, 148, 188, 236, 354, 472, 708, 944, 1890, 3778]);
 
-// DMC rate table (NTSC, in CPU cycles per output bit)
+// DMC rate table (in CPU cycles per output bit), NTSC and PAL
 const DMC_TABLE = new Uint16Array([428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54]);
+const DMC_TABLE_PAL = new Uint16Array([398, 354, 316, 298, 276, 236, 210, 198, 176, 148, 132, 118, 98, 78, 66, 50]);
 
-// Frame sequencer: cycles from one event to the next (NTSC, CPU cycles), see nesdev "APU Frame Counter".
+// Frame sequencer: cycles from one event to the next (CPU cycles), see nesdev "APU Frame Counter".
+// NTSC:
 //  4-step: quarter @7457, quarter+half @14913, quarter @22371, IRQ @29828, quarter+half+IRQ @29829, IRQ+wrap @29830
 //  5-step: quarter @7457, q+h @14913, q @22371, q+h @37281, wrap @37282
+// PAL (blargg pal_apu_tests readme: steps 8315/8314/8312/8314 after the $4017 write, vs. 7459/7456/7458/7458):
+//  4-step: q @8313, q+h @16627, q @24939, IRQ @33252, q+h+IRQ @33253, IRQ+wrap @33254
+//  5-step: q @8313, q+h @16627, q @24939, q+h @41565, wrap @41566
 const FRAME_DELTAS = [
     new Int32Array([7457, 7456, 7458, 7457, 1, 1]),
     new Int32Array([7457, 7456, 7458, 14910, 1])
 ];
+const FRAME_DELTAS_PAL = [
+    new Int32Array([8313, 8314, 8312, 8313, 1, 1]),
+    new Int32Array([8313, 8314, 8312, 16626, 1])
+];
+const APU_CPU_CLOCK_NTSC = 1789773;
+const APU_CPU_CLOCK_PAL = 1662607;
+
+// ============================================================================
+// Length counter write/clock race (blargg_apu_2005 10.len_halt_timing / 11.len_reload_timing).
+// A register write lands after the APU step of its own cycle; if the very next step clocks the length
+// counters, the hardware still sees the OLD halt flag for that clock, and a length reload is dropped when
+// that clock decrements the counter (it works normally when the counter is 0 or does not change).
+// The channels keep `lenHaltOld` (-1 none, 0/1 old halt) and `lenReload` (0 none) for that one step.
+// ============================================================================
+function apuLenLoad(ch, val) {
+    if (!ch.enabled) return;
+    const v = LENGTH_TABLE[(val >> 3) & 0x1F];
+    if (ch.apu.halfClockNext()) ch.lenReload = v;
+    else ch.lengthCounter = v;
+}
+
+function apuLenHaltWrite(ch, oldHalt, newHalt) {
+    if (oldHalt !== newHalt && ch.apu.halfClockNext()) ch.lenHaltOld = oldHalt ? 1 : 0;
+}
+
+// Half-frame length clock; returns true if lengthCounter changed.
+function apuLenClock(ch, haltNow) {
+    let halt = haltNow;
+    if (ch.lenHaltOld >= 0) { halt = ch.lenHaltOld === 1; ch.lenHaltOld = -1; }
+    const before = ch.lengthCounter;
+    if (!halt && before > 0) ch.lengthCounter = before - 1;
+    if (ch.lenReload !== 0) {
+        if (ch.lengthCounter === before) ch.lengthCounter = ch.lenReload;
+        ch.lenReload = 0;
+    }
+    return ch.lengthCounter !== before;
+}
+
+// Register index of a saved noise / DMC period (states written before the index was stored: look it up).
+function apuPeriodIndex(idx, period, ntsc, pal) {
+    if (idx !== undefined) return idx & 15;
+    let i = ntsc.indexOf(period);
+    if (i < 0) i = pal.indexOf(period);
+    return i < 0 ? 0 : i;
+}
+
+function apuLenLoadState(ch, state) {
+    ch.lenHaltOld = state.lenHaltOld !== undefined ? state.lenHaltOld : -1;
+    ch.lenReload = state.lenReload | 0;
+}
 
 // Non-linear mixer lookup tables (nesdev "APU Mixer")
 const PULSE_MIX = new Float64Array(31);
@@ -317,8 +373,14 @@ class APU {
         this.rateAdj = 0;                // dynamic rate control, fraction (|x| <= 0.005)
 
         // Output rate
-        this.cpuClockRate = 1789773;     // NTSC CPU clock
+        this.cpuClockRate = APU_CPU_CLOCK_NTSC;   // set by setRegion()
         this.sampleRate = 44100;
+
+        // Region-dependent tables (setRegion() switches them)
+        this.region = 'ntsc';
+        this.frameDeltas = FRAME_DELTAS;
+        this.noiseTable = NOISE_TABLE;
+        this.dmcTable = DMC_TABLE;
 
         // Channels (allocated once; reset() re-initialises them in place)
         this.mixDirty = true;
@@ -344,15 +406,57 @@ class APU {
     get volume() { return NesAudioOutput.volume; }
     get muted() { return NesAudioOutput.muted; }
 
+    // ---- region -------------------------------------------------------------------------------------
+    // 'ntsc' | 'pal': frame-sequencer step lengths, noise / DMC period tables and the CPU clock used for
+    // resampling. Keeps all other state (also called by nes.loadState() after apu.loadState()); the noise
+    // and DMC periods are re-derived from their register indices.
+    setRegion(region) {
+        const pal = region === 'pal';
+        this.region = pal ? 'pal' : 'ntsc';
+        this.frameDeltas = pal ? FRAME_DELTAS_PAL : FRAME_DELTAS;
+        this.noiseTable = pal ? NOISE_TABLE_PAL : NOISE_TABLE;
+        this.dmcTable = pal ? DMC_TABLE_PAL : DMC_TABLE;
+        this.noise.timerPeriod = this.noiseTable[this.noise.periodIdx];
+        this.dmc.timerPeriod = this.dmcTable[this.dmc.rateIdx];
+        this.cpuClockRate = pal ? APU_CPU_CLOCK_PAL : APU_CPU_CLOCK_NTSC;
+        this.setSampleRate(this.sampleRate);
+    }
+
     // ---- reset / state ------------------------------------------------------------------------------
-    reset() {
+    // soft === true: reset button. The 2A03 then acts as if $4015 = 0 and $4017 = (last value) were
+    // written; channel registers (duty, envelope, sweep, timers, triangle control/halt) keep their
+    // values, the triangle sequencer restarts at step 0 and the DMC output keeps only bit 0.
+    reset(soft) {
+        if (soft) {
+            this.pulse1.setEnabled(false);
+            this.pulse2.setEnabled(false);
+            this.triangle.setEnabled(false);
+            this.noise.setEnabled(false);
+            this.dmc.setEnabled(false);
+            this.dmc.irqFlag = false;
+            this.frameIRQ = false;
+            this.triangle.sequencePos = 0;
+            this.triangle.recalc();
+            this.dmc.outputLevel &= 1;
+            this.frameMode = this.pendingMode;   // mode and IRQ inhibit are rewritten unchanged
+            this.fcIdx = 0;
+            this.fcCountdown = this.frameDeltas[this.frameMode][0];
+            this.fcReset = 0;
+            for (const ch of [this.pulse1, this.pulse2, this.triangle, this.noise]) {
+                ch.lenHaltOld = -1; ch.lenReload = 0;
+            }
+            this.mixDirty = true;
+            this._updateIRQ();
+            this.resyncOutput();
+            return;
+        }
         // Frame counter
         this.frameMode = 0;          // 0 = 4-step, 1 = 5-step
         this.pendingMode = 0;
         this.irqInhibit = false;
         this.frameIRQ = false;
         this.fcIdx = 0;              // index of the next sequencer event
-        this.fcCountdown = FRAME_DELTAS[0][0];
+        this.fcCountdown = this.frameDeltas[0][0];
         this.fcReset = 0;            // cycles until a pending $4017 reset takes effect
         this.oddCycle = 0;           // CPU-cycle parity for APU-rate channels (never reset by $4017)
 
@@ -433,7 +537,7 @@ class APU {
             this.fcIdx = state.fcIdx; this.fcCountdown = state.fcCountdown; this.fcReset = state.fcReset | 0;
             this.oddCycle = state.oddCycle | 0;
         } else {   // state saved by the old APU: restart the sequencer
-            this.fcIdx = 0; this.fcCountdown = FRAME_DELTAS[this.frameMode][0]; this.fcReset = 0;
+            this.fcIdx = 0; this.fcCountdown = this.frameDeltas[this.frameMode][0]; this.fcReset = 0;
             this.oddCycle = (state.cycleCount | 0) & 1;
         }
         this.pulse1.loadState(state.pulse1);
@@ -525,16 +629,24 @@ class APU {
                 case 1: case 3: this.clockQuarter(); this.clockHalf(); break;
             }
         }
-        const d = FRAME_DELTAS[this.frameMode];
+        const d = this.frameDeltas[this.frameMode];
         this.fcIdx = (i + 1 >= d.length) ? 0 : i + 1;
         this.fcCountdown = d[this.fcIdx];
+    }
+
+    // True if the next step() clocks the length counters (half-frame event or 5-step $4017 reset).
+    halfClockNext() {
+        if (this.fcReset === 1) return this.pendingMode === 1;
+        if (this.fcCountdown !== 1) return false;
+        const i = this.fcIdx;
+        return this.frameMode === 0 ? (i === 1 || i === 4) : (i === 1 || i === 3);
     }
 
     // Takes effect 3-4 CPU cycles after the $4017 write
     frameReset() {
         this.frameMode = this.pendingMode;
         this.fcIdx = 0;
-        this.fcCountdown = FRAME_DELTAS[this.frameMode][0];
+        this.fcCountdown = this.frameDeltas[this.frameMode][0];
         if (this.frameMode === 1) { this.clockQuarter(); this.clockHalf(); }
     }
 
@@ -772,6 +884,8 @@ class PulseChannel {
         this.sweepReload = false;
         this.sweepValue = 0;
         this.sweepMuting = true;   // period 0 < 8
+        this.lenHaltOld = -1;
+        this.lenReload = 0;
         this.recalc();
     }
 
@@ -782,7 +896,9 @@ class PulseChannel {
 
     writeControl(val) {
         this.dutyMode = (val >> 6) & 3;
-        this.envLoop = !!(val & 0x20);
+        const halt = !!(val & 0x20);
+        apuLenHaltWrite(this, this.envLoop, halt);
+        this.envLoop = halt;
         this.envDisable = !!(val & 0x10);
         this.envPeriod = val & 0x0F;
         this.constantVolume = val & 0x0F;
@@ -807,7 +923,7 @@ class PulseChannel {
 
     writeTimerHi(val) {
         this.timerPeriod = (this.timerPeriod & 0xFF) | ((val & 7) << 8);
-        if (this.enabled) this.lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+        apuLenLoad(this, val);
         this.dutyPos = 0;
         this.envStart = true;
         this.updateSweepMuting();
@@ -855,7 +971,7 @@ class PulseChannel {
     }
 
     clockLengthCounter() {
-        if (!this.envLoop && this.lengthCounter > 0) { this.lengthCounter--; this.recalc(); }
+        if (apuLenClock(this, this.envLoop)) this.recalc();
     }
 
     clockSweep() {
@@ -884,7 +1000,8 @@ class PulseChannel {
             sweepEnabled: this.sweepEnabled, sweepPeriod: this.sweepPeriod,
             sweepNegate: this.sweepNegate, sweepShift: this.sweepShift,
             sweepReload: this.sweepReload, sweepValue: this.sweepValue,
-            sweepMuting: this.sweepMuting
+            sweepMuting: this.sweepMuting,
+            lenHaltOld: this.lenHaltOld, lenReload: this.lenReload
         };
     }
 
@@ -899,6 +1016,7 @@ class PulseChannel {
         this.sweepEnabled = state.sweepEnabled; this.sweepPeriod = state.sweepPeriod;
         this.sweepNegate = state.sweepNegate; this.sweepShift = state.sweepShift;
         this.sweepReload = state.sweepReload; this.sweepValue = state.sweepValue;
+        apuLenLoadState(this, state);
         this.updateSweepMuting();
         this.recalc();
     }
@@ -927,6 +1045,8 @@ class TriangleChannel {
         this.linearCounterValue = 0;
         this.linearCounterReload = false;
         this.controlFlag = false;   // also the length-counter halt flag
+        this.lenHaltOld = -1;
+        this.lenReload = 0;
         this.recalc();
     }
 
@@ -936,7 +1056,9 @@ class TriangleChannel {
     }
 
     writeControl(val) {
-        this.controlFlag = !!(val & 0x80);
+        const halt = !!(val & 0x80);
+        apuLenHaltWrite(this, this.controlFlag, halt);
+        this.controlFlag = halt;
         this.linearCounterPeriod = val & 0x7F;
     }
 
@@ -947,7 +1069,7 @@ class TriangleChannel {
 
     writeTimerHi(val) {
         this.timerPeriod = (this.timerPeriod & 0xFF) | ((val & 7) << 8);
-        if (this.enabled) this.lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+        apuLenLoad(this, val);
         this.linearCounterReload = true;
         this.recalc();
     }
@@ -972,7 +1094,7 @@ class TriangleChannel {
     }
 
     clockLengthCounter() {
-        if (!this.controlFlag && this.lengthCounter > 0) this.lengthCounter--;
+        apuLenClock(this, this.controlFlag);
     }
 
     saveState() {
@@ -983,7 +1105,8 @@ class TriangleChannel {
             linearCounterPeriod: this.linearCounterPeriod,
             linearCounterValue: this.linearCounterValue,
             linearCounterReload: this.linearCounterReload,
-            controlFlag: this.controlFlag
+            controlFlag: this.controlFlag,
+            lenHaltOld: this.lenHaltOld, lenReload: this.lenReload
         };
     }
 
@@ -995,6 +1118,7 @@ class TriangleChannel {
         this.linearCounterValue = state.linearCounterValue;
         this.linearCounterReload = state.linearCounterReload;
         this.controlFlag = state.controlFlag;
+        apuLenLoadState(this, state);
         this.recalc();
     }
 }
@@ -1014,7 +1138,8 @@ class NoiseChannel {
     reset() {
         this.enabled = false;
         this.lengthCounter = 0;
-        this.timerPeriod = NOISE_TABLE[0];
+        this.periodIdx = 0;        // $400E bits 0-3 (period = apu.noiseTable[periodIdx])
+        this.timerPeriod = this.apu.noiseTable[0];
         this.timerValue = this.timerPeriod;
         this.shiftRegister = 1;    // 15-bit LFSR, 1 on power-up
         this.mode = false;         // true: short (93-step) sequence, feedback from bit 6
@@ -1025,6 +1150,8 @@ class NoiseChannel {
         this.envVolume = 0;
         this.constantVolume = 0;
         this.envStart = false;
+        this.lenHaltOld = -1;
+        this.lenReload = 0;
         this.recalc();
     }
 
@@ -1034,7 +1161,9 @@ class NoiseChannel {
     }
 
     writeControl(val) {
-        this.envLoop = !!(val & 0x20);
+        const halt = !!(val & 0x20);
+        apuLenHaltWrite(this, this.envLoop, halt);
+        this.envLoop = halt;
         this.envDisable = !!(val & 0x10);
         this.envPeriod = val & 0x0F;
         this.constantVolume = val & 0x0F;
@@ -1043,11 +1172,12 @@ class NoiseChannel {
 
     writePeriod(val) {
         this.mode = !!(val & 0x80);
-        this.timerPeriod = NOISE_TABLE[val & 0x0F];
+        this.periodIdx = val & 0x0F;
+        this.timerPeriod = this.apu.noiseTable[this.periodIdx];
     }
 
     writeLength(val) {
-        if (this.enabled) this.lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+        apuLenLoad(this, val);
         this.envStart = true;
         this.recalc();
     }
@@ -1078,24 +1208,27 @@ class NoiseChannel {
     }
 
     clockLengthCounter() {
-        if (!this.envLoop && this.lengthCounter > 0) { this.lengthCounter--; this.recalc(); }
+        if (apuLenClock(this, this.envLoop)) this.recalc();
     }
 
     saveState() {
         return {
             enabled: this.enabled, lengthCounter: this.lengthCounter,
-            timerPeriod: this.timerPeriod, timerValue: this.timerValue,
+            timerPeriod: this.timerPeriod, timerValue: this.timerValue, periodIdx: this.periodIdx,
             shiftRegister: this.shiftRegister, mode: this.mode,
             envLoop: this.envLoop, envDisable: this.envDisable,
             envPeriod: this.envPeriod, envValue: this.envValue,
             envVolume: this.envVolume, constantVolume: this.constantVolume,
-            envStart: this.envStart
+            envStart: this.envStart,
+            lenHaltOld: this.lenHaltOld, lenReload: this.lenReload
         };
     }
 
     loadState(state) {
         this.enabled = state.enabled; this.lengthCounter = state.lengthCounter;
         this.timerPeriod = state.timerPeriod; this.timerValue = state.timerValue;
+        this.periodIdx = apuPeriodIndex(state.periodIdx, state.timerPeriod, NOISE_TABLE, NOISE_TABLE_PAL);
+        apuLenLoadState(this, state);
         this.shiftRegister = state.shiftRegister; this.mode = state.mode;
         this.envLoop = state.envLoop; this.envDisable = state.envDisable;
         this.envPeriod = state.envPeriod; this.envValue = state.envValue;
@@ -1118,7 +1251,8 @@ class DMCChannel {
         this.irqEnabled = false;
         this.irqFlag = false;
         this.loop = false;
-        this.timerPeriod = DMC_TABLE[0];
+        this.rateIdx = 0;            // $4010 bits 0-3 (period = apu.dmcTable[rateIdx])
+        this.timerPeriod = this.apu.dmcTable[0];
         this.timerValue = this.timerPeriod;
         this.outputLevel = 0;        // 7-bit DAC
         this.sampleAddress = 0xC000;
@@ -1141,7 +1275,8 @@ class DMCChannel {
     writeControl(val) {
         this.irqEnabled = !!(val & 0x80);
         this.loop = !!(val & 0x40);
-        this.timerPeriod = DMC_TABLE[val & 0x0F];
+        this.rateIdx = val & 0x0F;
+        this.timerPeriod = this.apu.dmcTable[this.rateIdx];
         if (!this.irqEnabled) this.apu.setDMCIRQ(false);
     }
 
@@ -1195,7 +1330,7 @@ class DMCChannel {
     saveState() {
         return {
             irqEnabled: this.irqEnabled, irqFlag: this.irqFlag,
-            loop: this.loop, timerPeriod: this.timerPeriod, timerValue: this.timerValue,
+            loop: this.loop, timerPeriod: this.timerPeriod, timerValue: this.timerValue, rateIdx: this.rateIdx,
             outputLevel: this.outputLevel, sampleAddress: this.sampleAddress,
             sampleLength: this.sampleLength, currentAddress: this.currentAddress,
             bytesRemaining: this.bytesRemaining, shiftRegister: this.shiftRegister,
@@ -1207,6 +1342,7 @@ class DMCChannel {
     loadState(state) {
         this.irqEnabled = state.irqEnabled; this.irqFlag = state.irqFlag;
         this.loop = state.loop; this.timerPeriod = state.timerPeriod; this.timerValue = state.timerValue;
+        this.rateIdx = apuPeriodIndex(state.rateIdx, state.timerPeriod, DMC_TABLE, DMC_TABLE_PAL);
         this.outputLevel = state.outputLevel; this.sampleAddress = state.sampleAddress;
         this.sampleLength = state.sampleLength; this.currentAddress = state.currentAddress;
         this.bytesRemaining = state.bytesRemaining; this.shiftRegister = state.shiftRegister;
