@@ -55,8 +55,10 @@ body {
     position: relative;
     height: 100%;
     width: auto;
-    aspect-ratio: 256/240;
-    /* NES Resolution */
+    /* Picture aspect ratio, set by js/dialogs.js: 256:240 (square pixels), 8:7 pixels, 224 rows without overscan */
+    --ar: 1.066667;
+    --rows: 240;
+    aspect-ratio: var(--ar);
     max-width: 100%;
     display: flex;
     justify-content: center;
@@ -65,16 +67,61 @@ body {
     box-shadow: inset 0 0 20px rgba(0, 0, 0, 0.5);
     border: none;
     overflow: hidden;
+    container-type: size;
+}
+
+/* The picture box: as large as fits into the wrapper at the chosen aspect ratio (letterboxed), or an exact
+   integer multiple (inline size set by js/dialogs.js) */
+.screen-box {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    width: min(100cqw, 100cqh * var(--ar));
+    height: auto;
+    aspect-ratio: var(--ar);
+    flex: 0 0 auto;
 }
 
 #screen {
     width: 100%;
     height: 100%;
-    /* Letterbox inside the wrapper, keep the 256x240 picture unstretched */
-    object-fit: contain;
+    /* The box already has the picture's aspect ratio (incl. 8:7 pixels), so the canvas fills it */
+    object-fit: fill;
     background-color: #000;
     image-rendering: pixelated;
     display: block;
+}
+
+#screen.smooth {
+    image-rendering: auto;
+}
+
+/* Scanlines: the lower half of every NES row darkened */
+.screen-box.scanlines::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background-image: linear-gradient(to bottom, rgba(0, 0, 0, 0) 50%, rgba(0, 0, 0, 0.35) 50%);
+    background-size: 100% calc(100% / var(--rows));
+}
+
+/* On-screen messages (slot saved, fast-forward, rewind) */
+.osd {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    max-width: calc(100% - 16px);
+    padding: 6px 8px;
+    background: rgba(0, 0, 0, 0.7);
+    color: #fff;
+    border-left: 3px solid var(--accent-color);
+    font-family: 'Press Start 2P', monospace;
+    font-size: 0.55rem;
+    line-height: 1.6;
+    pointer-events: none;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
 }
 
 /* Fullscreen: the wrapper fills the screen, the canvas letterboxes inside it */
@@ -584,11 +631,12 @@ body.drop-target .main-layout {
     }
 
     .screen-wrapper {
-        width: auto;
-        height: auto;
+        /* fills the screen row; the picture box letterboxes inside it */
+        width: 100%;
+        height: 100%;
         max-width: 100%;
         max-height: 100%;
-        aspect-ratio: 256/240;
+        aspect-ratio: auto;
         border-radius: 0;
         box-shadow: none;
         overflow: hidden;
@@ -618,4 +666,284 @@ body.drop-target .main-layout {
 .sys-btn.bios-btn.loaded {
     border-color: #3a6;
     color: #8c8;
+}
+
+/* ---- comfort features: slots, volume, fast-forward / rewind, dialogs ---- */
+.sys-btn:focus-visible,
+.file-btn:focus-visible,
+.volume-slider:focus-visible,
+.opt-row input:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+}
+
+.sys-btn.active {
+    border-color: var(--accent-color);
+    color: #fff;
+    background-color: #4a2d2d;
+}
+
+.slot-select {
+    text-align: left;
+    background: #1e1e1e;
+}
+
+.slot-select option {
+    background: #1e1e1e;
+    color: #bbb;
+}
+
+.volume-slider {
+    flex: 1;
+    min-width: 0;
+    accent-color: var(--accent-color);
+    cursor: pointer;
+}
+
+.mobile-header .header-btn {
+    flex: 0 0 auto;
+    margin-left: auto;
+    font-family: inherit;
+    font-size: 0.9rem;
+    line-height: 1;
+    padding: 4px 10px;
+}
+
+.mobile-header .header-btn + .header-btn {
+    margin-left: 0;
+}
+
+.sys-btn-mobile-state.narrow {
+    width: 52px;
+}
+
+.sys-btn-mobile-state.active,
+.sys-btn-mobile-state.narrow:active {
+    border-color: var(--accent-color);
+    color: #fff;
+}
+
+/* Dialogs */
+.nes-dialog {
+    background: #1e1e1e;
+    color: var(--text-color);
+    border: 1px solid #444;
+    border-radius: 12px;
+    box-shadow: 0 0 60px rgba(0, 0, 0, 0.7);
+    padding: 0;
+    width: min(560px, calc(100vw - 24px));
+    max-height: calc(100dvh - 24px);
+    overflow: hidden;
+    box-sizing: border-box;
+}
+
+.nes-dialog[open] {
+    display: flex;
+    flex-direction: column;
+}
+
+.nes-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.6);
+}
+
+.dlg-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px;
+    border-bottom: 2px solid #333;
+}
+
+.dlg-title {
+    font-family: 'Press Start 2P', monospace;
+    color: var(--accent-color);
+    font-size: 0.8rem;
+    text-shadow: 2px 2px 0 #000;
+}
+
+.sys-btn.dlg-close {
+    flex: 0 0 auto;
+    font-family: inherit;
+    font-size: 0.9rem;
+    padding: 4px 10px;
+}
+
+.dlg-tabs {
+    display: flex;
+    gap: 6px;
+    padding: 10px 14px 0;
+}
+
+.sys-btn.dlg-tab.active {
+    border-color: var(--accent-color);
+    color: #fff;
+}
+
+.dlg-body {
+    padding: 12px 14px 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.dlg-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.dlg-note,
+.dlg-sub,
+.dlg-msg {
+    margin: 0;
+    font-size: 0.8rem;
+    line-height: 1.4;
+    color: #999;
+}
+
+.dlg-sub {
+    color: #ddd;
+    font-family: 'Press Start 2P', monospace;
+    font-size: 0.6rem;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+}
+
+.dlg-msg:empty {
+    display: none;
+}
+
+.dlg-msg {
+    color: #8c8;
+}
+
+.dlg-msg.error {
+    color: var(--accent-color);
+}
+
+.section-label.dlg-section {
+    margin: 6px 0 0;
+}
+
+.bind-cols,
+.bind-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 6px;
+    align-items: center;
+}
+
+.bind-cols span,
+.bind-head,
+.bind-label,
+.opt-row span {
+    font-family: 'Press Start 2P', monospace;
+    font-size: 0.55rem;
+    color: #888;
+}
+
+.bind-head {
+    color: var(--accent-color);
+    margin: 8px 0 2px;
+}
+
+.bind-table {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.sys-btn.bind-btn {
+    padding: 6px 4px;
+    font-size: 0.55rem;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: 'Press Start 2P', 'Segoe UI', sans-serif;
+}
+
+.sys-btn.bind-btn.capturing {
+    border-color: var(--accent-color);
+    color: #fff;
+    background: #4a2d2d;
+}
+
+.opt-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+}
+
+.opt-row input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+    accent-color: var(--accent-color);
+    flex: 0 0 auto;
+}
+
+.opt-row > span:first-child {
+    flex: 0 0 auto;
+}
+
+.sys-btn.opt-select {
+    flex: 1;
+    text-align: left;
+    background: #1e1e1e;
+}
+
+.slot-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.slot-row {
+    display: grid;
+    grid-template-columns: minmax(0, 2.4fr) repeat(3, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.slot-row .sys-btn {
+    padding: 8px 4px;
+    font-size: 0.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.slot-row .slot-pick {
+    text-align: left;
+    padding-left: 8px;
+}
+
+.slot-row.current .slot-pick {
+    border-color: var(--accent-color);
+    color: #fff;
+}
+
+@media (max-width: 600px) {
+    .slot-row {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .slot-row .slot-pick {
+        grid-column: 1 / -1;
+    }
+
+    .mobile-savestate-controls {
+        gap: 8px;
+    }
+
+    .sys-btn-mobile-state {
+        width: 72px;
+        padding: 8px 6px;
+    }
+
+    .sys-btn-mobile-state.narrow {
+        width: 48px;
+    }
 }

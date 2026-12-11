@@ -14,13 +14,17 @@
         <!-- Mobile ROM Selection Header -->
         <div class="mobile-header">
             <label for="mobile-rom-file" class="file-btn mobile">📂 LOAD NES ROM</label>
-            <input type="file" id="mobile-rom-file" accept=".nes,.fds,.bin" style="display:none;">
+            <input type="file" id="mobile-rom-file" accept=".nes,.fds,.bin,.nesstate,.sav" style="display:none;">
+            <button id="btn-saves-mobile" class="file-btn mobile header-btn" title="Spielstände">💾</button>
+            <button id="btn-settings-mobile" class="file-btn mobile header-btn" title="Einstellungen">⚙</button>
         </div>
 
         <div class="screen-column">
-            <div class="screen-wrapper">
-                <canvas id="screen" width="256" height="240"></canvas>
-
+            <div class="screen-wrapper" id="screen-wrapper">
+                <div class="screen-box" id="screen-box">
+                    <canvas id="screen" width="256" height="240"></canvas>
+                    <div id="osd" class="osd hidden" aria-live="polite"></div>
+                </div>
             </div>
         </div>
 
@@ -31,7 +35,7 @@
 
             <div class="load-wrapper">
                 <label for="rom-file" class="file-btn">📂 Load ROM</label>
-                <input type="file" id="rom-file" accept=".nes,.fds">
+                <input type="file" id="rom-file" accept=".nes,.fds,.nesstate,.sav">
             </div>
 
             <div class="controls-text">
@@ -39,55 +43,61 @@
                     <div class="controls-col">
                         <div class="controls-title">PLAYER 1</div>
                         <div class="control-row">
-                            <span class="key">ARROWS</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
+                            <span class="key" id="key-p1-dpad">ARROWS</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">Z / X</span> <span class="arrow">→</span> <span class="action">B / A</span>
+                            <span class="key" id="key-p1-ba">Z / X</span> <span class="arrow">→</span> <span class="action">B / A</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">ENTER</span> <span class="arrow">→</span> <span class="action">START</span>
+                            <span class="key" id="key-p1-start">ENTER</span> <span class="arrow">→</span> <span class="action">START</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">SHIFT</span> <span class="arrow">→</span> <span class="action">SELECT</span>
+                            <span class="key" id="key-p1-select">SHIFT</span> <span class="arrow">→</span> <span class="action">SELECT</span>
                         </div>
                     </div>
                     <div class="controls-col">
                         <div class="controls-title">PLAYER 2</div>
                         <div class="control-row">
-                            <span class="key">IJKL</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
+                            <span class="key" id="key-p2-dpad">IJKL</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">G / H</span> <span class="arrow">→</span> <span class="action">B / A</span>
+                            <span class="key" id="key-p2-ba">G / H</span> <span class="arrow">→</span> <span class="action">B / A</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">T</span> <span class="arrow">→</span> <span class="action">START</span>
+                            <span class="key" id="key-p2-start">T</span> <span class="arrow">→</span> <span class="action">START</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">Y</span> <span class="arrow">→</span> <span class="action">SELECT</span>
+                            <span class="key" id="key-p2-select">Y</span> <span class="arrow">→</span> <span class="action">SELECT</span>
                         </div>
                     </div>
                 </div>
                 <div class="controls-cols controls-shared">
                     <div class="controls-col">
                         <div class="control-row">
-                            <span class="key">P</span> <span class="arrow">→</span> <span class="action">PAUSE</span>
+                            <span class="key" id="key-pause">P</span> <span class="arrow">→</span> <span class="action">PAUSE</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">R</span> <span class="arrow">→</span> <span class="action">RESET</span>
+                            <span class="key" id="key-reset">R</span> <span class="arrow">→</span> <span class="action">RESET</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">M</span> <span class="arrow">→</span> <span class="action">MUTE</span>
+                            <span class="key" id="key-mute">M</span> <span class="arrow">→</span> <span class="action">MUTE</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key" id="key-ff">TAB</span> <span class="arrow">→</span> <span class="action">SCHNELL</span>
                         </div>
                     </div>
                     <div class="controls-col">
                         <div class="control-row">
-                            <span class="key">F</span> <span class="arrow">→</span> <span class="action">FULL</span>
+                            <span class="key" id="key-fullscreen">F</span> <span class="arrow">→</span> <span class="action">FULL</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">F2</span> <span class="arrow">→</span> <span class="action">SAVE</span>
+                            <span class="key" id="key-save">F2</span> <span class="arrow">→</span> <span class="action">SAVE</span>
                         </div>
                         <div class="control-row">
-                            <span class="key">F4</span> <span class="arrow">→</span> <span class="action">LOAD</span>
+                            <span class="key" id="key-load">F4</span> <span class="arrow">→</span> <span class="action">LOAD</span>
+                        </div>
+                        <div class="control-row">
+                            <span class="key" id="key-rewind">⌫</span> <span class="arrow">→</span> <span class="action">ZURÜCK</span>
                         </div>
                     </div>
                 </div>
@@ -104,11 +114,23 @@
                     <button id="btn-load" class="sys-btn" disabled>LOAD STATE</button>
                 </div>
                 <div class="sys-btn-row" style="margin-top: 10px;">
+                    <select id="slot-select" class="sys-btn slot-select" title="Slot für SAVE / LOAD (F2 / F4); , und . wechseln den Slot" aria-label="Spielstand-Slot"></select>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-saves" class="sys-btn" title="Slots, Spielstand-Dateien, Batteriespeicher (.sav), FDS-Disk">SPIELSTÄNDE</button>
+                    <button id="btn-settings" class="sys-btn" title="Tasten, Gamepad, Anzeige, Ton, Schnellvorlauf, Zurückspulen">OPTIONEN</button>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-rewind" class="sys-btn" disabled title="Gedrückt halten zum Zurückspulen">◀◀ ZURÜCK</button>
+                    <button id="btn-ff" class="sys-btn" disabled title="Schnellvorlauf an / aus">▶▶ SCHNELL</button>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
                     <button id="btn-mute" class="sys-btn">MUTE</button>
-                    <button id="btn-fullscreen" class="sys-btn">FULLSCREEN</button>
+                    <input type="range" id="volume" class="volume-slider" min="0" max="100" step="1" value="100" aria-label="Lautstärke" title="Lautstärke">
                 </div>
                 <div class="sys-btn-row" style="margin-top: 10px;">
                     <button id="btn-region" class="sys-btn" disabled>REGION: AUTO</button>
+                    <button id="btn-fullscreen" class="sys-btn">FULLSCREEN</button>
                 </div>
                 <!-- Famicom Disk System: disk side (only for FDS games) and the BIOS file -->
                 <div class="sys-btn-row" style="margin-top: 10px;">
@@ -129,6 +151,8 @@
             <div class="mobile-savestate-controls">
                 <button id="btn-save-mobile" class="sys-btn-mobile-state" disabled>SAVE</button>
                 <button id="btn-load-mobile" class="sys-btn-mobile-state" disabled>LOAD</button>
+                <button id="btn-rewind-mobile" class="sys-btn-mobile-state narrow" disabled title="Gedrückt halten zum Zurückspulen">◀◀</button>
+                <button id="btn-ff-mobile" class="sys-btn-mobile-state narrow" disabled title="Schnellvorlauf an / aus">▶▶</button>
                 <button id="btn-disk-mobile" class="sys-btn-mobile-state hidden" title="Diskseite wechseln / Disk auswerfen">&#x1F4BE; 1A</button>
             </div>
             <div class="controls-upper">
@@ -153,6 +177,106 @@
         </div>
     </div>
 
+    <!-- Settings: controls, display, sound / speed -->
+    <dialog id="dlg-settings" class="nes-dialog" aria-labelledby="dlg-settings-title">
+        <div class="dlg-head">
+            <span class="dlg-title" id="dlg-settings-title">EINSTELLUNGEN</span>
+            <button id="dlg-settings-close" class="sys-btn dlg-close" title="Schließen (ESC)" aria-label="Schließen">✕</button>
+        </div>
+        <div class="dlg-tabs" role="tablist">
+            <button id="tab-controls" class="sys-btn dlg-tab active" role="tab" aria-selected="true">STEUERUNG</button>
+            <button id="tab-display" class="sys-btn dlg-tab" role="tab" aria-selected="false">ANZEIGE</button>
+            <button id="tab-options" class="sys-btn dlg-tab" role="tab" aria-selected="false">TON &amp; TEMPO</button>
+        </div>
+        <div class="dlg-body">
+            <div id="panel-controls" class="dlg-panel" role="tabpanel">
+                <p class="dlg-note">Feld anklicken, dann die neue Taste bzw. Gamepad-Taste drücken. Eine Taste gehört immer nur einer Funktion; sie wird woanders entfernt. Der linke Stick steuert zusätzlich immer das Steuerkreuz.</p>
+                <div class="bind-cols"><span></span><span>TASTATUR</span><span>GAMEPAD</span></div>
+                <div id="bind-table" class="bind-table"></div>
+                <p id="bind-hint" class="dlg-msg" aria-live="polite"></p>
+                <div class="sys-btn-row">
+                    <button id="btn-bind-reset" class="sys-btn">STANDARD WIEDERHERSTELLEN</button>
+                </div>
+            </div>
+            <div id="panel-display" class="dlg-panel hidden" role="tabpanel">
+                <label class="opt-row">
+                    <span>BILDFORMAT</span>
+                    <select id="opt-aspect" class="sys-btn opt-select">
+                        <option value="square">QUADRATISCHE PIXEL (256:240)</option>
+                        <option value="tv">FERNSEHER (PIXEL 8:7)</option>
+                    </select>
+                </label>
+                <label class="opt-row"><input type="checkbox" id="opt-integer"> <span>GANZZAHLIG SKALIEREN</span></label>
+                <label class="opt-row"><input type="checkbox" id="opt-smooth"> <span>BILD GLÄTTEN</span></label>
+                <label class="opt-row"><input type="checkbox" id="opt-scanlines"> <span>SCANLINES</span></label>
+                <label class="opt-row"><input type="checkbox" id="opt-overscan"> <span>OVERSCAN AUSBLENDEN (8 ZEILEN OBEN/UNTEN)</span></label>
+            </div>
+            <div id="panel-options" class="dlg-panel hidden" role="tabpanel">
+                <label class="opt-row">
+                    <span>LAUTSTÄRKE</span>
+                    <input type="range" id="opt-volume" class="volume-slider" min="0" max="100" step="1" value="100">
+                </label>
+                <label class="opt-row">
+                    <span>SCHNELLVORLAUF</span>
+                    <select id="opt-ff" class="sys-btn opt-select">
+                        <option value="2">2x</option>
+                        <option value="3">3x</option>
+                        <option value="4">4x</option>
+                        <option value="8">8x</option>
+                        <option value="max">MAXIMUM</option>
+                    </select>
+                </label>
+                <p class="dlg-note">Halten (TAB) oder umschalten (V / ▶▶). Der Ton ist dabei stumm.</p>
+                <label class="opt-row">
+                    <span>ZURÜCKSPULEN</span>
+                    <select id="opt-rewind" class="sys-btn opt-select">
+                        <option value="0">AUS</option>
+                        <option value="10">10 SEKUNDEN</option>
+                        <option value="30">30 SEKUNDEN</option>
+                        <option value="60">60 SEKUNDEN</option>
+                        <option value="120">120 SEKUNDEN</option>
+                    </select>
+                </label>
+                <p class="dlg-note">Halten (⌫ / ◀◀) spult mit doppelter Geschwindigkeit zurück. <span id="rewind-info"></span></p>
+            </div>
+            <p id="settings-msg" class="dlg-msg" aria-live="polite"></p>
+        </div>
+    </dialog>
+
+    <!-- Save states: slots, files, battery RAM, FDS disk -->
+    <dialog id="dlg-saves" class="nes-dialog" aria-labelledby="dlg-saves-title">
+        <div class="dlg-head">
+            <span class="dlg-title" id="dlg-saves-title">SPIELSTÄNDE</span>
+            <button id="dlg-saves-close" class="sys-btn dlg-close" title="Schließen (ESC)" aria-label="Schließen">✕</button>
+        </div>
+        <div class="dlg-body">
+            <p id="saves-game" class="dlg-sub"></p>
+            <p class="dlg-note">Der markierte Slot gilt für SAVE / LOAD (F2 / F4). <span id="saves-store"></span></p>
+            <div id="slot-list" class="slot-list"></div>
+            <div class="sys-btn-row">
+                <button id="btn-state-import" class="sys-btn" title="Exportierte Spielstand-Datei (.nesstate) in den markierten Slot laden">DATEI IMPORTIEREN</button>
+                <input type="file" id="state-file" accept=".nesstate,.json">
+            </div>
+            <label class="section-label dlg-section">BATTERIESPEICHER (.SAV)</label>
+            <p id="sav-note" class="dlg-note"></p>
+            <div class="sys-btn-row">
+                <button id="btn-sav-export" class="sys-btn">EXPORT .SAV</button>
+                <button id="btn-sav-import" class="sys-btn">IMPORT .SAV</button>
+                <input type="file" id="sav-file" accept=".sav,.srm">
+            </div>
+            <div id="disk-section" class="hidden">
+                <label class="section-label dlg-section">FDS-DISK</label>
+                <p class="dlg-note">Die Disk mit allem, was das Spiel darauf gespeichert hat, als .fds-Datei.</p>
+                <div class="sys-btn-row">
+                    <button id="btn-disk-export" class="sys-btn">EXPORT .FDS</button>
+                    <button id="btn-disk-import" class="sys-btn">IMPORT .FDS</button>
+                    <input type="file" id="disk-file" accept=".fds">
+                </div>
+            </div>
+            <p id="saves-msg" class="dlg-msg" aria-live="polite"></p>
+        </div>
+    </dialog>
+
     <script src="js/palette.js"></script>
     <script src="js/cpu.js"></script>
     <script src="js/ppu.js"></script>
@@ -160,6 +284,10 @@
     <script src="js/mappers.js"></script>
     <script src="js/controller.js"></script>
     <script src="js/nes.js"></script>
+    <script src="js/input.js"></script>
+    <script src="js/storage.js"></script>
+    <script src="js/rewind.js"></script>
+    <script src="js/dialogs.js"></script>
     <script src="js/main.js"></script>
 </body>
 
