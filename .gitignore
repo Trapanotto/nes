@@ -11,3 +11,8 @@ tools/frames/
 
 # Heruntergeladene Test-ROMs (github.com/christopherpow/nes-test-roms)
 test-roms/
+
+# Famicom-Disk-System-BIOS und Disk-Images (urheberrechtlich geschuetzt)
+*.bin
+*.fds
+*.qd
