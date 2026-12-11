@@ -1049,6 +1049,509 @@ class Mapper25 extends MapperVRC4x {
 }
 
 // ----------------------------------------------------------------------------
+// Mapper 5 (MMC5 / ExROM) - Castlevania III, Just Breed, Koei games, ...
+// Per the NESdev wiki "MMC5":
+//  $5100 PRG mode (0 32K, 1 16K+16K, 2 16K+8K+8K, 3 4x8K; power-on 3) |
+//  $5113 8K RAM at $6000 | $5114-$5117 PRG banks (bit 7 of $5114-$5116: 1 ROM,
+//  0 RAM; $5117 always ROM, power-on $FF); 16K windows ignore bit 0, the 32K
+//  window bits 0-1 | $5102 = 2 and $5103 = 1 enable PRG-RAM writes.
+//  PRG RAM is emulated as the 64K superset (bank bits 0-2); `prgRam` (battery
+//  path, 8K) is a view of its first 8K bank.
+//  $5101 CHR mode (0 8K, 1 4K, 2 2K, 3 1K) | $5120-$5127 set A, $5128-$512B
+//  set B (B covers $0000-$0FFF, mirrored to $1000-$1FFF) | $5130 upper bank
+//  bits, stored with each bank write.  8x8 sprites: set A for everything;
+//  8x16 sprites: A for sprites, B for the background; $2007 uses the set
+//  written last.
+//  $5104 ExRAM mode (0 nametable, 1 extended attributes, 2 RAM, 3 read-only
+//  RAM) | $5105 nametable sources (2 bits each: CIRAM 0/1, ExRAM, fill) |
+//  $5106/$5107 fill tile / colour | $5C00-$5FFF ExRAM (CPU reads in modes 2/3).
+//  Extended attributes: per tile, ExRAM bits 0-5 select a 4K CHR bank (with
+//  $5130 as bits 6-7) and bits 6-7 the palette.
+//  $5205/$5206 8x8 multiplier.
+//  Scanline IRQ: the PPU reports dot 4 of every rendered line 0-239
+//  (ppuScanline).  First line of a frame: in-frame set, counter = 0, pending
+//  cleared; later lines: counter + 1, pending set when it equals $5203 (0
+//  never matches).  /IRQ = pending AND enable ($5204 bit 7).  $5204 read:
+//  bit 7 pending (cleared by the read), bit 6 in-frame.  In-frame clears at
+//  the post-render line / with rendering off; reading the NMI vector
+//  ($FFFA/$FFFB) clears in-frame, the counter and the pending flag.
+//  Vertical split ($5200 bit 7 enable, bit 6 right side, bits 0-4 tile
+//  threshold; $5201 scroll; $5202 4K CHR bank): counted in tile fetches
+//  (0-33 per line, two prefetched tiles first); in the split region the
+//  nametable/attribute come from ExRAM at row (scroll + line, wrapping at
+//  240) and the pattern from the $5202 bank with fine Y from that row.
+//  Disabled in ExRAM modes 2/3.
+// The PPU routes its fetches through ntFetch/atFetch/bgRead/sprRead (see
+// PPU.setExtHook) and $2007 nametable accesses through ntRead/ntWrite.
+// Simplifications: the 10-bit CHR registers keep the written byte plus the
+// $5130 bits and are interpreted in the current mode (a mode change after the
+// write does not reproduce the hardware's bit shuffling); ExRAM writes in
+// modes 0/1 are accepted at any time; no MMC5A extras ($5207-$520A, $5800).
+// ----------------------------------------------------------------------------
+const MMC5_LINE_GAP = 400;       // PPU dots: more than this between two detected lines = new frame
+
+// MMC5 audio (NESdev "MMC5 audio"): two pulse channels like the 2A03 pulses
+// without sweep ($5000-$5003, $5004-$5007; periods < 8 are not silenced) and
+// an 8-bit PCM DAC ($5011 in write mode; writing 0 leaves the output and sets
+// the PCM IRQ flag, $5010 bit 7 enables the IRQ, reading $5010 returns and
+// clears it).  Envelope and length counter are clocked together at ~240 Hz
+// (every 7457 CPU cycles, no frame sequencer); the timers run at the APU rate
+// (every other CPU cycle).  $5015: bits 0/1 enable the pulses / read back
+// "length counter > 0".  Levels follow the APU mixer (pulses through the pulse
+// table, PCM v like a DMC level of v on the TND table); the inverted polarity
+// of the real chip is not reproduced (only a DC/phase difference).
+// PCM read mode ($5010 bit 0) is not implemented.
+const MMC5_LENGTH = new Uint8Array([
+    10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
+    12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30
+]);
+const MMC5_DUTY = new Uint8Array([0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1]);
+const MMC5_FRAME_CYCLES = 7457;
+const MMC5_PULSE_MIX = new Float64Array(31);
+const MMC5_PCM_MIX = new Float64Array(256);
+for (let i = 1; i < 31; i++) MMC5_PULSE_MIX[i] = 95.52 / (8128 / i + 100);
+for (let i = 1; i < 256; i++) MMC5_PCM_MIX[i] = 163.67 / (24329 / i + 100);
+
+class Mmc5Pulse {
+    constructor() { this.reset(); }
+    reset() {
+        this.enabled = false; this.len = 0; this.period = 0; this.timer = 0;
+        this.duty = 0; this.pos = 0; this.halt = false; this.constVol = false; this.vol = 0;
+        this.envStart = false; this.envDiv = 0; this.envVol = 0; this.out = 0;
+    }
+    update() {
+        this.out = (this.len > 0 && MMC5_DUTY[(this.duty << 3) | this.pos]) ? (this.constVol ? this.vol : this.envVol) : 0;
+    }
+    write(r, v) {
+        if (r === 0) {
+            this.duty = v >> 6; this.halt = (v & 0x20) !== 0; this.constVol = (v & 0x10) !== 0; this.vol = v & 15;
+        } else if (r === 2) {
+            this.period = (this.period & 0x700) | v;
+        } else if (r === 3) {
+            this.period = (this.period & 0xFF) | ((v & 7) << 8);
+            if (this.enabled) this.len = MMC5_LENGTH[v >> 3];
+            this.pos = 0;
+            this.envStart = true;
+        }
+        this.update();
+    }
+    setEnabled(on) {
+        this.enabled = on;
+        if (!on) { this.len = 0; this.update(); }
+    }
+    // `ticks` APU cycles: the timer reloads with `period` and steps the sequencer when it passes 0
+    clock(ticks) {
+        const t = this.timer;
+        if (ticks <= t) { this.timer = t - ticks; return; }
+        ticks -= t + 1;
+        const p = this.period + 1;
+        this.pos = (this.pos + 1 + Math.floor(ticks / p)) & 7;
+        this.timer = this.period - (ticks % p);
+        this.update();
+    }
+    // ~240 Hz: envelope and length counter
+    quarter() {
+        if (this.envStart) { this.envStart = false; this.envVol = 15; this.envDiv = this.vol; }
+        else if (this.envDiv > 0) this.envDiv--;
+        else {
+            this.envDiv = this.vol;
+            if (this.envVol > 0) this.envVol--;
+            else if (this.halt) this.envVol = 15;
+        }
+        if (!this.halt && this.len > 0) this.len--;
+        this.update();
+    }
+    save() {
+        return { enabled: this.enabled, len: this.len, period: this.period, timer: this.timer, duty: this.duty, pos: this.pos,
+            halt: this.halt, constVol: this.constVol, vol: this.vol, envStart: this.envStart, envDiv: this.envDiv, envVol: this.envVol };
+    }
+    load(s) {
+        this.reset();
+        if (!s) return;
+        this.enabled = !!s.enabled; this.len = s.len & 0xFF; this.period = s.period & 0x7FF;
+        this.timer = Math.min(s.timer & 0x7FF, this.period); this.duty = s.duty & 3; this.pos = s.pos & 7;
+        this.halt = !!s.halt; this.constVol = !!s.constVol; this.vol = s.vol & 15;
+        this.envStart = !!s.envStart; this.envDiv = s.envDiv & 15; this.envVol = s.envVol & 15;
+        this.update();
+    }
+}
+
+class Mapper5 extends Mapper {
+    constructor(nes) {
+        super(nes);
+        this.id = 5;
+        this.ramAll = new Uint8Array(65536);
+        this.prgRam = this.ramAll.subarray(0, 8192);
+        this.exram = new Uint8Array(1024);
+        this.prgReg = new Uint8Array(5);        // $5113-$5117
+        this.chrRegs = new Uint16Array(12);     // $5120-$512B (bits 8-9: $5130 at write time)
+        this.mapA = new Int32Array(8);
+        this.mapB = new Int32Array(8);
+        this.slotMem = [this.ramAll, this.ramAll, this.ramAll, this.ramAll, this.ramAll];   // $6000..$E000
+        this.slotOff = new Int32Array(5);
+        this.slotRam = new Uint8Array(5);
+        this.tileMode = 0;      // background tile being fetched: 0 normal, 1 extended attribute, 2 split
+        this.tileOff = 0;       // its 4K CHR offset (modes 1/2)
+        this.tilePal = 0;
+        this.tileFy = 0;
+        this.pulse1 = new Mmc5Pulse(); this.pulse2 = new Mmc5Pulse();
+        this.initRegs();
+    }
+
+    initRegs() {
+        this.prgMode = 3; this.chrMode = 0;
+        this.prot1 = 0; this.prot2 = 0;
+        this.exMode = 3;
+        this.ntMap = 0; this.fillTile = 0; this.fillAttr = 0;
+        this.prgReg.fill(0xFF);
+        this.chrRegs.fill(0);
+        this.chrHi = 0; this.lastB = false;
+        this.mulA = 0xFF; this.mulB = 0xFF;
+        this.tileMode = 0; this.tileOff = 0; this.tilePal = 0; this.tileFy = 0;
+        this.splitCtl = 0; this.splitScroll = 0; this.splitBank = 0;
+        this.irqCompare = 0; this.irqEnabled = false; this.irqPending = false;
+        this.inFrame = false; this.irqCounter = 0; this.lastDetect = -1e9;
+        this.lineIrq = false;
+        this.pulse1.reset(); this.pulse2.reset();
+        this.pcm = 0; this.pcmIrqEn = false; this.pcmTrip = false; this.pcmMode = 0;
+        this.apuPar = 0; this.frameCnt = MMC5_FRAME_CYCLES; this.level = 0;
+    }
+
+    // ---- IRQ (scanline + PCM share the cartridge /IRQ line) ----
+    updateIrq() {
+        this.lineIrq = this.irqEnabled;
+        const nes = this.nes;
+        if (nes && nes.cpu) nes.cpu.setIRQ(IRQ_MAPPER, (this.irqPending && this.irqEnabled) || (this.pcmTrip && this.pcmIrqEn));
+    }
+
+    // ---- expansion audio ----
+    audioOutput() { return this.level; }
+
+    mixAudio() { this.level = MMC5_PULSE_MIX[this.pulse1.out + this.pulse2.out] + MMC5_PCM_MIX[this.pcm]; }
+
+    audioClock(n) {
+        const t = this.apuPar + n;
+        this.apuPar = t & 1;
+        const ticks = t >> 1;
+        if (ticks > 0) { this.pulse1.clock(ticks); this.pulse2.clock(ticks); }
+        this.frameCnt -= n;
+        while (this.frameCnt <= 0) {
+            this.frameCnt += MMC5_FRAME_CYCLES;
+            this.pulse1.quarter(); this.pulse2.quarter();
+        }
+        this.mixAudio();
+    }
+
+    cpuClock(cycles) { this.audioClock(cycles); }
+
+    writeAudio(addr, val) {
+        if (addr < 0x5008) {
+            const r = addr & 3;
+            if (r !== 1) (addr < 0x5004 ? this.pulse1 : this.pulse2).write(r, val);    // no sweep unit
+        } else if (addr === 0x5010) {
+            this.pcmMode = val & 1;
+            this.pcmIrqEn = (val & 0x80) !== 0;
+            this.updateIrq();
+        } else if (addr === 0x5011) {
+            if (this.pcmMode === 0) {
+                if (val === 0) this.pcmTrip = true;
+                else { this.pcmTrip = false; this.pcm = val; }
+                this.updateIrq();
+            }
+        } else if (addr === 0x5015) {
+            this.pulse1.setEnabled((val & 1) !== 0);
+            this.pulse2.setEnabled((val & 2) !== 0);
+        }
+        this.mixAudio();
+    }
+
+    // PPU hook: scanline detected (dot 4 of a rendered line 0-239).  A line
+    // detected more than ~1 line after the previous one (vblank, rendering
+    // off) starts a new frame: in-frame set, counter 0, IRQ acknowledged.
+    ppuScanline(sl) {
+        const now = this.nes.ppu.dotClock;
+        if (!this.inFrame || now - this.lastDetect > MMC5_LINE_GAP) {
+            this.inFrame = true;
+            this.irqCounter = 0;
+            this.irqPending = false;
+        } else {
+            this.irqCounter = (this.irqCounter + 1) & 0xFF;
+            if (this.irqCounter === this.irqCompare) this.irqPending = true;
+        }
+        this.lastDetect = now;
+        this.updateIrq();
+    }
+
+    // In-frame flag as seen now: cleared once the PPU stops rendering
+    // (post-render line, rendering disabled, or no line detected for a while).
+    inFrameNow() {
+        const ppu = this.nes.ppu;
+        if (this.inFrame && ((ppu.mask & 0x18) === 0 || ppu.scanline >= 240 ||
+            ppu.dotClock - this.lastDetect > MMC5_LINE_GAP)) this.inFrame = false;
+        return this.inFrame;
+    }
+
+    load(prgRom, chrRom, mirroring, fourScreen) {
+        super.load(prgRom, chrRom, mirroring, fourScreen);
+        this.ntMap = mirroring === 1 ? 0x44 : 0x50;     // header layout until the game writes $5105
+    }
+
+    reset() {
+        this.initRegs();
+        this.ramAll.fill(0, 8192);
+        this.exram.fill(0);
+        this.updateIrq();
+    }
+
+    // ---- banking ----
+    setSlot(s, ram, bank) {
+        if (ram) { this.slotMem[s] = this.ramAll; this.slotOff[s] = (bank & 7) << 13; }
+        else { this.slotMem[s] = this.prgRom; this.slotOff[s] = ((bank & 0x7F) % this.prgBanks8) << 13; }
+        this.slotRam[s] = ram ? 1 : 0;
+    }
+
+    updateBanks() {
+        const p = this.prgReg;
+        this.setSlot(0, true, p[0]);
+        switch (this.prgMode) {
+            case 0: { const b = p[4] & 0x7C; for (let i = 0; i < 4; i++) this.setSlot(1 + i, false, b | i); break; }
+            case 1: case 2: {
+                const r = !(p[2] & 0x80), b = p[2] & 0x7E;
+                this.setSlot(1, r, b); this.setSlot(2, r, b | 1);
+                if (this.prgMode === 1) { const c = p[4] & 0x7E; this.setSlot(3, false, c); this.setSlot(4, false, c | 1); }
+                else { this.setSlot(3, !(p[3] & 0x80), p[3]); this.setSlot(4, false, p[4]); }
+                break;
+            }
+            default:
+                for (let i = 1; i <= 3; i++) this.setSlot(i, !(p[i] & 0x80), p[i]);
+                this.setSlot(4, false, p[4]);
+        }
+        for (let s = 1; s < 5; s++) if (!this.slotRam[s]) this.prgMap[s - 1] = this.slotOff[s];
+        this.updateChr();
+    }
+
+    // CHR bank of a register in the current mode, in 1K units of the slot's first KB
+    chrBank(r) {
+        switch (this.chrMode) {
+            case 0: return (r & 0x7F) << 3;
+            case 1: return (r & 0xFF) << 2;
+            case 2: return (r & 0x1FF) << 1;
+            default: return r & 0x3FF;
+        }
+    }
+
+    updateChr() {
+        const r = this.chrRegs, A = this.mapA, B = this.mapB, mode = this.chrMode;
+        for (let i = 0; i < 8; i++) {
+            let a, b;
+            if (mode === 0) { a = this.chrBank(r[7]) + i; b = this.chrBank(r[11]) + i; }
+            else if (mode === 1) { a = this.chrBank(r[i < 4 ? 3 : 7]) + (i & 3); b = this.chrBank(r[11]) + (i & 3); }
+            else if (mode === 2) { a = this.chrBank(r[(i & 6) | 1]) + (i & 1); b = this.chrBank(r[(i & 2) ? 11 : 9]) + (i & 1); }
+            else { a = this.chrBank(r[i]); b = this.chrBank(r[8 + (i & 3)]); }
+            A[i] = (a % this.chrBanks1) << 10;
+            B[i] = (b % this.chrBanks1) << 10;
+        }
+        this.chrMap = this.lastB ? B : A;      // $2007 accesses (base ppuRead/ppuWrite)
+    }
+
+    // ---- CPU bus ----
+    ramWritable() { return (this.prot1 & 3) === 2 && (this.prot2 & 3) === 1; }
+
+    cpuRead(addr) {
+        if (addr >= 0x6000) {
+            if (addr >= 0xFFFA && addr <= 0xFFFB) {       // NMI vector fetch: end of frame
+                this.inFrame = false; this.irqCounter = 0; this.irqPending = false;
+                this.updateIrq();
+            }
+            const s = (addr >> 13) - 3;
+            return this.slotMem[s][this.slotOff[s] + (addr & 0x1FFF)];
+        }
+        const v = this.readLow(addr);
+        return v < 0 ? 0 : v;
+    }
+
+    // $4020-$5FFF reads (NES.cpuRead); -1 = open bus
+    readLow(addr) {
+        if (addr >= 0x5C00) return this.exMode >= 2 ? this.exram[addr & 0x3FF] : -1;
+        switch (addr) {
+            case 0x5010: {
+                const v = (this.pcmTrip && this.pcmIrqEn) ? 0x80 : 0;
+                this.pcmTrip = false;
+                this.updateIrq();
+                return v;
+            }
+            case 0x5015: return (this.pulse1.len > 0 ? 1 : 0) | (this.pulse2.len > 0 ? 2 : 0);
+            case 0x5204: {
+                if (this.nes.syncPPU) this.nes.syncPPU();
+                const v = (this.irqPending ? 0x80 : 0) | (this.inFrameNow() ? 0x40 : 0);
+                this.irqPending = false;
+                this.updateIrq();
+                return v;
+            }
+            case 0x5205: return (this.mulA * this.mulB) & 0xFF;
+            case 0x5206: return (this.mulA * this.mulB) >> 8;
+        }
+        return -1;
+    }
+
+    cpuWrite(addr, val) {
+        if (addr >= 0x6000) {
+            const s = (addr >> 13) - 3;
+            if (this.slotRam[s] && this.ramWritable()) this.ramAll[this.slotOff[s] + (addr & 0x1FFF)] = val;
+            return;
+        }
+        if (addr >= 0x5C00) {
+            if (this.exMode !== 3) this.exram[addr & 0x3FF] = val;
+            return;
+        }
+        if (addr >= 0x5120 && addr <= 0x512B) {
+            const i = addr - 0x5120;
+            this.chrRegs[i] = (this.chrHi << 8) | val;
+            this.lastB = i >= 8;
+            this.updateChr();
+            return;
+        }
+        if (addr >= 0x5113 && addr <= 0x5117) {
+            this.prgReg[addr - 0x5113] = val;
+            this.updateBanks();
+            return;
+        }
+        if (addr >= 0x5000 && addr <= 0x5015) { this.writeAudio(addr, val); return; }
+        switch (addr) {
+            case 0x5100: this.prgMode = val & 3; this.updateBanks(); break;
+            case 0x5101: this.chrMode = val & 3; this.updateChr(); break;
+            case 0x5102: this.prot1 = val & 3; break;
+            case 0x5103: this.prot2 = val & 3; break;
+            case 0x5104: this.exMode = val & 3; break;
+            case 0x5105: this.ntMap = val; break;
+            case 0x5106: this.fillTile = val; break;
+            case 0x5107: this.fillAttr = val & 3; break;
+            case 0x5130: this.chrHi = val & 3; break;
+            case 0x5200: this.splitCtl = val; break;
+            case 0x5201: this.splitScroll = val; break;
+            case 0x5202: this.splitBank = val; break;
+            case 0x5203: this.irqCompare = val; break;
+            case 0x5204: this.irqEnabled = (val & 0x80) !== 0; this.updateIrq(); break;
+            case 0x5205: this.mulA = val; break;
+            case 0x5206: this.mulB = val; break;
+        }
+    }
+
+    // ---- PPU bus ----
+    // $2000-$3EFF through $2007
+    ntRead(addr) {
+        const src = (this.ntMap >> ((addr >> 9) & 6)) & 3;
+        const o = addr & 0x3FF;
+        if (src < 2) return this.nes.ppu.vram[(src << 10) | o];
+        if (src === 2) return this.exMode <= 1 ? this.exram[o] : 0;
+        return o >= 0x3C0 ? this.fillAttr * 0x55 : this.fillTile;
+    }
+
+    ntWrite(addr, val) {
+        const src = (this.ntMap >> ((addr >> 9) & 6)) & 3;
+        const o = addr & 0x3FF;
+        if (src < 2) this.nes.ppu.vram[(src << 10) | o] = val;
+        else if (src === 2 && this.exMode <= 1) this.exram[o] = val;
+    }
+
+    // Background nametable fetch (rendering)
+    ntFetch(v, slot, line) {
+        const sc = this.splitCtl;
+        if ((sc & 0x80) && this.exMode <= 1 && ((sc & 0x40) ? slot >= (sc & 0x1F) : slot < (sc & 0x1F))) {
+            const s = this.splitScroll;
+            let y = s + line;
+            if (s < 240) { if (y >= 240) y -= 240; } else if (y >= 256) y -= 256;
+            const col = slot & 31;
+            this.tileMode = 2;
+            this.tileFy = y & 7;
+            this.tileOff = ((this.splitBank << 2) % this.chrBanks1) << 10;
+            const at = this.exram[0x3C0 | ((y >> 5) << 3) | (col >> 2)];
+            this.tilePal = (at >> (((y >> 2) & 4) | (col & 2))) & 3;
+            return this.exram[((y >> 3) << 5) | col];
+        }
+        if (this.exMode === 1) {
+            const e = this.exram[v & 0x3FF];
+            this.tileMode = 1;
+            this.tilePal = e >> 6;
+            this.tileOff = (((((this.chrHi & 3) << 6) | (e & 0x3F)) << 2) % this.chrBanks1) << 10;
+        } else {
+            this.tileMode = 0;
+        }
+        return this.ntRead(0x2000 | (v & 0xFFF));
+    }
+
+    atFetch(v) {
+        if (this.tileMode !== 0) return this.tilePal;
+        const src = (this.ntMap >> ((v >> 9) & 6)) & 3;
+        if (src === 3) return this.fillAttr;
+        const o = 0x3C0 | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
+        let at = src < 2 ? this.nes.ppu.vram[(src << 10) | o] : (this.exMode <= 1 ? this.exram[o] : 0);
+        if (v & 0x40) at >>= 4;
+        if (v & 2) at >>= 2;
+        return at & 3;
+    }
+
+    bgRead(addr) {
+        const t = this.tileMode;
+        if (t === 1) return this.chrData[this.tileOff + (addr & 0xFFF)];
+        if (t === 2) return this.chrData[this.tileOff + ((addr & 0xFF8) | this.tileFy)];
+        const map = (this.nes.ppu.ctrl & 0x20) ? this.mapB : this.mapA;
+        return this.chrData[map[addr >> 10] + (addr & 0x3FF)];
+    }
+
+    sprRead(addr) {
+        return this.chrData[this.mapA[addr >> 10] + (addr & 0x3FF)];
+    }
+
+    // ---- savestate ----
+    saveRegs() {
+        return {
+            prgMode: this.prgMode, chrMode: this.chrMode, prot1: this.prot1, prot2: this.prot2,
+            exMode: this.exMode, ntMap: this.ntMap, fillTile: this.fillTile, fillAttr: this.fillAttr,
+            prgReg: Array.from(this.prgReg), chrRegs: Array.from(this.chrRegs), chrHi: this.chrHi, lastB: this.lastB,
+            mulA: this.mulA, mulB: this.mulB,
+            tileMode: this.tileMode, tileOff: this.tileOff, tilePal: this.tilePal, tileFy: this.tileFy,
+            splitCtl: this.splitCtl, splitScroll: this.splitScroll, splitBank: this.splitBank,
+            irqCompare: this.irqCompare, irqEnabled: this.irqEnabled, irqPending: this.irqPending,
+            inFrame: this.inFrame, irqCounter: this.irqCounter, lastDetect: this.lastDetect,
+            audio: { p1: this.pulse1.save(), p2: this.pulse2.save(), pcm: this.pcm, pcmIrqEn: this.pcmIrqEn,
+                pcmTrip: this.pcmTrip, pcmMode: this.pcmMode, apuPar: this.apuPar, frameCnt: this.frameCnt },
+            exram: Array.from(this.exram), ramHi: Array.from(this.ramAll.subarray(8192))
+        };
+    }
+
+    loadRegs(r) {
+        this.prgMode = r.prgMode & 3; this.chrMode = r.chrMode & 3;
+        this.prot1 = r.prot1 & 3; this.prot2 = r.prot2 & 3;
+        this.exMode = r.exMode & 3; this.ntMap = r.ntMap & 0xFF;
+        this.fillTile = r.fillTile & 0xFF; this.fillAttr = r.fillAttr & 3;
+        for (let i = 0; i < 5; i++) this.prgReg[i] = (r.prgReg && r.prgReg[i]) & 0xFF;
+        for (let i = 0; i < 12; i++) this.chrRegs[i] = (r.chrRegs && r.chrRegs[i]) & 0x3FF;
+        this.chrHi = r.chrHi & 3; this.lastB = !!r.lastB;
+        this.mulA = r.mulA & 0xFF; this.mulB = r.mulB & 0xFF;
+        this.tileMode = (r.tileMode | 0) % 3; this.tilePal = r.tilePal & 3; this.tileFy = r.tileFy & 7;
+        const off = r.tileOff | 0;
+        this.tileOff = (off >= 0 && off + 4096 <= this.chrData.length) ? off & ~0x3FF : 0;
+        this.splitCtl = r.splitCtl & 0xFF; this.splitScroll = r.splitScroll & 0xFF; this.splitBank = r.splitBank & 0xFF;
+        this.irqCompare = r.irqCompare & 0xFF; this.irqEnabled = !!r.irqEnabled; this.irqPending = !!r.irqPending;
+        this.inFrame = !!r.inFrame; this.irqCounter = r.irqCounter & 0xFF;
+        this.lastDetect = typeof r.lastDetect === 'number' && isFinite(r.lastDetect) ? r.lastDetect : -1e9;
+        this.lineIrq = this.irqEnabled;      // the CPU saves its own IRQ line state
+        const a = r.audio || {};
+        this.pulse1.load(a.p1); this.pulse2.load(a.p2);
+        this.pcm = a.pcm & 0xFF; this.pcmIrqEn = !!a.pcmIrqEn; this.pcmTrip = !!a.pcmTrip; this.pcmMode = a.pcmMode & 1;
+        this.apuPar = a.apuPar & 1;
+        const fc = a.frameCnt | 0;
+        this.frameCnt = (fc >= 1 && fc <= MMC5_FRAME_CYCLES) ? fc : MMC5_FRAME_CYCLES;
+        this.mixAudio();
+        this.exram.fill(0);
+        if (Array.isArray(r.exram) && r.exram.length === 1024) this.exram.set(r.exram);
+        this.ramAll.fill(0, 8192);
+        if (Array.isArray(r.ramHi) && r.ramHi.length === 65536 - 8192) this.ramAll.set(r.ramHi, 8192);
+    }
+}
+
+// ----------------------------------------------------------------------------
 // VRC6 (mappers 24 = VRC6a, 26 = VRC6b with A0/A1 swapped).  Normalised regs:
 //  $8000-$8003 16 KB PRG at $8000 (4 bits) | $C000-$C003 8 KB PRG at $C000
 //  (5 bits), $E000 fixed last | $B003 bit7 PRG RAM enable (off at power-on),
@@ -1480,6 +1983,7 @@ class Mapper69 extends Mapper {
 }
 
 Object.assign(MAPPER_CLASSES, {
+    5: Mapper5,
     10: Mapper10,
     21: Mapper21,
     22: Mapper22,

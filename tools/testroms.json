@@ -157,7 +157,13 @@
    {"path":"mmc3_irq_tests/3.A12_clocking.nes","method":"screen","frames":1500},
    {"path":"mmc3_irq_tests/4.Scanline_timing.nes","method":"screen","frames":1500},
    {"path":"mmc3_irq_tests/5.MMC3_rev_A.nes","method":"screen","frames":1500,"note":"revision-exclusive: at most one of rev A / rev B can pass","expectedFail":"MMC3 revision A IRQ behaviour; the core emulates revision B (Sharp)"},
-   {"path":"mmc3_irq_tests/6.MMC3_rev_B.nes","method":"screen","frames":1500,"note":"revision-exclusive: at most one of rev A / rev B can pass"}
+   {"path":"mmc3_irq_tests/6.MMC3_rev_B.nes","method":"screen","frames":1500,"note":"revision-exclusive: at most one of rev A / rev B can pass"},
+   {"path":"mmc5test_v2/mmc5test.nes","method":"visual","frames":120,"known":{"db899498a85e":{"status":"PASS","message":"OBJ 01234567 / BG 89AB / DATA 89AB89AB (8x16: sprites set A, BG set B, $2007 last written B), checked by eye"}},"note":"MMC5 CHR bank sets: power-on state = 8x16 sprites (OBJ set A, BG set B, $2007 last written = B)"},
+   {"path":"mmc5test_v2/mmc5test.nes","id":"mmc5test_v2/mmc5test.nes#start","buttons":["start"],"buttonsFrom":60,"method":"visual","frames":120,"known":{"96cba54797af":{"status":"PASS","message":"OBJ 0123 / BG 4567 / DATA 89AB89AB (8x8: set A for OBJ and BG, $2007 last written B), checked by eye"}},"note":"Start held: 8x8 sprites (set A for OBJ and BG, $2007 still B)"},
+   {"path":"mmc5test_v2/mmc5test.nes","id":"mmc5test_v2/mmc5test.nes#select","buttons":["select"],"buttonsFrom":60,"method":"visual","frames":120,"known":{"20185994f03d":{"status":"PASS","message":"BG CDEF from ExRAM 4K bank 3, diagonal palettes (extended attributes), checked by eye"}},"note":"Select held: ExRAM mode 1 (extended attributes, diagonal palette pattern)"},
+   {"path":"mmc5test_v2/mmc5test.nes","id":"mmc5test_v2/mmc5test.nes#up","buttons":["up"],"buttonsFrom":60,"method":"visual","frames":120,"known":{"4df474f51f6c":{"status":"PASS","message":"whole screen tile $25 in colour 3 showing bank 8 (fill mode, BG set B), sprites 01234567, checked by eye"}},"note":"Up held: $5105 = $FF (fill mode, whole screen tile $25 / colour 3)"},
+   {"path":"exram/mmc5exram.nes","method":"visual","frames":300,"known":{"7916ca5b7e77":{"status":"PASS","message":"text and colour bars drawn by code running from ExRAM, checked by eye"}},"note":"MMC5: code copied to ExRAM (mode 2) and executed from $5C00; copper bars under the text"},
+   {"path":"mmc5test/mmc5test.nes","method":"visual","frames":300,"note":"MMC5 scanline IRQ at line 159 ($5203=$9F) switches to the CIRAM 1 nametable via $2006; no source/readme, not judged"}
   ],
   "input": [
    {"path":"read_joy3/thorough_test.nes","method":"screen","frames":6000,"note":"CNROM; DMC/controller-read conflict test (read_joy.inc)"},
@@ -171,7 +177,7 @@
   {"path":"instr_test-v3, nes_instr_test, blargg_nes_cpu_test5","reason":"older versions of the CPU instruction tests, superseded by instr_test-v5 (not run to keep runtime down)"},
   {"path":"instr_test-v5/rom_singles combined duplicates: cpu_interrupts_v2/cpu_interrupts.nes, instr_misc/instr_misc.nes, instr_timing/instr_timing.nes, apu_test/apu_test.nes, ppu_vbl_nmi/ppu_vbl_nmi.nes","reason":"combined multi-test ROMs; the rom_singles variants are listed instead so failures are specific"},
   {"path":"read_joy3/test_buttons.nes","reason":"interactive (asks the user to press buttons)"},
-  {"path":"MMC1_A12, exram, fdsirqtests, m22chrbankingtest, mmc5test, mmc5test_v2, nrom368, dpcmletterbox, scanline, scanline-a1, PaddleTest3, vaus-test, blargg_litewall, nmi_sync, oam3, other/*","reason":"unsupported mappers (MMC5, FDS, VRC2/4, ...), peripherals, or demos / visual checks"},
+  {"path":"MMC1_A12, fdsirqtests, m22chrbankingtest, nrom368, dpcmletterbox, scanline, scanline-a1, PaddleTest3, vaus-test, blargg_litewall, nmi_sync, oam3, other/*","reason":"unsupported mappers (MMC5, FDS, VRC2/4, ...), peripherals, or demos / visual checks"},
   {"path":"tutor, stomper, ...","reason":"games / demos"}
  ],
  "codeTables": {

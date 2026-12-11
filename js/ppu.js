@@ -19,6 +19,8 @@
 // MMC3-style IRQs: a mapper with a12Rise() gets one call per filtered rising
 // edge of PPU address line A12 (rendering fetches and CPU $2006/$2007
 // accesses); dotsToNextEvent() predicts the next rise so the CPU syncs in time.
+// MMC5-style mappers (setExtHook) take over nametable, attribute and pattern
+// fetches (background and sprites separately) through renderRangeExt().
 // PAL (setRegion('pal')): 312 lines (pre-render line 311), no odd-frame skip,
 // red/green emphasis bits swapped; the 16/5 dot ratio lives in NES.dotFor().
 const NMI_DELAY_DOTS = 2;       // NMI edge -> latched by the CPU (a $2002 read or NMI disable within this window suppresses it)
@@ -81,11 +83,29 @@ class PPU {
         this.a12High = false;
         this.a12LowSince = -1e15;
 
+        // MMC5-style fetch hook (mapper with ntFetch(), or null), see renderRangeExt
+        this.extMapper = null;
+
         this.powerOn();
     }
 
     setA12Hook(mapper) {
         this.a12Mapper = mapper;
+    }
+
+    // Optional mapper fetch hooks (MMC5). A mapper given here must provide:
+    //   ntFetch(v, slot, line)  background nametable byte for VRAM address v (slot 0-33 = tile
+    //                           position in the line, slots 0-1 are fetched at dots 321-336 of the
+    //                           previous line; line = scanline the tile is shown on)
+    //   atFetch(v)              palette (0-3) of the tile from the last ntFetch
+    //   bgRead(addr)            background pattern byte ($0000-$1FFF, PPUCTRL table bit included)
+    //   sprRead(addr)           sprite pattern byte
+    //   ntRead(addr) / ntWrite(addr, val)   $2000-$3EFF through $2007
+    //   ppuScanline(sl)         scanline detection at dot 4 of rendered lines 0-239
+    //   lineIrq                 true while the mapper wants the CPU synced at every dot 4 (IRQ armed)
+    // With no hook the normal paths run unchanged (one null check per renderRange call).
+    setExtHook(mapper) {
+        this.extMapper = mapper;
     }
 
     // Power-on state. Palette RAM gets the values of a real console (the
@@ -471,6 +491,7 @@ class PPU {
         if (addr < 0x2000) {
             return this.nes.mapper.ppuRead(addr);
         } else if (addr < 0x3F00) {
+            if (this.extMapper !== null) return this.extMapper.ntRead(addr);
             return this.vram[this.mirrorAddress(addr)];
         } else {
             return this.readPalette(addr);
@@ -482,7 +503,8 @@ class PPU {
         if (addr < 0x2000) {
             this.nes.mapper.ppuWrite(addr, val);
         } else if (addr < 0x3F00) {
-            this.vram[this.mirrorAddress(addr)] = val;
+            if (this.extMapper !== null) this.extMapper.ntWrite(addr, val);
+            else this.vram[this.mirrorAddress(addr)] = val;
         } else {
             this.writePalette(addr, val);
         }
@@ -615,6 +637,18 @@ class PPU {
             }
             if (t >= 0 && t < d) d = t;
         }
+        if (this.extMapper !== null && this.extMapper.lineIrq && (this.mask & 0x18) !== 0) {
+            // MMC5 scanline detection at dot 4 of the next rendered line 0-239
+            let t;
+            if (sl < 240 && c <= 4) t = 4 - c;
+            else {
+                const line = sl < 239 ? sl + 1 : 0;
+                let start = line * 341 - pos - 1;
+                if (start < 0) start += FRAME;
+                t = start + 4;
+            }
+            if (t < d) d = t;
+        }
         return d + 1;
     }
 
@@ -721,6 +755,7 @@ class PPU {
     // 321-336 of a rendering line, plus pixel output on visible lines.
     // Rendering must be enabled.
     renderRange(c0, c1) {
+        if (this.extMapper !== null) { this.renderRangeExt(c0, c1); return; }
         const sl = this.scanline;
         const mapper = this.nes.mapper;
         if (c0 === 321 && sl < 240) this.fetchSprites();
@@ -810,6 +845,73 @@ class PPU {
                 } else {
                     y++;
                 }
+                v = (v & ~0x03E0) | (y << 5);
+            }
+        }
+
+        this.v = v;
+        this.ntByte = ntByte; this.atByte = atByte; this.tileLo = tileLo;
+
+        if (sl < 240 && c0 <= 256) this.drawPixels(c0 - 1, c1 - 1);
+    }
+
+    // renderRange for a mapper with fetch hooks (setExtHook): the same dot
+    // schedule, but nametable / attribute / pattern fetches go through the
+    // mapper, which also sees the tile position (vertical split) and gets the
+    // scanline detection at dot 4.
+    renderRangeExt(c0, c1) {
+        const sl = this.scanline;
+        const m = this.extMapper;
+        if (c0 <= 4 && c1 > 4 && sl < 240) m.ppuScanline(sl);
+        if (c0 === 321 && sl < 240) this.fetchSprites();
+
+        const bgLine = this.bgLine;
+        const bgTable = (this.ctrl & 0x10) << 8;
+        const nextLine = sl === this.preLine ? 0 : sl + 1;
+        let v = this.v;
+        let ntByte = this.ntByte, atByte = this.atByte, tileLo = this.tileLo;
+
+        let d = c0;
+        if ((d & 1) === 0 && (d & 7) !== 0) d++;
+        for (; d < c1; d++) {
+            switch (d & 7) {
+                case 1: {
+                    const slot = d < 321 ? (d + 15) >> 3 : (d - 321) >> 3;
+                    ntByte = m.ntFetch(v, slot, d < 321 ? sl : nextLine);
+                    break;
+                }
+                case 3:
+                    atByte = m.atFetch(v);
+                    break;
+                case 5:
+                    tileLo = m.bgRead(bgTable + (ntByte << 4) + ((v >> 12) & 7));
+                    break;
+                case 7: {
+                    const tileHi = m.bgRead(bgTable + (ntByte << 4) + ((v >> 12) & 7) + 8);
+                    let p = d < 321 ? ((d + 15) & ~7) : (d - 321) & ~7;
+                    const a = atByte << 2;
+                    for (let b = 7; b >= 0; b--, p++) {
+                        const pix = ((tileLo >> b) & 1) | (((tileHi >> b) & 1) << 1);
+                        bgLine[p] = pix !== 0 ? (a | pix) : 0;
+                    }
+                    break;
+                }
+                case 0:
+                    if ((v & 0x001F) === 31) v = (v & ~0x001F) ^ 0x0400;
+                    else v++;
+                    break;
+            }
+        }
+
+        if (c1 === 257) {
+            if ((v & 0x7000) !== 0x7000) {
+                v += 0x1000;
+            } else {
+                v &= ~0x7000;
+                let y = (v & 0x03E0) >> 5;
+                if (y === 29) { y = 0; v ^= 0x0800; }
+                else if (y === 31) y = 0;
+                else y++;
                 v = (v & ~0x03E0) | (y << 5);
             }
         }
@@ -965,8 +1067,14 @@ class PPU {
                 addr = table + (tileNum << 4) + row;
             }
 
-            let lo = mapper.ppuRead(addr & 0x1FFF);
-            let hi = mapper.ppuRead((addr + 8) & 0x1FFF);
+            let lo, hi;
+            if (this.extMapper === null) {
+                lo = mapper.ppuRead(addr & 0x1FFF);
+                hi = mapper.ppuRead((addr + 8) & 0x1FFF);
+            } else {
+                lo = mapper.sprRead(addr & 0x1FFF);
+                hi = mapper.sprRead((addr + 8) & 0x1FFF);
+            }
 
             if (attr & 0x40) {
                 lo = REVERSE_BYTE[lo];
