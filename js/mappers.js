@@ -1708,6 +1708,83 @@ class Mapper19 extends Mapper {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Mapper 85 - Konami VRC7 (NESdev wiki "VRC7", "VRC IRQ").  Registers (the
+// second register of each pair is selected by A4 on VRC7a / submapper 2 and by
+// A3 on VRC7b / submapper 1; submapper 0 accepts either line, i.e. A3 | A4):
+//  $8000 / $8010|$8008  8 KB PRG at $8000 / $A000 (6 bits)
+//  $9000               8 KB PRG at $C000 (6 bits);  $E000-$FFFF fixed last
+//  $9010 / $9030       audio register select / data (A4 + A5, see VRC7 audio)
+//  $A000-$D010         1 KB CHR banks 0-7 (8 bits): $A000, $A010, $B000, ...
+//  $E000               bits 0-1 mirroring (0 V, 1 H, 2 single lower, 3 single
+//                      upper), bit 6 sound silence/reset, bit 7 PRG-RAM enable
+//  $E010 IRQ latch, $F000 IRQ control, $F010 IRQ acknowledge (VrcIrq)
+// 8 KB PRG RAM at $6000-$7FFF (disabled at power-on until $E000 bit 7 is set).
+// ----------------------------------------------------------------------------
+class Mapper85 extends Mapper {
+    constructor(nes) {
+        super(nes);
+        this.id = 85;
+        this.submapper = 0;
+        this.prgReg = new Uint8Array(3);
+        this.chrReg = new Uint8Array(8);
+        this.ctrl = 0;
+        this.irq = new VrcIrq(this);
+    }
+
+    reset() {
+        this.prgReg.fill(0); this.chrReg.fill(0);
+        this.ctrl = 0;
+        this.prgRamEnabled = false;
+        this.irq.reset();
+        this.irq.setLine(false);
+    }
+
+    updateBanks() {
+        for (let i = 0; i < 3; i++) this.setPrg8(i, this.prgReg[i]);
+        this.setPrg8(3, this.prgBanks8 - 1);
+        for (let i = 0; i < 8; i++) this.setChr1(i, this.chrReg[i]);
+    }
+
+    writeCtrl(val) {
+        this.ctrl = val;
+        if (!this.fourScreen) this.mirroring = [1, 0, 2, 3][val & 3];
+        this.prgRamEnabled = (val & 0x80) !== 0;
+    }
+
+    writeRegister(addr, val) {
+        const sub = this.submapper;
+        const line = sub === 1 ? 0x08 : sub === 2 ? 0x10 : 0x18;
+        const hi = addr & 0xF000;
+        if (hi === 0x9000 && (addr & 0x10)) { this.writeAudio(addr, val); return; }
+        const idx = (addr & line) ? 1 : 0;
+        switch (hi) {
+            case 0x8000: this.prgReg[idx] = val & 0x3F; this.updateBanks(); break;
+            case 0x9000: if (!idx) { this.prgReg[2] = val & 0x3F; this.updateBanks(); } break;
+            case 0xA000: case 0xB000: case 0xC000: case 0xD000:
+                this.chrReg[((hi - 0xA000) >> 11) | idx] = val; this.updateBanks(); break;
+            case 0xE000: if (idx) this.irq.latch = val; else this.writeCtrl(val); break;
+            case 0xF000: if (idx) this.irq.acknowledge(); else this.irq.writeControl(val); break;
+        }
+    }
+
+    writeAudio(addr, val) {}
+
+    cpuClock(cycles) { this.irq.clock(cycles); }
+
+    saveRegs() {
+        return { prgReg: Array.from(this.prgReg), chrReg: Array.from(this.chrReg), ctrl: this.ctrl, irq: this.irq.save() };
+    }
+
+    loadRegs(r) {
+        for (let i = 0; i < 3; i++) this.prgReg[i] = (r.prgReg && r.prgReg[i]) & 0x3F;
+        for (let i = 0; i < 8; i++) this.chrReg[i] = (r.chrReg && r.chrReg[i]) & 0xFF;
+        this.ctrl = r.ctrl & 0xFF;                // mirroring itself is restored by loadBase
+        this.prgRamEnabled = (this.ctrl & 0x80) !== 0;
+        this.irq.load(r.irq);
+    }
+}
+
 // END block: Namco 163 / VRC7
 // ============================================================================
 
@@ -1720,5 +1797,6 @@ Object.assign(MAPPER_CLASSES, {
     24: Mapper24,
     25: Mapper25,
     26: Mapper26,
+    85: Mapper85,
     69: Mapper69
 });

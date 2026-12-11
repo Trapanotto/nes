@@ -447,9 +447,92 @@ function n163Ppu() {
     eq(nes.apu.expAudio, null, 'NROM: no expansion audio');
 }
 
+// ============================ VRC7 ==========================================
+// second register of a pair: A4 ($x010) on VRC7a / submapper 2, A3 ($x008) on
+// VRC7b / submapper 1; submapper 0 must accept both.
+const VRC7_VARIANTS = [[0, 0x10], [0, 0x08], [1, 0x08], [2, 0x10]];
+function vrc7Banking() {
+    for (const [sub, B] of VRC7_VARIANTS) {
+        const tag = `VRC7 sub${sub} +$${B.toString(16)}`;
+        const t = make('Mapper85', 512, 256, sub), m = t.m, w = (a, v) => m.cpuWrite(a, v);
+        checkPrg(t, [0, 0, 0, 63], `${tag} power-on`);
+        w(0x8000, 5); w(0x8000 + B, 7); w(0x9000, 9);
+        checkPrg(t, [5, 7, 9, 63], `${tag} prg`);
+        w(0x8000, 0xFF); w(0x8000 + B, 0x40 | 3); w(0x9000, 0xC0 | 62);
+        checkPrg(t, [63, 3, 62, 63], `${tag} prg 6-bit`);
+        const chr = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0xFF];
+        const addrs = [0xA000, 0xA000 + B, 0xB000, 0xB000 + B, 0xC000, 0xC000 + B, 0xD000, 0xD000 + B];
+        for (let i = 0; i < 8; i++) w(addrs[i], chr[i]);
+        for (let s = 0; s < 8; s++) for (const off of [0, 0x3FF]) {
+            eq(m.ppuRead(s * 0x400 + off), t.chr[chr[s] * 1024 + off], `${tag} chr slot ${s}`);
+        }
+        // the other address line is not decoded on a fixed variant
+        if (sub !== 0) {
+            const other = B === 0x10 ? 0x08 : 0x10;
+            w(0x8000 + other, 12); checkPrg(t, [12, 3, 62, 63], `${tag} $80${other.toString(16)} = PRG0 (line not decoded)`);
+        }
+        // $E000: mirroring, PRG-RAM enable
+        for (const [v, mir] of [[0, 1], [1, 0], [2, 2], [3, 3]]) { w(0xE000, v); eq(m.mirroring, mir, `${tag} mirroring ${v}`); }
+        w(0xE000, 0); w(0x6123, 0x5A); eq(m.cpuRead(0x6123), 0, `${tag} PRG RAM disabled at power-on/bit7=0`);
+        w(0xE000, 0x80); w(0x6123, 0x5A); eq(m.cpuRead(0x6123), 0x5A, `${tag} PRG RAM enabled`);
+        w(0xE000, 0x00); eq(m.cpuRead(0x6123), 0, `${tag} PRG RAM disabled again`);
+        w(0xE000, 0x80); eq(m.cpuRead(0x6123), 0x5A, `${tag} PRG RAM kept`);
+        // audio ports do not touch banking
+        w(0x9010, 0x30); w(0x9030, 0x10);
+        checkPrg(t, [12 * (sub !== 0) + 63 * (sub === 0), 3, 62, 63], `${tag} prg unchanged by audio writes`);
+    }
+}
+
+function vrc7Irq() {
+    for (const [sub, B] of VRC7_VARIANTS) {
+        const tag = `VRC7 sub${sub} +$${B.toString(16)}`;
+        const mk = () => make('Mapper85', 128, 128, sub);
+        const latch = (t, v) => t.m.cpuWrite(0xE000 + B, v);
+        const ctrl = (t, v) => t.m.cpuWrite(0xF000, v);
+        const ack = t => t.m.cpuWrite(0xF000 + B, 0);
+        for (const L of [0, 0x80, 0xF0, 0xFF]) {
+            let t = mk(); latch(t, L); ctrl(t, 0x06);
+            eq(cyclesToIrq(t, 400), 256 - L, `${tag} cycle mode latch ${L}`);
+            t = mk(); latch(t, L); ctrl(t, 0x02);
+            eq(cyclesToIrq(t, 40000), Math.ceil(341 * (256 - L) / 3), `${tag} scanline mode latch ${L}`);
+        }
+        let t = mk(); latch(t, 0xF0); ctrl(t, 0x07);
+        eq(cyclesToIrq(t, 100), 16, `${tag} first irq`);
+        ack(t); eq(irqOn(t), false, `${tag} ack clears`);
+        eq(cyclesToIrq(t, 100), 16, `${tag} A=1 keeps counting from the reload`);
+        t = mk(); latch(t, 0xF0); ctrl(t, 0x06); cyclesToIrq(t, 100); ack(t);
+        eq(cyclesToIrq(t, 1000), -1, `${tag} A=0: disabled after ack`);
+        t = mk(); latch(t, 0xF0); ctrl(t, 0x04); eq(cyclesToIrq(t, 1000), -1, `${tag} E=0 no irq`);
+        t = mk(); latch(t, 0x20); ctrl(t, 0x02); t.m.cpuClock(5000);
+        const st = JSON.parse(JSON.stringify(t.m.saveState()));
+        const c1 = cyclesToIrq(t, 40000);
+        const u = mk(); ok(u.m.loadState(st), `${tag} irq state loads`);
+        eq(cyclesToIrq(u, 40000), c1, `${tag} irq timing survives savestate`);
+    }
+}
+
+function vrc7SaveState() {
+    const t = make('Mapper85', 512, 256, 0), m = t.m, w = (a, v) => m.cpuWrite(a, v);
+    w(0x8000, 1); w(0x8010, 2); w(0x9000, 3);
+    for (let i = 0; i < 8; i++) w([0xA000, 0xA010, 0xB000, 0xB010, 0xC000, 0xC010, 0xD000, 0xD010][i], 10 + i);
+    w(0xE000, 0x83); w(0x6000, 0x99);
+    const st = JSON.parse(JSON.stringify(m.saveState()));
+    const u = make('Mapper85', 512, 256, 0);
+    ok(u.m.loadState(st), 'VRC7 state loads');
+    checkPrg(u, [1, 2, 3, 63], 'VRC7 state prg');
+    for (let s = 0; s < 8; s++) eq(u.m.ppuRead(s * 0x400 + 7), t.chr[(10 + s) * 1024 + 7], `VRC7 state chr ${s}`);
+    eq(u.m.mirroring, 3, 'VRC7 state mirroring'); eq(u.m.cpuRead(0x6000), 0x99, 'VRC7 state prg ram');
+    const f = JSON.parse(JSON.stringify(st)); f.mapper = 24;
+    eq(make('Mapper85', 512, 256, 0).m.loadState(f), false, 'VRC7 rejects foreign state');
+    // header mirroring stays until the first $E000 write, also across a savestate
+    const h = new C.Mapper85(fakeNes()); h.load(randBytes(65536, 5), randBytes(65536, 6), 0, false);
+    const h2 = new C.Mapper85(fakeNes()); h2.load(randBytes(65536, 5), randBytes(65536, 6), 0, false);
+    h2.loadState(JSON.parse(JSON.stringify(h.saveState()))); eq(h2.mirroring, 0, 'VRC7 header mirroring survives state');
+}
+
 // ============================ run ===========================================
-const tests = [n163Banking, n163PrgRam, n163Irq, n163RamPort, n163Sound, n163SaveState, n163Ppu];
-if (typeof global.vrc7Tests === 'function') tests.push(...global.vrc7Tests());
+const tests = [n163Banking, n163PrgRam, n163Irq, n163RamPort, n163Sound, n163SaveState, n163Ppu,
+    vrc7Banking, vrc7Irq, vrc7SaveState];
 for (const f of tests) {
     try { f(); } catch (e) { failures++; console.log(`FAIL ${f.name} threw: ${e.stack}`); }
 }
