@@ -1453,3 +1453,465 @@ Object.assign(MAPPER_CLASSES, {
     26: Mapper26,
     69: Mapper69
 });
+
+// ============================================================================
+// Famicom Disk System (RAM adapter + disk drive), registry key 20 (fwNES).
+// Behaviour per the NESdev wiki pages "Family Computer Disk System",
+// "FDS disk format", "FDS file format" and "FDS audio".
+//
+// Memory: $6000-$DFFF 32 KB PRG RAM, $E000-$FFFF BIOS (8 KB, supplied by the
+// user via nes.setFdsBios), 8 KB CHR RAM, mirroring from $4025 bit 3.
+// Registers (ioRead / cpuWrite, reached through the NES bus for $4020-$5FFF):
+//  $4020/$4021 timer reload lo/hi (not gated by $4023)
+//  $4022 timer control: bit0 repeat, bit1 enable (writing with bit1 set copies
+//        the reload value into the counter; bit1 clear stops it and acks)
+//  $4023 bit0 disk I/O enable (0: $4025 := $06, timer + transfer IRQs off and
+//        acknowledged, $4026 := $7F), bit1 sound enable (0: audio reset)
+//  $4024 write data (acks the byte-transfer flag / IRQ)
+//  $4025 bit0 scan (0 = reset), bit1 motor (1 = stop), bit2 1 = read / 0 = write,
+//        bit3 mirroring (1 = horizontal), bit4 CRC transfer, bit5 always 1,
+//        bit6 CRC/transfer enable (0 resets CRC and the gap detector), bit7 IRQ
+//        on byte transfer.  Writing it acknowledges the transfer IRQ.
+//  $4026 external connector output
+//  $4030 status: bit0 timer IRQ, bit3 = $4025.3, bit4 CRC error, bit6 end of
+//        head, bit7 byte transfer flag.  Reading acks the timer IRQ only.
+//  $4031 read data (acks the byte-transfer flag / IRQ)
+//  $4032 drive status: bit0 no disk, bit1 not ready, bit2 write protected/no disk
+//  $4033 bit7 battery good (only while the motor runs), bits 0-6 = $4026 inputs
+//  $4040-$408A, $4090/$4092 audio (FdsAudio below)
+//
+// Timer: every CPU cycle while enabled: if counter == 0 { IRQ, counter =
+// reload, enable = repeat } else counter--.  So reload R fires R+1 cycles
+// after the enabling write's cycle (R = 0: on the next cycle, and with repeat
+// on every cycle).  A register access in CPU cycle k sees the state after the
+// tick of cycle k (same contract as the APU, see nes.js).
+//
+// Disk: each side (65500 bytes in the .fds image, no gaps / CRCs) is turned
+// into the byte stream the drive delivers: 28300 bits of gap (3537 zero
+// bytes), then per block a start mark $80, the block, its CRC-16/KERMIT
+// (over start mark + block, little endian) and a 976-bit gap (122 zero
+// bytes); the rest of the side is zero.  One byte passes the head every
+// 1792 master clocks = 149 1/3 CPU cycles.  Drive model (simplified):
+// running = disk inserted && scan (bit0) && motor (bit1 = 0).  When the drive
+// starts running the head needs FDS_SPINUP cycles to reach the start of the
+// side (ready flag 0 from then on), then the stream passes byte by byte; at
+// its end the ready flag goes back to 1 and $4030 bit 6 is set; any stop
+// returns the head to the start.  Read mode with $4025 bit6 = 1 waits for the
+// first non-zero byte (the start mark, no transfer) and then sets the
+// transfer flag for every byte; the CRC accumulator covers start mark, data
+// and the two CRC bytes, $4030 bit 4 is set if it is non-zero after the
+// second CRC byte.  Write mode sets the transfer flag every byte and writes
+// $4024 (bit6 = 1) or $00 (bit6 = 0); with $4025 bit 4 set it writes the CRC
+// of the block written since the last start mark instead.  Writes change the
+// in-memory stream of the side (getDiskChanges / getDiskImage export them).
+// NOT emulated: the DRAM refresh watchdog IRQ ($4030 bit 1), $4025 bit 5 = 0
+// effects, bit-level misalignment, exact head-return timing.
+// ============================================================================
+const FDS_SIDE_SIZE = 65500;
+const FDS_LEAD_GAP = 3537;            // 28300 bits of gap before the first block
+const FDS_BLOCK_GAP = 122;            // 976 bits between blocks
+const FDS_STREAM_MIN = 81920;         // bytes per side in the stream (~6.8 s per pass, room for appended files)
+const FDS_BYTE_THIRDS = 448;          // 149 1/3 CPU cycles per byte, in thirds of a cycle
+const FDS_SPINUP = 50000;             // CPU cycles from motor start until the head is at the start of the side
+const FDS_INSERT_DELAY = 1000000;     // CPU cycles a swapped disk stays out (~0.56 s), so games notice the change
+const FDS_CRC_TABLE = new Uint16Array(256);
+for (let n = 0; n < 256; n++) {       // CRC-16/KERMIT: reflected poly 0x1021 (0x8408), init 0
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (c >>> 1) ^ 0x8408 : c >>> 1;
+    FDS_CRC_TABLE[n] = c;
+}
+function fdsCrc(crc, b) { return (crc >>> 8) ^ FDS_CRC_TABLE[(crc ^ b) & 0xFF]; }
+
+// Base64 without btoa/atob (the core also runs in a bare vm context)
+const FDS_B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function fdsToB64(u8) {
+    let s = '';
+    for (let i = 0; i < u8.length; i += 3) {
+        const a = u8[i], b = i + 1 < u8.length ? u8[i + 1] : 0, c = i + 2 < u8.length ? u8[i + 2] : 0;
+        const v = (a << 16) | (b << 8) | c;
+        s += FDS_B64[v >> 18] + FDS_B64[(v >> 12) & 63] +
+            (i + 1 < u8.length ? FDS_B64[(v >> 6) & 63] : '=') + (i + 2 < u8.length ? FDS_B64[v & 63] : '=');
+    }
+    return s;
+}
+function fdsFromB64(s) {
+    if (typeof s !== 'string' || s.length % 4) return null;
+    const n = s.length / 4 * 3 - (s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0);
+    const out = new Uint8Array(n);
+    let o = 0;
+    for (let i = 0; i < s.length; i += 4) {
+        let v = 0;
+        for (let k = 0; k < 4; k++) {
+            const ch = s[i + k];
+            const d = ch === '=' ? 0 : FDS_B64.indexOf(ch);
+            if (d < 0) return null;
+            v = (v << 6) | d;
+        }
+        if (o < n) out[o++] = v >> 16;
+        if (o < n) out[o++] = (v >> 8) & 255;
+        if (o < n) out[o++] = v & 255;
+    }
+    return out;
+}
+
+class MapperFDS extends Mapper {
+    constructor(nes) {
+        super(nes);
+        this.id = 20;
+        this.prgRam = new Uint8Array(32768);  // $6000-$DFFF
+        this.bios = null;
+        this.images = [];          // per side: the 65500 bytes as loaded
+        this.orig = [];            // per side: stream built from the loaded image
+        this.streams = [];         // per side: current stream (written to by the game)
+        this.writeProtect = false;
+        this.diskWrites = 0;       // bytes written to any disk side so far (front end: "dirty" check)
+        this.reset();
+    }
+
+    // ---- image handling (static, also used by nes.js and the tests) ----
+    // Returns an array of sides (Uint8Array(65500) each) or null if `u8` is not an FDS image.
+    static parseImage(u8) {
+        if (!u8 || u8.length < 16) return null;
+        let off, count;
+        if (u8[0] === 0x46 && u8[1] === 0x44 && u8[2] === 0x53 && u8[3] === 0x1A) {
+            off = 16;
+            count = u8[4];
+        } else if (u8[0] === 0x01 && String.fromCharCode.apply(null, u8.subarray(1, 15)) === '*NINTENDO-HVC*') {
+            off = 0;
+            count = 0;
+        } else return null;
+        const avail = Math.ceil((u8.length - off) / FDS_SIDE_SIZE);
+        if (!count || count > avail) count = avail;
+        const sides = [];
+        for (let i = 0; i < count; i++) {
+            const s = new Uint8Array(FDS_SIDE_SIZE);
+            s.set(u8.subarray(off + i * FDS_SIDE_SIZE, Math.min(u8.length, off + (i + 1) * FDS_SIDE_SIZE)));
+            sides.push(s);
+        }
+        if (!sides.length) throw new Error('FDS image contains no disk side');
+        return sides;
+    }
+
+    // Blocks of one side in image order: [{type, off, len}] (stops at the first invalid block type)
+    static scanBlocks(side) {
+        const blocks = [];
+        let i = 0, fileSize = 0;
+        while (i < side.length) {
+            const t = side[i];
+            let len;
+            if (t === 1) len = 56;
+            else if (t === 2) len = 2;
+            else if (t === 3) { len = 16; if (i + 14 < side.length) fileSize = side[i + 13] | (side[i + 14] << 8); }
+            else if (t === 4) len = 1 + fileSize;
+            else break;
+            len = Math.min(len, side.length - i);
+            blocks.push({ type: t, off: i, len });
+            i += len;
+        }
+        return blocks;
+    }
+
+    // .fds side -> drive byte stream (gaps, start marks, CRCs)
+    static buildStream(side) {
+        const blocks = MapperFDS.scanBlocks(side);
+        let need = FDS_LEAD_GAP;
+        for (const b of blocks) need += 1 + b.len + 2 + FDS_BLOCK_GAP;
+        const out = new Uint8Array(Math.max(FDS_STREAM_MIN, need + 4096));
+        let o = FDS_LEAD_GAP;
+        for (const b of blocks) {
+            out[o++] = 0x80;
+            let crc = fdsCrc(0, 0x80);
+            for (let k = 0; k < b.len; k++) { const v = side[b.off + k]; out[o++] = v; crc = fdsCrc(crc, v); }
+            out[o++] = crc & 0xFF;
+            out[o++] = crc >> 8;
+            o += FDS_BLOCK_GAP;
+        }
+        return out;
+    }
+
+    // Drive byte stream -> .fds side (65500 bytes): skip gaps, take the block after each
+    // start mark (length from its type), drop the CRC.  Stops at an invalid block type.
+    static decodeStream(stream) {
+        const side = new Uint8Array(FDS_SIDE_SIZE);
+        let p = 0, o = 0, fileSize = 0;
+        while (p < stream.length && o < FDS_SIDE_SIZE) {
+            while (p < stream.length && stream[p] === 0) p++;
+            p++;                                       // start mark
+            if (p >= stream.length) break;
+            const t = stream[p];
+            let len;
+            if (t === 1) len = 56;
+            else if (t === 2) len = 2;
+            else if (t === 3) { len = 16; fileSize = stream[p + 13] | (stream[p + 14] << 8); }
+            else if (t === 4) len = 1 + fileSize;
+            else break;
+            if (p + len > stream.length) break;
+            const n = Math.min(len, FDS_SIDE_SIZE - o);
+            side.set(stream.subarray(p, p + n), o);
+            o += n;
+            p += len + 2;                              // block + CRC
+        }
+        return side;
+    }
+
+    // Called by NES.loadFDS instead of load()
+    loadDisk(bios, sides) {
+        this.bios = bios;
+        this.prgRom = bios;                            // non-null: CPU reset reads the vector, loadState accepts
+        this.chrRom = null; this.chrData = this.chrRam; this.chrWritable = true;
+        this.chrBanks1 = 8; this.chrBanks8 = 1;
+        this.images = sides.map(s => s.slice());
+        this.orig = sides.map(s => MapperFDS.buildStream(s));
+        this.streams = this.orig.map(s => s.slice());
+        this.diskWrites = 0;
+        this.reset();
+        this.updateBanks();
+        this.side = 0;                                 // disk 1 side A inserted at power-on
+    }
+
+    reset() {
+        this.clock = 0;            // CPU cycle up to which timer / drive / audio have run
+        this.newIrqAt = Infinity;  // earliest IRQ assertion cycle since the last cpuClock
+        this.timerReload = 0; this.timerCounter = 0; this.timerCtl = 0; this.timerOn = false;
+        this.timerIrq = false; this.diskIrq = false;
+        this.r4023 = 0; this.ctrl = 0x06; this.ext = 0x7F; this.writeData = 0; this.readData = 0;
+        this.transfer = false; this.badCrc = false; this.crc = 0; this.crcCount = 0;
+        this.gapEnded = false; this.wBlock = -1; this.wInBlock = false;
+        this.side = -1; this.pendingSide = -1; this.insertDelay = 0;
+        this.pos = 0; this.running = false; this.scanning = false; this.atEnd = false;
+        this.spinup = FDS_SPINUP; this.byteTimer = FDS_BYTE_THIRDS; this.crcOut = 0;
+        this.mirroring = 1;
+        if (this.audio) this.audio.reset();
+        if (this.nes && this.nes.cpu) this.nes.cpu.setIRQ(IRQ_MAPPER, false);
+    }
+
+    updateBanks() { this.setChr8(0); }
+
+    // ---- disk handling API (wrapped by nes.js) ----
+    sideCount() { return this.streams.length; }
+    currentSide() { return this.side; }
+    eject() { this.side = -1; this.pendingSide = -1; this.insertDelay = 0; this.headStop(); }
+    // Insert side n; if a disk is in, it is ejected first and n goes in after FDS_INSERT_DELAY cycles.
+    insert(n) {
+        if (!(n >= 0 && n < this.streams.length)) return false;
+        if (this.side >= 0 && this.side !== n) {
+            this.eject();
+            this.pendingSide = n;
+            this.insertDelay = FDS_INSERT_DELAY;
+        } else if (this.side < 0) {
+            this.pendingSide = -1; this.insertDelay = 0;
+            this.side = n;
+        }
+        return true;
+    }
+
+    // ---- CPU bus ----
+    cpuRead(addr) {
+        if (addr >= 0xE000) return this.bios[addr - 0xE000];
+        if (addr >= 0x6000) return this.prgRam[addr - 0x6000];
+        return this.ioRead(addr);
+    }
+
+    cpuWrite(addr, val) {
+        if (addr >= 0x6000) { if (addr < 0xE000) this.prgRam[addr - 0x6000] = val; return; }
+        this.sync();
+        const cpu = this.nes.cpu;
+        switch (addr) {
+            case 0x4020: this.timerReload = (this.timerReload & 0xFF00) | val; return;
+            case 0x4021: this.timerReload = (this.timerReload & 0x00FF) | (val << 8); return;
+            case 0x4022:
+                if (!(this.r4023 & 1)) return;
+                this.timerCtl = val & 3;
+                if (val & 2) { this.timerOn = true; this.timerCounter = this.timerReload; }
+                else { this.timerOn = false; this.timerIrq = false; this.updateIrq(); }
+                return;
+            case 0x4023:
+                this.r4023 = val;
+                if (!(val & 1)) {
+                    this.timerOn = false; this.timerIrq = false; this.diskIrq = false; this.transfer = false;
+                    this.ctrl = 0x06; this.ext = 0x7F;
+                    this.applyCtrl();
+                    this.updateIrq();
+                }
+                if (!(val & 2) && this.audio) this.audio.reset();
+                return;
+            case 0x4024:
+                if (!(this.r4023 & 1)) return;
+                this.writeData = val; this.transfer = false; this.diskIrq = false; this.updateIrq();
+                return;
+            case 0x4025:
+                if (!(this.r4023 & 1)) return;
+                this.ctrl = val;
+                this.diskIrq = false; this.updateIrq();
+                this.applyCtrl();
+                return;
+            case 0x4026:
+                if (this.r4023 & 1) this.ext = val;
+                return;
+        }
+        if (addr >= 0x4040 && addr < 0x4090 && this.audio && (this.r4023 & 2)) this.audio.write(addr, val, cpu);
+    }
+
+    // $4018-$5FFF reads (nes.js calls this for mappers that define it)
+    ioRead(addr) {
+        const bus = this.nes.cpu.bus;
+        if (addr >= 0x4030 && addr <= 0x4033) {
+            this.sync();
+            if (addr === 0x4030) {
+                const v = (this.timerIrq ? 1 : 0) | (this.ctrl & 0x08) | (this.badCrc ? 0x10 : 0) |
+                    (this.atEnd ? 0x40 : 0) | (this.transfer ? 0x80 : 0) | (bus & 0x24);
+                if (this.timerIrq) { this.timerIrq = false; this.updateIrq(); }
+                return v;
+            }
+            if (addr === 0x4031) {
+                this.transfer = false; this.diskIrq = false; this.updateIrq();
+                return this.readData;
+            }
+            if (addr === 0x4032) {
+                const none = this.side < 0;
+                return (bus & 0xF8) | (none ? 1 : 0) | ((none || !this.scanning || this.atEnd) ? 2 : 0) |
+                    ((none || this.writeProtect) ? 4 : 0);
+            }
+            return (this.ext & 0x7F) | ((this.ctrl & 2) ? 0 : 0x80);   // $4033
+        }
+        if (addr >= 0x4040 && addr < 0x40A0 && this.audio) {
+            this.sync();
+            return this.audio.read(addr, bus);
+        }
+        return bus;
+    }
+
+    // ---- clocking ----
+    // Run everything up to and including the tick of the current access cycle.
+    sync() { this.advance(this.nes.cpu.cycles + 1); }
+
+    // After every CPU instruction (nes.js stepFrame).  An IRQ that this mapper asserted at a
+    // cycle before the instruction's interrupt poll (end of the second-to-last cycle) is
+    // taken after this instruction, as on hardware (cpu.js polls before cpuClock runs).
+    cpuClock() {
+        const cpu = this.nes.cpu, end = cpu.cycles;
+        this.advance(end);
+        if (this.newIrqAt !== Infinity) {
+            if (this.newIrqAt <= end - 2 && cpu.irqLine !== 0 && cpu.intPending === 0 && !cpu.irqInhibit) cpu.intPending = 1;
+            this.newIrqAt = Infinity;
+        }
+    }
+
+    // Ticks of the CPU cycles clock .. to-1
+    advance(to) {
+        const start = this.clock;
+        const n = to - start;
+        if (n <= 0) { if (n < 0) this.clock = to; return; }
+        this.clock = to;
+        if (this.timerOn) this.clockTimer(start, n);
+        if (this.insertDelay > 0 && (this.insertDelay -= n) <= 0) {
+            this.insertDelay = 0; this.side = this.pendingSide; this.pendingSide = -1;
+            this.applyCtrl();
+        }
+        if (this.running) this.clockDisk(start, n);
+        if (this.audio && (this.r4023 & 2)) this.audio.clock(n);
+    }
+
+    clockTimer(start, n) {
+        while (n > 0 && this.timerOn) {
+            const c = this.timerCounter;
+            if (n <= c) { this.timerCounter = c - n; return; }
+            n -= c + 1;
+            const at = start + c;
+            start = at + 1;
+            this.timerCounter = this.timerReload;
+            if (!(this.timerCtl & 1)) this.timerOn = false;
+            this.timerIrq = true;
+            this.raiseIrq(at);
+        }
+    }
+
+    raiseIrq(at) {
+        if (at < this.newIrqAt) this.newIrqAt = at;
+        this.updateIrq();
+    }
+
+    updateIrq() {
+        const cpu = this.nes && this.nes.cpu;
+        if (cpu) cpu.setIRQ(IRQ_MAPPER, this.timerIrq || this.diskIrq);
+    }
+
+    // ---- drive ----
+    applyCtrl() {
+        this.mirroring = (this.ctrl & 0x08) ? 0 : 1;
+        const run = this.side >= 0 && (this.ctrl & 1) !== 0 && (this.ctrl & 2) === 0;
+        if (!run) this.headStop();
+        this.running = run;
+        if (!(this.ctrl & 0x40)) { this.gapEnded = false; this.crc = 0; this.crcCount = 0; this.badCrc = false; this.wInBlock = false; }
+        if (!(this.ctrl & 0x10)) this.crcCount = 0;
+    }
+
+    headStop() {
+        this.running = false; this.scanning = false; this.atEnd = false;
+        this.pos = 0; this.spinup = FDS_SPINUP; this.byteTimer = FDS_BYTE_THIRDS;
+    }
+
+    clockDisk(start, n) {
+        if (!this.scanning) {
+            if (n < this.spinup) { this.spinup -= n; return; }
+            start += this.spinup; n -= this.spinup;
+            this.spinup = 0;
+            this.scanning = true; this.pos = 0; this.byteTimer = FDS_BYTE_THIRDS;
+        }
+        let t = this.byteTimer - 3 * n;
+        while (t <= 0) {
+            // the byte completes in the cycle where the countdown reached 0
+            this.diskByte(start + n - 1 - ((-t / 3) | 0));
+            t += FDS_BYTE_THIRDS;
+        }
+        this.byteTimer = t;
+    }
+
+    diskByte(at) {
+        const s = this.streams[this.side];
+        const ctrl = this.ctrl;
+        const inside = this.pos < s.length;
+        if (ctrl & 0x04) {                             // read
+            const b = inside ? s[this.pos] : 0;
+            if (!(ctrl & 0x40)) { this.gapEnded = false; this.crc = 0; }
+            else if (!this.gapEnded) {
+                if (b !== 0) { this.gapEnded = true; this.crc = fdsCrc(0, b); this.crcCount = 0; this.badCrc = false; }
+            } else {
+                this.crc = fdsCrc(this.crc, b);
+                this.readData = b;
+                this.byteTransferred(at);
+                if (ctrl & 0x10) { if (++this.crcCount === 2) this.badCrc = this.crc !== 0; }
+            }
+        } else {                                       // write
+            let out;
+            if (!(ctrl & 0x10)) {
+                out = (ctrl & 0x40) ? this.writeData : 0;
+                if (out !== 0 && !this.wInBlock) { this.wInBlock = true; this.wBlock = this.pos; }
+                this.byteTransferred(at);
+            } else {
+                if (this.crcCount === 0) {
+                    let c = 0;
+                    if (this.wInBlock) for (let p = this.wBlock; p < this.pos && p < s.length; p++) c = fdsCrc(c, s[p]);
+                    this.crcOut = c;
+                    this.wInBlock = false;
+                }
+                out = this.crcCount < 2 ? (this.crcOut >> (8 * this.crcCount)) & 0xFF : 0;
+                this.crcCount++;
+            }
+            if (inside && !this.writeProtect) {
+                if (s[this.pos] !== out) { s[this.pos] = out; }
+                this.diskWrites++;
+            }
+        }
+        if (inside) {
+            this.pos++;
+            if (this.pos >= s.length) this.atEnd = true;
+        }
+    }
+
+    byteTransferred(at) {
+        this.transfer = true;
+        if (this.ctrl & 0x80) { this.diskIrq = true; this.raiseIrq(at); }
+    }
+}
+MAPPER_CLASSES[20] = MapperFDS;

@@ -58,6 +58,8 @@
     "dmc_tests/latency.nes": "UNKNOWN",
     "dmc_tests/status.nes": "UNKNOWN",
     "dmc_tests/status_irq.nes": "UNKNOWN",
+    "fdsirqtests/fdsirqtests.fds": "PASS",
+    "fdsirqtests/fdsirqtestsV7_patched.fds": "PASS",
     "instr_misc/rom_singles/01-abs_x_wrap.nes": "PASS",
     "instr_misc/rom_singles/02-branch_wrap.nes": "PASS",
     "instr_misc/rom_singles/03-dummy_reads.nes": "PASS",

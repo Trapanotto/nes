@@ -17,7 +17,7 @@ const { ROOT, loadJsSource, newNES } = require('./lib-load');
 
 // ---------------------------------------------------------------- options
 const argv = process.argv.slice(2);
-const VALUE_OPTS = new Set(['--suite-dir', '--filter', '--json', '--baseline', '--compare', '--manifest', '--group', '--frames', '--shots', '--core-root']);
+const VALUE_OPTS = new Set(['--suite-dir', '--filter', '--json', '--baseline', '--compare', '--manifest', '--group', '--frames', '--shots', '--core-root', '--fds-bios']);
 const FLAG_OPTS = new Set(['--list', '--verbose', '--update-baseline', '--strict', '--help']);
 const opts = {};
 for (let i = 0; i < argv.length; i++) {
@@ -43,6 +43,7 @@ if (opts.help) {
   --frames <n>           override the frame limit of every ROM
   --core-root <dir>      load the core from <dir>/js instead of this checkout (e.g. a mutated copy, to validate the runner)
   --shots <dir>          write a PNG of the final frame for every UNKNOWN / TIMEOUT ROM
+  --fds-bios <file>      FDS BIOS (8 KB) for the .fds entries (default: env NES_FDS_BIOS; without it they are SKIPped)
   --manifest <file>      default tools/testroms.json`);
     process.exit(0);
 }
@@ -76,6 +77,10 @@ if (opts.list) {
     process.exit(0);
 }
 
+// FDS images (*.fds) boot through the FDS BIOS, which is not part of the repository
+const FDS_BIOS_PATH = opts['fds-bios'] || process.env.NES_FDS_BIOS;
+const FDS_BIOS = FDS_BIOS_PATH && !opts.list ? new Uint8Array(fs.readFileSync(path.resolve(FDS_BIOS_PATH))) : null;
+
 // ---------------------------------------------------------------- helpers
 const BUTTON_BITS = { A: 1, B: 2, SELECT: 4, START: 8, UP: 16, DOWN: 32, LEFT: 64, RIGHT: 128 };
 function buttonMask(list) { return (list || []).reduce((m, n) => m | BUTTON_BITS[String(n).toUpperCase()], 0); }
@@ -84,6 +89,7 @@ function loadNes(code, file, entry) {
     const nes = newNES(code);
     const buf = fs.readFileSync(file);
     const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    if (FDS_BIOS) nes.setFdsBios(FDS_BIOS);
     // Region from the manifest, else auto-detection (header, then file name) like the front end
     nes.loadROM(ab, { region: entry.region || 'auto', name: path.basename(file) });
     nes.running = true;
@@ -191,6 +197,14 @@ function runBlargg(nes, entry, limit) {
 function detectScreenVerdict(lines, entry) {
     const joined = lines.join('\n');
     let m;
+    if (entry && entry.lineVerdict) {
+        // One line per sub-test with a pass/fail mark (fdsirqtests: "nn O vv name" / "nn X vv name");
+        // the verdict needs all `count` lines on screen.
+        const re = new RegExp(entry.lineVerdict.re), rows = lines.map(l => re.exec(l)).filter(Boolean);
+        if (rows.length < entry.lineVerdict.count) return null;
+        const bad = rows.filter(r => r[1] !== entry.lineVerdict.pass).map(r => r[2].trim());
+        return bad.length ? { status: 'FAIL', code: bad.length, failed: bad } : { status: 'PASS', code: null, n: rows.length };
+    }
     if (entry && entry.crcs) {
         // Shell ROMs that only print a CRC of their output (no verdict): the manifest lists the accepted values
         const crc = lines.find(l => /^[0-9A-F]{8}$/.test(l));
@@ -235,7 +249,9 @@ function runScreen(nes, entry, limit) {
         res.message = verdict.status === 'PASS' ? `output CRC ${verdict.crc} is an accepted value`
             : `output CRC ${verdict.crc}, expected ${entry.crcs.join(' or ')}` + (entry.crcNote ? ' (' + entry.crcNote + ')' : '');
         if (verdict.status === 'FAIL') res.message += ' | ' + oneLine(res.text);
-    } else if (verdict.status === 'PASS') res.message = 'PASSED';
+    } else if (verdict.failed) res.message = `${verdict.failed.length} sub-test(s) failed: ${verdict.failed.join(', ')}`;
+    else if (verdict.n) res.message = `all ${verdict.n} sub-tests passed`;
+    else if (verdict.status === 'PASS') res.message = 'PASSED';
     else {
         const desc = verdict.code != null ? codeText(entry, verdict.code) : null;
         res.message = (verdict.code != null ? `code ${verdict.code}: ` : 'FAILED: ') + (desc ? desc + ' | ' : '') + oneLine(res.text);
@@ -321,6 +337,7 @@ function writePng(file, fb) {
 function runEntry(code, entry) {
     const file = path.join(suiteDir, entry.path);
     if (!fs.existsSync(file)) return { status: 'ERROR', message: 'ROM file not found: ' + file, frames: 0 };
+    if (/\.fds$/i.test(file) && !FDS_BIOS) return { status: 'SKIP', message: 'FDS image: no --fds-bios <file> / NES_FDS_BIOS given', frames: 0 };
     const limit = opts.frames ? parseInt(opts.frames, 10) : (entry.frames || DEFAULT_FRAMES);
     try {
         const nes = loadNes(code, file, entry);
@@ -358,7 +375,7 @@ for (const e of selected) {
 const elapsed = (Date.now() - t0) / 1000;
 
 // ---------------------------------------------------------------- report
-const STATUSES = ['PASS', 'FAIL', 'XFAIL', 'XPASS', 'ERROR', 'TIMEOUT', 'UNKNOWN'];
+const STATUSES = ['PASS', 'FAIL', 'XFAIL', 'XPASS', 'ERROR', 'TIMEOUT', 'UNKNOWN', 'SKIP'];
 const W = Math.max(...results.map(r => r.path.length), 10);
 const MSG = opts.verbose ? 400 : 110;
 const totals = {};
@@ -402,6 +419,7 @@ if (opts.compare) {
     for (const r of results) {
         const b = base[r.path];
         if (b === undefined) fresh.push(r);
+        else if (r.status === 'SKIP') console.log(`  SKIPPED    ${r.path}: ${r.message}`);   // e.g. FDS without BIOS: not a regression
         else if (b === 'PASS' && r.status !== 'PASS') regress.push(r);
         else if (b !== 'PASS' && r.status === 'PASS') improve.push(r);
     }
@@ -412,5 +430,5 @@ if (opts.compare) {
     console.log(regress.length ? `${regress.length} REGRESSION(S)` : `no regressions (${improve.length} improvement(s))`);
     if (regress.length) exitCode = 1;
 }
-if (opts.strict && all.PASS + all.XFAIL !== results.length) exitCode = 1;
+if (opts.strict && all.PASS + all.XFAIL + all.SKIP !== results.length) exitCode = 1;
 process.exit(exitCode);

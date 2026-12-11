@@ -26,6 +26,9 @@ const outDir = opt('--out') || path.join(ROOT, 'tools', 'frames');
 const fbFormat = opt('--fb-format') || 'rgb';
 const framesN = opt('--frames') ? parseInt(opt('--frames'), 10) : 600;
 const romFilter = opt('--rom');
+// FDS: BIOS file for *.fds images (without it, .fds files in the ROM directory are skipped)
+const fdsBiosPath = opt('--fds-bios') || process.env.NES_FDS_BIOS;
+const fdsBios = fdsBiosPath ? new Uint8Array(fs.readFileSync(fdsBiosPath)) : null;
 
 const CHECKPOINTS = [60, 180, 300, 450, 600];
 function loadSource() {
@@ -54,6 +57,9 @@ function buttonsFor(f) {
 
 function listRoms() {
     let r = fs.readdirSync(romDir).filter(f => f.toLowerCase().endsWith('.nes')).sort();
+    const fds = fs.readdirSync(romDir).filter(f => f.toLowerCase().endsWith('.fds')).sort();
+    if (fds.length && !fdsBios) console.log(`skipping ${fds.length} .fds image(s): no --fds-bios <file> / NES_FDS_BIOS given`);
+    else r = r.concat(fds);
     if (romFilter) r = r.filter(f => f.includes(romFilter));
     return r.map(f => path.join(romDir, f));
 }
@@ -62,6 +68,7 @@ function loadRom(code, file) {
     const nes = newNES(code);
     const buf = fs.readFileSync(file);
     const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    if (fdsBios) nes.setFdsBios(fdsBios);
     nes.loadROM(ab, { name: path.basename(file) });   // region: auto (header, then file name)
     nes.running = true;
     nes.paused = false;

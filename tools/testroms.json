@@ -140,6 +140,8 @@
    {"path":"pal_apu_tests/11.len_reload_timing.nes","method":"screen","frames":1500,"region":"pal","note":"PAL timing; expected to fail until PAL is implemented in the core"}
   ],
   "mapper": [
+   {"path":"fdsirqtests/fdsirqtests.fds","method":"screen","frames":900,"lineVerdict":{"re":"^\\S+ ([OX]) \\S+ (.+)$","pass":"O","count":21},"note":"FDS timer IRQ tests, boots through the FDS BIOS (--fds-bios / NES_FDS_BIOS, else SKIP); one line per sub-test, O = pass, X = fail"},
+   {"path":"fdsirqtests/fdsirqtestsV7_patched.fds","method":"screen","frames":900,"lineVerdict":{"re":"^\\S+ ([OX]) \\S+ (.+)$","pass":"O","count":21},"note":"patched variant of fdsirqtests (same screen)"},
    {"path":"mmc3_test/1-clocking.nes","method":"blargg","frames":3000},
    {"path":"mmc3_test/2-details.nes","method":"blargg","frames":3000},
    {"path":"mmc3_test/3-A12_clocking.nes","method":"blargg","frames":3000},
@@ -171,7 +173,7 @@
   {"path":"instr_test-v3, nes_instr_test, blargg_nes_cpu_test5","reason":"older versions of the CPU instruction tests, superseded by instr_test-v5 (not run to keep runtime down)"},
   {"path":"instr_test-v5/rom_singles combined duplicates: cpu_interrupts_v2/cpu_interrupts.nes, instr_misc/instr_misc.nes, instr_timing/instr_timing.nes, apu_test/apu_test.nes, ppu_vbl_nmi/ppu_vbl_nmi.nes","reason":"combined multi-test ROMs; the rom_singles variants are listed instead so failures are specific"},
   {"path":"read_joy3/test_buttons.nes","reason":"interactive (asks the user to press buttons)"},
-  {"path":"MMC1_A12, exram, fdsirqtests, m22chrbankingtest, mmc5test, mmc5test_v2, nrom368, dpcmletterbox, scanline, scanline-a1, PaddleTest3, vaus-test, blargg_litewall, nmi_sync, oam3, other/*","reason":"unsupported mappers (MMC5, FDS, VRC2/4, ...), peripherals, or demos / visual checks"},
+  {"path":"MMC1_A12, exram, m22chrbankingtest, mmc5test, mmc5test_v2, nrom368, dpcmletterbox, scanline, scanline-a1, PaddleTest3, vaus-test, blargg_litewall, nmi_sync, oam3, other/*","reason":"unsupported mappers (MMC5, FDS, VRC2/4, ...), peripherals, or demos / visual checks"},
   {"path":"tutor, stomper, ...","reason":"games / demos"}
  ],
  "codeTables": {
