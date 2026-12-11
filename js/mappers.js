@@ -1080,7 +1080,8 @@ const VRC6_UNIT = 0.1488 / 15;       // mixer level per VRC6 volume step (one pu
 
 class Vrc6Pulse {
     constructor() { this.reset(); }
-    reset() { this.reg0 = 0; this.freq = 0; this.enabled = false; this.timer = 1; this.step = 0; this.out = 0; }
+    reset() { this.reg0 = 0; this.freq = 0; this.enabled = false; this.timer = 1; this.step = 15; this.out = 0; }
+    // duty generator counts down 15..0; output = volume while step <= D (NESdev VRC6 audio)
     update() {
         this.out = !this.enabled ? 0 :
             (((this.reg0 & 0x80) || this.step <= ((this.reg0 >> 4) & 7)) ? this.reg0 & 15 : 0);
@@ -1092,7 +1093,7 @@ class Vrc6Pulse {
             this.freq = (this.freq & 0xFF) | ((v & 15) << 8);
             const e = (v & 0x80) !== 0;
             if (e && !this.enabled) this.timer = this.freq + 1;
-            if (!e) this.step = 0;
+            if (!e) this.step = 15;      // E=0: generator reset to its start (step 15) and halted
             this.enabled = e;
         }
         this.update();
@@ -1101,7 +1102,7 @@ class Vrc6Pulse {
         if (!this.enabled) return;
         let t = this.timer;
         if (n < t) { this.timer = t - n; return; }
-        while (n >= t) { n -= t; t = (this.freq >> shift) + 1; this.step = (this.step + 1) & 15; }
+        while (n >= t) { n -= t; t = (this.freq >> shift) + 1; this.step = (this.step - 1) & 15; }
         this.timer = t - n;
         this.update();
     }
@@ -1109,7 +1110,7 @@ class Vrc6Pulse {
     load(s) {
         s = s || {};
         this.reg0 = s.reg0 & 0xFF; this.freq = s.freq & 0xFFF; this.enabled = !!s.enabled;
-        this.timer = Math.max(1, s.timer & 0x1FFF || 1); this.step = s.step & 15;
+        this.timer = Math.max(1, s.timer & 0x1FFF || 1); this.step = s.step === undefined ? 15 : s.step & 15;
         this.update();
     }
 }
@@ -1123,17 +1124,16 @@ class Vrc6Saw {
         else {
             this.freq = (this.freq & 0xFF) | ((v & 15) << 8);
             const e = (v & 0x80) !== 0;
-            if (e && !this.enabled) this.timer = this.freq + 1;
-            if (!e) { this.k = 0; this.acc = 0; this.out = 0; }
+            if (!e) { this.k = 0; this.acc = 0; this.out = 0; }   // E=0 forces the accumulator to 0; the divider keeps running
             this.enabled = e;
         }
     }
     clock(n, shift) {
-        if (!this.enabled) return;
         let t = this.timer;
         if (n < t) { this.timer = t - n; return; }
         while (n >= t) {
             n -= t; t = (this.freq >> shift) + 1;
+            if (!this.enabled) continue;
             // 14 clocks per cycle: the accumulator adds the rate on every second clock
             // (clocks 2,4,..,12) and is cleared on the 14th
             if (++this.k === 14) { this.k = 0; this.acc = 0; }
@@ -1279,11 +1279,16 @@ class Mapper26 extends MapperVRC6 { constructor(nes) { super(nes, 26, true); } }
 // channel toggles every `period` ticks (period 0 = 1), i.e. f = CPU/(32*P).
 // Noise: 17-bit LFSR (feedback bit0 ^ bit3), shifted every 2*period ticks.  A
 // channel outputs when (tone or tone-off) and (noise or noise-off); volume via
-// a logarithmic DAC (3 dB per step, 0 = silent).
-// NOT implemented: hardware envelope (regs B-D; volume bit 4 is ignored).
+// a 5-bit logarithmic DAC (1.5 dB per level, levels 0/1 silent); the 4-bit volume
+// V is level 2V+1 (3 dB per step, V=0 silent).
+// Envelope: regs B/C = 16-bit period (one of 32 steps every 16*P CPU cycles, P=0 as 1),
+// reg D = shape (bit3 continue, bit2 attack, bit1 alternate, bit0 hold), written =
+// restart; a channel volume register with bit 4 set uses the 5-bit envelope level.
 // ----------------------------------------------------------------------------
-const S5B_VOL = new Float64Array(16);
-for (let i = 1; i < 16; i++) S5B_VOL[i] = 0.1488 * Math.pow(2, -(15 - i) / 2);   // top step ~ one APU pulse at 15
+// 5-bit DAC level -> mixer unit: 1.5 dB (2^(-1/4)) per step, levels 0 and 1 silent (NESdev).
+// Fixed volume V (4 bit) is DAC level 2V+1 (V=0 -> silent), i.e. 3 dB per volume step.
+const S5B_LVL = new Float64Array(32);
+for (let i = 2; i < 32; i++) S5B_LVL[i] = 0.1488 * Math.pow(2, -(31 - i) / 4);   // top step ~ one APU pulse at 15
 
 class Sunsoft5BAudio {
     constructor() { this.reset(); }
@@ -1296,12 +1301,30 @@ class Sunsoft5BAudio {
         this.noiseCnt = 1;
         this.lfsr = 1;
         this.level = 0;
+        // envelope: envCnt = prescaler ticks until the next step, envStep 31..0, envLevel = envStep ^ envAttack
+        this.envCnt = 1; this.envStep = 0; this.envAttack = 0; this.envHold = 1; this.envAlt = 0; this.envHolding = 1;
+    }
+    envRestart() {                       // write to $0D
+        const s = this.regs[13];
+        this.envAttack = (s & 4) ? 31 : 0;
+        if (s & 8) { this.envHold = s & 1; this.envAlt = s & 2; }
+        else { this.envHold = 1; this.envAlt = this.envAttack ? 1 : 0; }
+        this.envStep = 31; this.envHolding = 0;
+        this.envCnt = (this.regs[11] | (this.regs[12] << 8)) || 1;
+    }
+    envAdvance() {
+        if (this.envHolding) return;
+        if (--this.envStep < 0) {
+            if (this.envHold) { if (this.envAlt) this.envAttack ^= 31; this.envHolding = 1; this.envStep = 0; }
+            else { if (this.envAlt) this.envAttack ^= 31; this.envStep = 31; }
+        }
     }
     write(addr, val) {
         if (addr < 0xE000) { this.sel = val; return; }
         if (this.sel & 0xF0) return;
         const r = this.sel & 15;
         this.regs[r] = val;
+        if (r === 13) this.envRestart();
         this.mix();
     }
     mix() {
@@ -1311,7 +1334,10 @@ class Sunsoft5BAudio {
         for (let c = 0; c < 3; c++) {
             const tone = this.phase[c] | ((mixer >> c) & 1);
             const nz = noise | ((mixer >> (c + 3)) & 1);
-            if (tone & nz) sum += S5B_VOL[g[8 + c] & 15];
+            if (tone & nz) {
+                const v = g[8 + c];
+                sum += S5B_LVL[(v & 16) ? this.envStep ^ this.envAttack : (v & 15) ? ((v & 15) << 1) | 1 : 0];
+            }
         }
         this.level = sum;
     }
@@ -1334,11 +1360,16 @@ class Sunsoft5BAudio {
             this.lfsr = (this.lfsr >> 1) | (((this.lfsr ^ (this.lfsr >> 3)) & 1) << 16);
         }
         this.noiseCnt = t;
+        const ep = (g[11] | (g[12] << 8)) || 1;      // envelope step every `period` prescaler ticks (16*P CPU cycles)
+        t = this.envCnt - ticks;
+        while (t <= 0) { t += ep; this.envAdvance(); }
+        this.envCnt = t;
         this.mix();
     }
     save() {
         return { sel: this.sel, regs: Array.from(this.regs), div: this.div, cnt: this.cnt.slice(),
-            phase: this.phase.slice(), noiseCnt: this.noiseCnt, lfsr: this.lfsr };
+            phase: this.phase.slice(), noiseCnt: this.noiseCnt, lfsr: this.lfsr,
+            env: { cnt: this.envCnt, step: this.envStep, attack: this.envAttack, hold: this.envHold, alt: this.envAlt, holding: this.envHolding } };
     }
     load(s) {
         this.reset();
@@ -1352,6 +1383,11 @@ class Sunsoft5BAudio {
         }
         this.noiseCnt = Math.max(1, s.noiseCnt & 0x3F || 1);
         this.lfsr = (s.lfsr & 0x1FFFF) || 1;
+        const e = s.env;                     // absent in states from before the envelope: stays at reset defaults
+        if (e) {
+            this.envCnt = Math.max(1, e.cnt & 0x1FFFF || 1); this.envStep = e.step & 31; this.envAttack = e.attack ? 31 : 0;
+            this.envHold = e.hold ? 1 : 0; this.envAlt = e.alt ? 1 : 0; this.envHolding = e.holding ? 1 : 0;
+        }
         this.mix();
     }
 }

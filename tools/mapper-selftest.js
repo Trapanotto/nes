@@ -632,12 +632,12 @@ function testVRC6Audio() {
         P1(m, 0, 0x80 | 6); eq(lv(m.audioOutput()), 6, `${name} digitized vol 6 (linear)`);
         // full-scale comparable to the APU: one pulse at 15 ~ 0.149 of the mixer's 0..1 range
         ok(Math.abs(unit * 15 - 0.1488) < 0.01, `${name} pulse level near APU pulse`);
-        // pulse: duty D, period f+1 CPU cycles per step, 16 steps; output high while step <= D
+        // pulse: duty D, period f+1 CPU cycles per step, 16 steps counting DOWN from 15 (NESdev: "counting down from 15 to 0"); output high while step <= D
         for (const f of [0, 1, 5, 0x123]) for (const D of [0, 1, 3, 7]) {
             m = mk(); P1(m, 0, (D << 4) | 9); P1(m, 1, f & 0xFF); P1(m, 2, 0x80 | (f >> 8));
             let bad = 0;
             for (let c = 0; c < 40 * (f + 1) && c < 700; c++) {
-                const step = Math.floor(c / (f + 1)) & 15;
+                const step = (15 - Math.floor(c / (f + 1))) & 15;
                 if (lv(m.audioOutput()) !== (step <= D ? 9 : 0)) bad++;
                 m.cpuClock(1);
             }
@@ -654,16 +654,17 @@ function testVRC6Audio() {
         // E=0 silences, and re-enabling restarts at step 0
         m = mk(); P1(m, 0, (7 << 4) | 12); P1(m, 1, 0); P1(m, 2, 0x80); m.cpuClock(10);
         P1(m, 2, 0x00); eq(m.audioOutput(), 0, `${name} pulse disabled silent`); m.cpuClock(50); eq(m.audioOutput(), 0, `${name} stays silent`);
-        P1(m, 2, 0x80); eq(lv(m.audioOutput()), 12, `${name} re-enable restarts at step 0 (high)`);
+        P1(m, 2, 0x80); eq(m.audioOutput(), 0, `${name} re-enable restarts at the beginning (step 15, low)`);
+        m.cpuClock(8); eq(lv(m.audioOutput()), 12, `${name} step 7 reached after 8 clocks (high)`);
         // pulse 2 is independent; sum is linear
         m = mk(); P1(m, 0, 0x80 | 7); P1(m, 2, 0x80); P2(m, 0, 0x80 | 5); P2(m, 2, 0x80);
         eq(lv(m.audioOutput()), 12, `${name} pulse1 + pulse2 sum`);
         P2(m, 2, 0); eq(lv(m.audioOutput()), 7, `${name} pulse2 off`);
         // frequency halt: nothing advances, output frozen; resumes afterwards
-        m = mk(); P1(m, 0, (7 << 4) | 8); P1(m, 1, 0); P1(m, 2, 0x80); m.cpuClock(8);   // step 8 -> low
-        eq(m.audioOutput(), 0, `${name} before halt: step 8 low`);
+        m = mk(); P1(m, 0, (7 << 4) | 8); P1(m, 1, 0); P1(m, 2, 0x80); m.cpuClock(4);   // step 11 -> low
+        eq(m.audioOutput(), 0, `${name} before halt: step 11 low`);
         HALT(m, 1); m.cpuClock(5000); eq(m.audioOutput(), 0, `${name} halted: no change`);
-        HALT(m, 0); m.cpuClock(8); eq(lv(m.audioOutput()), 8, `${name} resumed: step 0 after 8 more clocks`);
+        HALT(m, 0); m.cpuClock(4); eq(lv(m.audioOutput()), 8, `${name} resumed: step 7 after 4 more clocks`);
         // frequency scaling: bit1 = x16 (period >> 4), bit2 = x256 (>> 8); measure rising-edge spacing = 16 steps
         for (const [bits, sh] of [[0, 0], [2, 4], [4, 8], [6, 8]]) {
             const f = 0x2A7;
@@ -680,7 +681,8 @@ function testVRC6Audio() {
         // sawtooth: accumulator += A on every 2nd clock (clocks 2,4,..,12), cleared on the 14th; output acc >> 3
         const sawRef = (A, c) => { let acc = 0; for (let i = 1; i <= c; i++) { const k = ((i - 1) % 14) + 1; if (k === 14) acc = 0; else if (k % 2 === 0) acc = (acc + A) & 255; } return acc >> 3; };
         for (const [A, f] of [[1, 0], [42, 0], [63, 0], [13, 2], [20, 5]]) {
-            m = mk(); SAW(m, 0, A); SAW(m, 1, f & 0xFF); SAW(m, 2, 0x80 | (f >> 8));
+            m = mk(); SAW(m, 0, A); SAW(m, 1, f & 0xFF); SAW(m, 2, f >> 8); m.cpuClock(1);   // flush the free-running divider
+            SAW(m, 2, 0x80 | (f >> 8));
             let bad = 0;
             for (let c = 0; c <= 14 * (f + 1) * 3; c++) {
                 const clocks = Math.floor(c / (f + 1));
@@ -693,6 +695,11 @@ function testVRC6Audio() {
         m.cpuClock(2); eq(m.audioOutput(), 0, `${name} saw reset on 14th clock`);
         m.cpuClock(2); eq(lv(m.audioOutput()), 42 >> 3, `${name} saw restarts`);
         SAW(m, 2, 0); eq(m.audioOutput(), 0, `${name} saw disabled`);
+        // E=0 does not reset the saw divider ("the first step of the reset saw may appear shortened"):
+        // divider period 10, 3 cycles run, E toggled -> steps follow at +7 and +17 (first accumulator add)
+        m = mk(); SAW(m, 0, 8); SAW(m, 1, 9); SAW(m, 2, 0); m.cpuClock(1); SAW(m, 2, 0x80); m.cpuClock(3);
+        SAW(m, 2, 0); SAW(m, 2, 0x80); m.cpuClock(16); eq(m.audioOutput(), 0, `${name} saw divider kept across E toggle: no add yet`);
+        m.cpuClock(1); eq(lv(m.audioOutput()), 1, `${name} saw first add arrives after 7+10 cycles`);
         // all three channels mix linearly; saw is also halted by $9003
         m = mk(); P1(m, 0, 0x80 | 15); P1(m, 2, 0x80); P2(m, 0, 0x80 | 15); P2(m, 2, 0x80);
         SAW(m, 0, 42); SAW(m, 2, 0x80); m.cpuClock(12);
@@ -748,7 +755,7 @@ function test5BAudio() {
         prev = x;
     }
     ok(Math.abs(dc(15) - 0.1488) < 0.01, '5B full-scale channel comparable to an APU pulse');
-    eq(dc(0x10 | 15), dc(15), '5B volume uses the low 4 bits');
+    eq(dc(0x10 | 15), 0, '5B volume bit 4 selects the envelope (idle envelope = level 0), not the fixed volume');
     // tone: toggles every 16*P CPU cycles (P=0 behaves as 1); only mixer-enabled channels
     for (const P of [1, 2, 3, 17, 0x123, 0xFFF, 0]) {
         const m = mk(); reg(m, 7, 0x38); reg(m, 8, 15); period(m, 0, P);
@@ -789,6 +796,55 @@ function test5BAudio() {
         for (let i = 0; i < 40; i++) { got.push(Math.abs(m.audioOutput() - hi) < 1e-12 ? 1 : 0); m.cpuClock(32 * NP); }
         eq(got.join(''), exp.join(''), `5B noise sequence NP=${NP}`);
     }
+    // envelope (NESdev): channel volume bit 4 selects the 5-bit envelope; one of 32 steps every 16*P CPU cycles;
+    // shapes $00-$0F from the CAaH table; level 0/1 silent, 1.5 dB per level; write to $0D restarts
+    {
+        const U = 0.1488;                                       // level 31 = one APU pulse at 15
+        const dac = L => L < 2 ? 0 : U * Math.pow(2, -(31 - L) / 4);
+        const down = Array.from({ length: 32 }, (_, i) => 31 - i), up = Array.from({ length: 32 }, (_, i) => i);
+        const zeros = Array(32).fill(0), highs = Array(32).fill(31);
+        const expected = s => {
+            const C = s & 8, A = s & 4;
+            let first = A ? up : down, seq = first.slice();
+            if (!C) return seq.concat(zeros, zeros, zeros);                    // 0-7: one ramp, then silence
+            const kind = { 8: 'rep', 9: 'h0', 10: 'alt', 11: 'h31', 12: 'rep', 13: 'h31', 14: 'alt', 15: 'h0' }[s];
+            if (kind === 'h0') return seq.concat(zeros, zeros, zeros);
+            if (kind === 'h31') return seq.concat(highs, highs, highs);
+            if (kind === 'rep') return seq.concat(first, first, first);
+            const other = A ? down : up;                                       // alternate: ramps reverse each time
+            return seq.concat(other, first, other);
+        };
+        for (const s of Array.from({ length: 16 }, (_, i) => i)) for (const P of [1, 3]) {
+            const m = mk(); reg(m, 7, 0x3F); reg(m, 8, 0x10); reg(m, 11, P); reg(m, 12, 0); reg(m, 13, s);
+            const exp = expected(s); let bad = 0, first = -1;
+            m.cpuClock(5);
+            for (let k = 0; k < exp.length; k++) {
+                if (Math.abs(m.audioOutput() - dac(exp[k])) > 1e-12) { bad++; if (first < 0) first = k; }
+                m.cpuClock(16 * P);
+            }
+            eq(bad, 0, `5B envelope shape $${s.toString(16)} P=${P} sequence (first mismatch step ${first})`);
+        }
+        // period 0 behaves as 1; 16-bit period (high byte used)
+        { const a = mk(), b = mk();
+          for (const [m, p] of [[a, 0], [b, 1]]) { reg(m, 7, 0x3F); reg(m, 8, 0x10); reg(m, 11, p); reg(m, 13, 8); }
+          let bad = 0; for (let i = 0; i < 400; i++) { a.cpuClock(7); b.cpuClock(7); if (a.audioOutput() !== b.audioOutput()) bad++; }
+          eq(bad, 0, '5B envelope period 0 = 1'); }
+        { const m = mk(); reg(m, 7, 0x3F); reg(m, 8, 0x10); reg(m, 11, 0); reg(m, 12, 1); reg(m, 13, 8);   // P = 256
+          m.cpuClock(16 * 256 - 1); ok(Math.abs(m.audioOutput() - dac(31)) < 1e-12, '5B envelope P=256 still at the first level just before step');
+          m.cpuClock(1); ok(Math.abs(m.audioOutput() - dac(30)) < 1e-12, '5B envelope P=256 steps after 16*256 cycles'); }
+        // restart on $0D write; fixed volume ignores the envelope; envelope runs while unused
+        { const m = mk(); reg(m, 7, 0x3F); reg(m, 8, 0x10); reg(m, 9, 15); reg(m, 11, 1); reg(m, 13, 0x0C);
+          m.cpuClock(16 * 10 + 5); ok(Math.abs(m.audioOutput() - (dac(10) + dac(31))) < 1e-12, '5B envelope A at level 10 + fixed volume 15 on B');
+          reg(m, 13, 0x0C); ok(Math.abs(m.audioOutput() - (dac(0) + dac(31))) < 1e-12, '5B envelope restarts from 0 (up shape) on $0D write'); }
+        // envelope level uses the 1.5 dB curve; fixed volume V equals envelope level 2V+1
+        { const m = mk(); reg(m, 7, 0x3F); reg(m, 8, 0x10); reg(m, 11, 0xFF); reg(m, 12, 0xFF); reg(m, 13, 0x0D); m.cpuClock(1);
+          eq(m.audioOutput(), 0, '5B envelope shape D starts at level 0 (silent)');
+          ok(Math.abs(dac(31) / dac(30) - Math.pow(2, 0.25)) < 1e-9 && Math.abs(dac(2 * 7 + 1) - dc(7)) < 1e-12, '5B fixed volume 7 = envelope level 15'); }
+        // envelope with tone/noise gating uses the same mixer rules
+        { const m = mk(); reg(m, 7, 0x38); reg(m, 8, 0x10); reg(m, 11, 0xFF); reg(m, 12, 0xFF); reg(m, 13, 0x0F); period(m, 0, 1);
+          const seen = new Set(); for (let c = 0; c < 200; c++) { m.cpuClock(1); seen.add(m.audioOutput()); }
+          eq(seen.size, 1, '5B envelope shape F holds at 0: tone output stays silent'); }
+    }
     // savestate
     { const m = mk(); reg(m, 7, 0x30); reg(m, 8, 15); reg(m, 9, 9); period(m, 0, 7); period(m, 1, 11); reg(m, 6, 5);
       for (let i = 0; i < 200; i++) m.cpuClock(1 + (i % 7));
@@ -797,7 +853,16 @@ function test5BAudio() {
       let bad = 0; for (let i = 0; i < 600; i++) { const c = 1 + (i % 6); m.cpuClock(c); m2.cpuClock(c); if (m.audioOutput() !== m2.audioOutput()) bad++; }
       eq(bad, 0, '5B continues identically after load');
       const old = JSON.parse(JSON.stringify(st)); delete old.regs.audio; const m3 = mk(); ok(m3.loadState(old), '5B pre-audio state loads');
-      eq(m3.audioOutput(), 0, '5B pre-audio state silent'); m3.cpuClock(100); }
+      eq(m3.audioOutput(), 0, '5B pre-audio state silent'); m3.cpuClock(100);
+      const noEnv = JSON.parse(JSON.stringify(st)); delete noEnv.regs.audio.env;
+      const m4 = mk(); ok(m4.loadState(noEnv), '5B state without envelope fields loads'); eq(m4.audioOutput(), m2.audioOutput(), '5B load without env keeps the tone/noise output'); m4.cpuClock(100); }
+    // envelope state round trip mid-ramp
+    { const m = mk(); reg(m, 7, 0x3F); reg(m, 8, 0x10); reg(m, 9, 0x10); reg(m, 11, 3); reg(m, 13, 0x0A);
+      for (let i = 0; i < 300; i++) m.cpuClock(1 + (i % 4));
+      const st = JSON.parse(JSON.stringify(m.saveState())); const m2 = mk(); ok(m2.loadState(st), '5B envelope state accepted');
+      eq(m2.audioOutput(), m.audioOutput(), '5B envelope output after load');
+      let bad = 0; for (let i = 0; i < 3000; i++) { const c = 1 + (i % 9); m.cpuClock(c); m2.cpuClock(c); if (m.audioOutput() !== m2.audioOutput()) bad++; }
+      eq(bad, 0, '5B envelope continues identically after load'); }
     // mappers without expansion audio expose no hook (no per-cycle cost)
     eq(typeof make(NEW, 'Mapper4', 128, 128, 0).m.audioOutput, 'undefined', 'MMC3 has no audio hook');
     eq(typeof make(NEW, 'Mapper21', 128, 128, 0).m.audioOutput, 'undefined', 'VRC4 has no audio hook');
