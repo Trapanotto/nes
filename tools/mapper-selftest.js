@@ -583,11 +583,10 @@ function testVRC6() {
         w(0x6000, 0x11); w(R(0xB000, 3), 0x88); eq(m.mirroring, 2, `${name} MM=2 single lower`);
         eq(m.cpuRead(0x6000), 0x3C, `${name} ram data kept, disabled write lost`);
         w(R(0xB000, 3), 0x0C); eq(m.mirroring, 3, `${name} MM=3 single upper`);
-        // audio registers are accepted and ignored
-        const before = JSON.stringify(m.saveRegs());
+        // audio register writes must not disturb banking
         for (const b of [0x9000, 0xA000, 0xB000]) for (let i = 0; i < (b === 0x9000 ? 4 : 3); i++) w(R(b, i), 0xFF);
-        eq(JSON.stringify(m.saveRegs()), before, `${name} audio writes ignored`);
         checkPrg(t, [6, 7, 31, n - 1], `${name} prg unchanged by audio writes`);
+        w(R(0xB000, 3), 0x0C);
         // IRQ: 8-bit latch at $F000, control $F001, ack $F002
         const mk = () => make(NEW, name, 128, 64, 0);
         for (const L of [0xFF, 0xFD, 0xF0, 0x40, 0x00]) {
@@ -613,6 +612,195 @@ function testVRC6() {
     a.m.cpuWrite(0xD001, 9); b.m.cpuWrite(0xD002, 9);
     eq(a.m.chrMap[1], 9 << 10, 'M24 $D001 = R1'); eq(b.m.chrMap[1], 9 << 10, 'M26 $D002 = R1');
     b.m.cpuWrite(0xD001, 5); eq(b.m.chrMap[2], 5 << 10, 'M26 $D001 = R2');
+}
+
+// ---- VRC6 expansion audio / CHR modes (expected values from the NESdev VRC6 audio spec) ----
+function testVRC6Audio() {
+    for (const [name, swap] of [['Mapper24', false], ['Mapper26', true]]) {
+        const R = (base, i) => base | (swap ? ((i & 1) << 1) | (i >> 1) : i);
+        const mk = () => make(NEW, name, 128, 128, 0).m;
+        const P1 = (m, reg, v) => m.cpuWrite(R(0x9000, reg), v), P2 = (m, reg, v) => m.cpuWrite(R(0xA000, reg), v);
+        const SAW = (m, reg, v) => m.cpuWrite(R(0xB000, reg), v), HALT = (m, v) => m.cpuWrite(R(0x9000, 3), v);
+        // unit: one pulse at volume 15 in digitized mode, linear below that
+        let m = mk();
+        eq(m.audioOutput(), 0, `${name} silent at power-on`);
+        P1(m, 0, 0x80 | 15); P1(m, 2, 0x80);
+        const unit = m.audioOutput() / 15;
+        ok(unit > 0, `${name} audio unit positive`);
+        const lv = x => Math.round(x / unit);      // level in volume steps
+        eq(lv(m.audioOutput()), 15, `${name} digitized vol 15`);
+        P1(m, 0, 0x80 | 6); eq(lv(m.audioOutput()), 6, `${name} digitized vol 6 (linear)`);
+        // full-scale comparable to the APU: one pulse at 15 ~ 0.149 of the mixer's 0..1 range
+        ok(Math.abs(unit * 15 - 0.1488) < 0.01, `${name} pulse level near APU pulse`);
+        // pulse: duty D, period f+1 CPU cycles per step, 16 steps; output high while step <= D
+        for (const f of [0, 1, 5, 0x123]) for (const D of [0, 1, 3, 7]) {
+            m = mk(); P1(m, 0, (D << 4) | 9); P1(m, 1, f & 0xFF); P1(m, 2, 0x80 | (f >> 8));
+            let bad = 0;
+            for (let c = 0; c < 40 * (f + 1) && c < 700; c++) {
+                const step = Math.floor(c / (f + 1)) & 15;
+                if (lv(m.audioOutput()) !== (step <= D ? 9 : 0)) bad++;
+                m.cpuClock(1);
+            }
+            eq(bad, 0, `${name} pulse f=${f} duty=${D} waveform`);
+        }
+        // high fraction per period = (D+1)/16
+        m = mk(); P1(m, 0, (5 << 4) | 15); P1(m, 1, 3); P1(m, 2, 0x80);
+        let high = 0; for (let c = 0; c < 4 * 16 * 16; c++) { if (m.audioOutput() > 0) high++; m.cpuClock(1); }
+        eq(high, 4 * 16 * 16 * 6 / 16, `${name} duty 5 = 6/16 high`);
+        // digitized mode ignores duty and period
+        m = mk(); P1(m, 0, 0x80 | (0 << 4) | 11); P1(m, 1, 0); P1(m, 2, 0x80);
+        let allSame = true; for (let c = 0; c < 100; c++) { if (lv(m.audioOutput()) !== 11) allSame = false; m.cpuClock(1); }
+        ok(allSame, `${name} digitized mode constant`);
+        // E=0 silences, and re-enabling restarts at step 0
+        m = mk(); P1(m, 0, (7 << 4) | 12); P1(m, 1, 0); P1(m, 2, 0x80); m.cpuClock(10);
+        P1(m, 2, 0x00); eq(m.audioOutput(), 0, `${name} pulse disabled silent`); m.cpuClock(50); eq(m.audioOutput(), 0, `${name} stays silent`);
+        P1(m, 2, 0x80); eq(lv(m.audioOutput()), 12, `${name} re-enable restarts at step 0 (high)`);
+        // pulse 2 is independent; sum is linear
+        m = mk(); P1(m, 0, 0x80 | 7); P1(m, 2, 0x80); P2(m, 0, 0x80 | 5); P2(m, 2, 0x80);
+        eq(lv(m.audioOutput()), 12, `${name} pulse1 + pulse2 sum`);
+        P2(m, 2, 0); eq(lv(m.audioOutput()), 7, `${name} pulse2 off`);
+        // frequency halt: nothing advances, output frozen; resumes afterwards
+        m = mk(); P1(m, 0, (7 << 4) | 8); P1(m, 1, 0); P1(m, 2, 0x80); m.cpuClock(8);   // step 8 -> low
+        eq(m.audioOutput(), 0, `${name} before halt: step 8 low`);
+        HALT(m, 1); m.cpuClock(5000); eq(m.audioOutput(), 0, `${name} halted: no change`);
+        HALT(m, 0); m.cpuClock(8); eq(lv(m.audioOutput()), 8, `${name} resumed: step 0 after 8 more clocks`);
+        // frequency scaling: bit1 = x16 (period >> 4), bit2 = x256 (>> 8); measure rising-edge spacing = 16 steps
+        for (const [bits, sh] of [[0, 0], [2, 4], [4, 8], [6, 8]]) {
+            const f = 0x2A7;
+            m = mk(); HALT(m, bits); P1(m, 0, (7 << 4) | 15); P1(m, 1, f & 0xFF); P1(m, 2, 0x80 | (f >> 8));
+            const edges = []; let prev = m.audioOutput();
+            const period = (f >> sh) + 1;
+            for (let c = 1; c < 60 * 16 * period + 3000 && edges.length < 3; c++) {
+                m.cpuClock(1); const cur = m.audioOutput();
+                if (cur > 0 && prev === 0) edges.push(c); prev = cur;
+            }
+            eq(edges.length, 3, `${name} scale ${bits} edges found`);
+            eq(edges[2] - edges[1], 16 * period, `${name} scale bits=${bits}: rising edge spacing 16*((f>>${sh})+1)`);
+        }
+        // sawtooth: accumulator += A on every 2nd clock (clocks 2,4,..,12), cleared on the 14th; output acc >> 3
+        const sawRef = (A, c) => { let acc = 0; for (let i = 1; i <= c; i++) { const k = ((i - 1) % 14) + 1; if (k === 14) acc = 0; else if (k % 2 === 0) acc = (acc + A) & 255; } return acc >> 3; };
+        for (const [A, f] of [[1, 0], [42, 0], [63, 0], [13, 2], [20, 5]]) {
+            m = mk(); SAW(m, 0, A); SAW(m, 1, f & 0xFF); SAW(m, 2, 0x80 | (f >> 8));
+            let bad = 0;
+            for (let c = 0; c <= 14 * (f + 1) * 3; c++) {
+                const clocks = Math.floor(c / (f + 1));
+                if (lv(m.audioOutput()) !== sawRef(A, clocks)) bad++;
+                m.cpuClock(1);
+            }
+            eq(bad, 0, `${name} saw A=${A} f=${f} sequence`);
+        }
+        m = mk(); SAW(m, 0, 42); SAW(m, 2, 0x80); m.cpuClock(12); eq(lv(m.audioOutput()), (42 * 6) >> 3, `${name} saw peak = 6*A >> 3 = 31`);
+        m.cpuClock(2); eq(m.audioOutput(), 0, `${name} saw reset on 14th clock`);
+        m.cpuClock(2); eq(lv(m.audioOutput()), 42 >> 3, `${name} saw restarts`);
+        SAW(m, 2, 0); eq(m.audioOutput(), 0, `${name} saw disabled`);
+        // all three channels mix linearly; saw is also halted by $9003
+        m = mk(); P1(m, 0, 0x80 | 15); P1(m, 2, 0x80); P2(m, 0, 0x80 | 15); P2(m, 2, 0x80);
+        SAW(m, 0, 42); SAW(m, 2, 0x80); m.cpuClock(12);
+        eq(lv(m.audioOutput()), 30 + 31, `${name} p1+p2+saw = 61 steps`);
+        HALT(m, 1); m.cpuClock(1000); eq(lv(m.audioOutput()), 61, `${name} saw halted too`);
+        // savestate round trip mid-waveform, then identical continuation; old states (no audio) load
+        m = mk(); P1(m, 0, (3 << 4) | 13); P1(m, 1, 3); P1(m, 2, 0x80); SAW(m, 0, 17); SAW(m, 1, 1); SAW(m, 2, 0x80);
+        P2(m, 0, (6 << 4) | 5); P2(m, 1, 9); P2(m, 2, 0x81);
+        for (let i = 0; i < 123; i++) m.cpuClock(1 + (i % 7));
+        const st = JSON.parse(JSON.stringify(m.saveState()));
+        const m2 = mk(); ok(m2.loadState(st), `${name} audio state accepted`);
+        eq(m2.audioOutput(), m.audioOutput(), `${name} output after load`);
+        let diffs = 0; for (let i = 0; i < 400; i++) { const c = 1 + (i % 5); m.cpuClock(c); m2.cpuClock(c); if (m.audioOutput() !== m2.audioOutput()) diffs++; }
+        eq(diffs, 0, `${name} audio continues identically after load`);
+        const old = JSON.parse(JSON.stringify(st)); delete old.regs.audio;
+        const m3 = mk(); ok(m3.loadState(old), `${name} pre-audio state loads`); eq(m3.audioOutput(), 0, `${name} pre-audio state: silent`);
+        m3.cpuClock(100);
+    }
+}
+
+function testVRC6Chr() {
+    for (const [name, swap] of [['Mapper24', false], ['Mapper26', true]]) {
+        const R = (base, i) => base | (swap ? ((i & 1) << 1) | (i >> 1) : i);
+        const t = make(NEW, name, 128, 256, 0), m = t.m, w = (a, v) => m.cpuWrite(a, v);
+        const vals = [101, 50, 7, 200, 10, 11, 12, 13];
+        for (let i = 0; i < 4; i++) { w(R(0xD000, i), vals[i]); w(R(0xE000, i), vals[4 + i]); }
+        checkChr(t, vals, `${name} mode 0`);
+        w(R(0xB000, 3), 1); checkChr(t, [100, 101, 50, 51, 6, 7, 200, 201], `${name} mode 1: 2K banks R0-R3, bit 0 ignored`);
+        w(R(0xB000, 3), 2); checkChr(t, [100, 101, 50, 51, 7, 200, 10, 11], `${name} mode 2: R0,R1 2K + R2-R5 1K`);
+        w(R(0xB000, 3), 3); checkChr(t, [100, 101, 50, 51, 7, 200, 10, 11], `${name} mode 3`);
+        w(R(0xD000, 0), 4); checkChr(t, [4, 5, 50, 51, 7, 200, 10, 11], `${name} register write re-banks in mode 3`);
+        w(R(0xB000, 3), 0); checkChr(t, [4, 50, 7, 200, 10, 11, 12, 13], `${name} back to mode 0`);
+        w(R(0xB000, 3), 0x84); eq(m.mirroring, 0, `${name} mirroring bits live in mode 0`);
+        w(R(0xB000, 3), 0x81); eq(m.mirroring, 1, `${name} mode 1 + MM=0`);
+        ok(m.loadState(JSON.parse(JSON.stringify(m.saveState()))), `${name} chr mode survives savestate`);
+        checkChr(t, [4, 5, 50, 51, 6, 7, 200, 201], `${name} mode 1 after state load`);
+    }
+}
+
+// ---- Sunsoft 5B audio ----
+function test5BAudio() {
+    const mk = () => make(NEW, 'Mapper69', 128, 128, 0).m;
+    const reg = (m, r, v) => { m.cpuWrite(0xC000, r); m.cpuWrite(0xE000, v); };
+    const period = (m, c, p) => { reg(m, c * 2, p & 0xFF); reg(m, c * 2 + 1, p >> 8); };
+    // DC level of channel A with tone and noise both disabled (output held high) at each volume
+    const dc = v => { const m = mk(); reg(m, 7, 0x3F); reg(m, 8, v); return m.audioOutput(); };
+    eq(dc(0), 0, '5B volume 0 silent');
+    let prev = 0;
+    for (let v = 1; v < 16; v++) {
+        const x = dc(v);
+        ok(x > prev, `5B volume table monotonic at ${v}`);
+        if (v >= 2) ok(Math.abs(x / prev - Math.SQRT2) < 1e-6, `5B volume step ${v - 1}->${v} is 3 dB`);
+        prev = x;
+    }
+    ok(Math.abs(dc(15) - 0.1488) < 0.01, '5B full-scale channel comparable to an APU pulse');
+    eq(dc(0x10 | 15), dc(15), '5B volume uses the low 4 bits');
+    // tone: toggles every 16*P CPU cycles (P=0 behaves as 1); only mixer-enabled channels
+    for (const P of [1, 2, 3, 17, 0x123, 0xFFF, 0]) {
+        const m = mk(); reg(m, 7, 0x38); reg(m, 8, 15); period(m, 0, P);
+        const eff = P || 1;
+        const edges = []; let last = m.audioOutput();
+        for (let c = 1; c < 16 * eff * 6 + 100 && edges.length < 5; c++) {
+            m.cpuClock(1); const cur = m.audioOutput();
+            if (cur !== last) edges.push(c); last = cur;
+        }
+        eq(edges.length, 5, `5B tone P=${P} edges`);
+        for (let i = 1; i < edges.length; i++) eq(edges[i] - edges[i - 1], 16 * eff, `5B tone P=${P} half period = 16*P`);
+    }
+    // batched clocking gives the same result as single cycles
+    { const a = mk(), b = mk(); for (const m of [a, b]) { reg(m, 7, 0x38); reg(m, 8, 15); period(m, 0, 5); }
+      let bad = 0; for (let i = 0; i < 300; i++) { for (let k = 0; k < 7; k++) a.cpuClock(1); b.cpuClock(7); if (a.audioOutput() !== b.audioOutput()) bad++; }
+      eq(bad, 0, '5B batched vs single-cycle clocking'); }
+    // mixer: a channel with tone disabled does not toggle; each channel has its own period and enable bit
+    { const m = mk(); reg(m, 7, 0x38 | 0x02); reg(m, 8, 15); reg(m, 9, 0); reg(m, 10, 0); period(m, 0, 1); period(m, 1, 1);
+      let toggles = 0, last = m.audioOutput(); for (let c = 0; c < 2000; c++) { m.cpuClock(1); if (m.audioOutput() !== last) toggles++; last = m.audioOutput(); }
+      ok(toggles > 100, '5B channel A toggles with tone enabled (B tone disabled, volume 0)'); }
+    { const m = mk(); reg(m, 7, 0x38); reg(m, 8, 0); reg(m, 9, 10); reg(m, 10, 0); period(m, 0, 1); period(m, 1, 2);
+      const seen = new Set(); for (let c = 0; c < 400; c++) { m.cpuClock(1); seen.add(m.audioOutput()); }
+      eq(seen.size, 2, '5B only channel B (volume 10) contributes: two levels'); eq(Math.min(...seen), 0, '5B channel B low = 0');
+      ok(Math.abs(Math.max(...seen) - dc(10)) < 1e-12, '5B channel B high = DAC(10)'); }
+    // channels sum
+    { const m = mk(); reg(m, 7, 0x3F); reg(m, 8, 15); reg(m, 9, 12); reg(m, 10, 9);
+      ok(Math.abs(m.audioOutput() - (dc(15) + dc(12) + dc(9))) < 1e-12, '5B channels add'); }
+    // register select high nibble must be 0 for data writes
+    { const m = mk(); reg(m, 7, 0x3F); reg(m, 0x18, 15); eq(m.audioOutput(), 0, '5B select with high nibble set ignores data');
+      reg(m, 8, 15); ok(m.audioOutput() > 0, '5B select 8 works'); }
+    // noise: 17-bit LFSR, taps bits 0 and 3, shifted every 2*NP*16 CPU cycles; channel A noise only
+    for (const NP of [1, 3]) {
+        const m = mk(); reg(m, 7, 0x37 | 0x00); reg(m, 8, 15); reg(m, 6, NP);
+        let lfsr = 1; const exp = [], got = [];
+        const hi = dc(15);
+        for (let i = 0; i < 40; i++) { exp.push(lfsr & 1); lfsr = (lfsr >> 1) | (((lfsr ^ (lfsr >> 3)) & 1) << 16); }
+        // sample just after each shift boundary (cycle k * 32*NP; initial state is held until the first shift)
+        for (let i = 0; i < 40; i++) { got.push(Math.abs(m.audioOutput() - hi) < 1e-12 ? 1 : 0); m.cpuClock(32 * NP); }
+        eq(got.join(''), exp.join(''), `5B noise sequence NP=${NP}`);
+    }
+    // savestate
+    { const m = mk(); reg(m, 7, 0x30); reg(m, 8, 15); reg(m, 9, 9); period(m, 0, 7); period(m, 1, 11); reg(m, 6, 5);
+      for (let i = 0; i < 200; i++) m.cpuClock(1 + (i % 7));
+      const st = JSON.parse(JSON.stringify(m.saveState())); const m2 = mk(); ok(m2.loadState(st), '5B state accepted');
+      eq(m2.audioOutput(), m.audioOutput(), '5B output after load');
+      let bad = 0; for (let i = 0; i < 600; i++) { const c = 1 + (i % 6); m.cpuClock(c); m2.cpuClock(c); if (m.audioOutput() !== m2.audioOutput()) bad++; }
+      eq(bad, 0, '5B continues identically after load');
+      const old = JSON.parse(JSON.stringify(st)); delete old.regs.audio; const m3 = mk(); ok(m3.loadState(old), '5B pre-audio state loads');
+      eq(m3.audioOutput(), 0, '5B pre-audio state silent'); m3.cpuClock(100); }
+    // mappers without expansion audio expose no hook (no per-cycle cost)
+    eq(typeof make(NEW, 'Mapper4', 128, 128, 0).m.audioOutput, 'undefined', 'MMC3 has no audio hook');
+    eq(typeof make(NEW, 'Mapper21', 128, 128, 0).m.audioOutput, 'undefined', 'VRC4 has no audio hook');
 }
 
 // ---- Sunsoft FME-7 ----
@@ -652,10 +840,10 @@ function testFME7() {
     cmd(8, 0x80);              // ROM select with enable bit: still ROM bank 0
     eq(m.cpuRead(0x6000), t.prg[0], 'FME7 ROM select ignores RAM-enable');
     m.cpuWrite(0x6000, 0x12); cmd(8, 0xC0); eq(m.cpuRead(0x6000), 0x55, 'FME7 ROM-mode write did not touch RAM');
-    // $C000-$FFFF = 5B audio: ignored
-    const before = JSON.stringify(m.saveRegs());
+    // $C000-$FFFF = 5B audio: must not disturb banking / mirroring / IRQ regs
+    const before = JSON.stringify([m.chrReg, m.prgReg, m.lowReg, m.irqCtl, m.irqCounter, m.command]);
     m.cpuWrite(0xC000, 0x07); m.cpuWrite(0xE000, 0xFF); m.cpuWrite(0xFFFF, 1);
-    eq(JSON.stringify(m.saveRegs()), before, 'FME7 audio writes ignored');
+    eq(JSON.stringify([m.chrReg, m.prgReg, m.lowReg, m.irqCtl, m.irqCounter, m.command]), before, 'FME7 audio writes leave mapper regs alone');
     // IRQ: counter wraps 0000 -> FFFF after N+1 cycles
     const irqSetup = (N, ctl) => { const u = mk(); const c = (x, v) => { u.m.cpuWrite(0x8000, x); u.m.cpuWrite(0xA000, v); };
         c(14, N & 0xFF); c(15, N >> 8); c(13, ctl); return u; };
@@ -818,7 +1006,7 @@ function testDifferential() {
     diffTestRamParts('Mapper2', 128, 0);
 }
 
-for (const f of [testMMC4, testVRC24, testVRC6, testFME7, testNROM, testMMC1real, testUxROM, testCNROM, testMMC3, testAxROM, testMMC2, testGxROM,
+for (const f of [testMMC4, testVRC24, testVRC6, testVRC6Audio, testVRC6Chr, testFME7, test5BAudio, testNROM, testMMC1real, testUxROM, testCNROM, testMMC3, testAxROM, testMMC2, testGxROM,
     testCamerica, testExtras, testSavestates, testDifferential]) {
     const before = failures;
     try { f(); } catch (e) { failures++; console.log(`EXCEPTION in ${f.name}: ${e.stack}`); }

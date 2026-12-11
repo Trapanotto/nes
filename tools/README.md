@@ -29,13 +29,13 @@ Other tools: `node tools/mapper-selftest.js` (mapper spec + differential test ag
 ## Mapper self-test coverage for the added mappers (10, 21-26, 69)
 `node tools/mapper-selftest.js` also contains synthetic, spec-driven tests (fake ROMs with random bytes, expectations
 written out independently of the implementation) for MMC4 (10), VRC2/VRC4 (21/22/23/25, every address-line variant),
-VRC6 (24/26) and Sunsoft FME-7 (69): PRG/CHR mapping per register and mode, mirroring, PRG RAM, non-power-of-two bank
+VRC6 (24/26) and Sunsoft FME-7 (69): PRG/CHR mapping per register and mode (incl. VRC6 CHR modes 1-3), mirroring, PRG RAM, non-power-of-two bank
 counts, IRQ timing in exact CPU cycles (VRC cycle mode `256-latch`, scanline mode `ceil(341*(256-latch)/3)`, FME-7 `N+1`),
-acknowledge/enable semantics, and savestate round trips / foreign-state rejection.
+acknowledge/enable semantics, VRC6 audio (pulse duty/period/digitized/halt/frequency scale, sawtooth sequence, linear mix), Sunsoft 5B audio (tone period/toggle, mixer enables, 3 dB volume table, noise LFSR), expansion-audio savestates (also loading states without audio), and savestate round trips / foreign-state rejection.
 Mapper 22 can additionally be checked with the public test ROM (not in the repo):
 `node tools/headless.js --rom-dir <test-roms/suite/m22chrbankingtest> --dump-frame 200 --out <dir> --fb-format abgr`
 shows the CHR bank number currently mapped at $0400 (frame 200 -> 012, frame 600 -> 037, i.e. the VRC2a `>> 1`).
-Known gaps: VRC6 / Sunsoft 5B expansion audio, VRC6 CHR modes 1-3, VRC2 1-bit $6000 latch (plain RAM instead), MMC5.
+Known gaps: Sunsoft 5B envelope generator, VRC6 CHR-ROM nametables ($B003 bit 5) and mode-dependent VRC6 mirroring, VRC2 1-bit $6000 latch (plain RAM instead), MMC5. Expansion audio (VRC6, Sunsoft 5B tone + noise) uses the optional mapper hooks `audioClock(cpuCycles)` / `audioOutput()`, mixed in `APU.step()`.
 ## Test-ROM runner (`tools/testroms.js`)
 
 Runs the public NES test-ROM collection against the core in `js/` (loaded via `tools/lib-load.js`, same as `headless.js`)

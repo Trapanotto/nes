@@ -390,6 +390,8 @@ class APU {
 
         // Channels (allocated once; reset() re-initialises them in place)
         this.mixDirty = true;
+        this.expAudio = null;            // mapper with expansion audio (set by NES.loadROM), see mappers.js
+        this.expLast = 0;
         this.pulse1 = new PulseChannel(1, this);   // ones' complement sweep
         this.pulse2 = new PulseChannel(2, this);   // twos' complement sweep
         this.triangle = new TriangleChannel(this);
@@ -615,6 +617,10 @@ class APU {
                 this.addDelta(level - this.lastLevel);
                 this.lastLevel = level;
             }
+        }
+        if (this.expAudio !== null) {      // expansion audio: mapper level added as its own band-limited step
+            const e = this.expAudio.audioOutput();
+            if (e !== this.expLast) { this.addDelta(e - this.expLast); this.expLast = e; }
         }
     }
 

@@ -1056,11 +1056,100 @@ class Mapper25 extends MapperVRC4x {
 //  mode 0 | $D000-$D003 = R0-R3, $E000-$E003 = R4-R7: 1 KB CHR banks at
 //  $0000..$1C00 (mode 0) | $F000 IRQ latch (8 bit), $F001 control, $F002
 //  acknowledge (same IRQ unit as VRC4).
-// NOT implemented: expansion audio ($9000-$9003, $A000-$A002, $B000-$B002
-// writes are accepted and ignored); $B003 CHR modes 1-3 (2 KB banking, CHR-ROM
-// nametables) - banking stays in mode 0 and mirroring is only updated while
-// DD = 0 (the only mode used by commercial games).
+// Expansion audio (see "Expansion audio interface" below): $9000-$9002 pulse 1,
+// $A000-$A002 pulse 2, $B000-$B002 sawtooth, $9003 halt / frequency scale.
+// CHR modes ($B003 bits 1-0): 0 = 8 x 1 KB (R0-R7); 1 = 4 x 2 KB (R0-R3 at
+// $0000/$0800/$1000/$1800, bit 0 of the register ignored); 2/3 = R0, R1 as
+// 2 KB at $0000/$0800 and R2-R5 as 1 KB at $1000-$1C00.  The mirroring field
+// (bits 3-2) is applied in every mode.
+// NOT implemented: CHR-ROM nametables ($B003 bit 5; needs PPU support) and the
+// mode-dependent mirroring variants.
 // ----------------------------------------------------------------------------
+
+// ----------------------------------------------------------------------------
+// Expansion audio interface (optional, any mapper):
+//   audioClock(cpuCycles)  advance the audio unit (called from the mapper's own
+//                          cpuClock hook, i.e. after every CPU instruction)
+//   audioOutput()          current expansion level in the APU mixer's unit
+//                          (0..1, one APU pulse at volume 15 = ~0.149); cheap,
+//                          called once per CPU cycle by APU.step()
+// Mappers without audioOutput cost nothing (NES.loadROM only hooks it up when
+// the method exists).
+// ----------------------------------------------------------------------------
+const VRC6_UNIT = 0.1488 / 15;       // mixer level per VRC6 volume step (one pulse at 15 ~ one APU pulse at 15)
+
+class Vrc6Pulse {
+    constructor() { this.reset(); }
+    reset() { this.reg0 = 0; this.freq = 0; this.enabled = false; this.timer = 1; this.step = 0; this.out = 0; }
+    update() {
+        this.out = !this.enabled ? 0 :
+            (((this.reg0 & 0x80) || this.step <= ((this.reg0 >> 4) & 7)) ? this.reg0 & 15 : 0);
+    }
+    write(r, v) {
+        if (r === 0) this.reg0 = v;
+        else if (r === 1) this.freq = (this.freq & 0xF00) | v;
+        else {
+            this.freq = (this.freq & 0xFF) | ((v & 15) << 8);
+            const e = (v & 0x80) !== 0;
+            if (e && !this.enabled) this.timer = this.freq + 1;
+            if (!e) this.step = 0;
+            this.enabled = e;
+        }
+        this.update();
+    }
+    clock(n, shift) {
+        if (!this.enabled) return;
+        let t = this.timer;
+        if (n < t) { this.timer = t - n; return; }
+        while (n >= t) { n -= t; t = (this.freq >> shift) + 1; this.step = (this.step + 1) & 15; }
+        this.timer = t - n;
+        this.update();
+    }
+    save() { return { reg0: this.reg0, freq: this.freq, enabled: this.enabled, timer: this.timer, step: this.step }; }
+    load(s) {
+        s = s || {};
+        this.reg0 = s.reg0 & 0xFF; this.freq = s.freq & 0xFFF; this.enabled = !!s.enabled;
+        this.timer = Math.max(1, s.timer & 0x1FFF || 1); this.step = s.step & 15;
+        this.update();
+    }
+}
+
+class Vrc6Saw {
+    constructor() { this.reset(); }
+    reset() { this.rate = 0; this.freq = 0; this.enabled = false; this.timer = 1; this.k = 0; this.acc = 0; this.out = 0; }
+    write(r, v) {
+        if (r === 0) this.rate = v & 0x3F;
+        else if (r === 1) this.freq = (this.freq & 0xF00) | v;
+        else {
+            this.freq = (this.freq & 0xFF) | ((v & 15) << 8);
+            const e = (v & 0x80) !== 0;
+            if (e && !this.enabled) this.timer = this.freq + 1;
+            if (!e) { this.k = 0; this.acc = 0; this.out = 0; }
+            this.enabled = e;
+        }
+    }
+    clock(n, shift) {
+        if (!this.enabled) return;
+        let t = this.timer;
+        if (n < t) { this.timer = t - n; return; }
+        while (n >= t) {
+            n -= t; t = (this.freq >> shift) + 1;
+            // 14 clocks per cycle: the accumulator adds the rate on every second clock
+            // (clocks 2,4,..,12) and is cleared on the 14th
+            if (++this.k === 14) { this.k = 0; this.acc = 0; }
+            else if ((this.k & 1) === 0) this.acc = (this.acc + this.rate) & 0xFF;
+        }
+        this.timer = t - n;
+        this.out = this.acc >> 3;
+    }
+    save() { return { rate: this.rate, freq: this.freq, enabled: this.enabled, timer: this.timer, k: this.k, acc: this.acc }; }
+    load(s) {
+        s = s || {};
+        this.rate = s.rate & 0x3F; this.freq = s.freq & 0xFFF; this.enabled = !!s.enabled;
+        this.timer = Math.max(1, s.timer & 0x1FFF || 1); this.k = (s.k | 0) % 14; this.acc = s.acc & 0xFF;
+        this.out = this.enabled ? this.acc >> 3 : 0;
+    }
+}
 class MapperVRC6 extends Mapper {
     constructor(nes, id, swap) {
         super(nes);
@@ -1070,6 +1159,8 @@ class MapperVRC6 extends Mapper {
         this.chrReg = new Uint8Array(8);
         this.b003 = 0;
         this.irq = new VrcIrq(this);
+        this.pulse1 = new Vrc6Pulse(); this.pulse2 = new Vrc6Pulse(); this.saw = new Vrc6Saw();
+        this.audioHalt = 0; this.audioShift = 0; this.level = 0;
     }
 
     reset() {
@@ -1079,13 +1170,35 @@ class MapperVRC6 extends Mapper {
         this.prgRamEnabled = false;
         this.irq.reset();
         this.irq.setLine(false);
+        this.pulse1.reset(); this.pulse2.reset(); this.saw.reset();
+        this.audioHalt = 0; this.audioShift = 0; this.level = 0;
     }
 
     updateBanks() {
         this.setPrg16(0, this.prg16);
         this.setPrg8(2, this.prg8);
         this.setPrg8(3, this.prgBanks8 - 1);
-        for (let i = 0; i < 8; i++) this.setChr1(i, this.chrReg[i]);
+        const r = this.chrReg, mode = this.b003 & 3;
+        if (mode === 0) {
+            for (let i = 0; i < 8; i++) this.setChr1(i, r[i]);
+        } else if (mode === 1) {
+            for (let i = 0; i < 4; i++) { this.setChr1(2 * i, r[i] & 0xFE); this.setChr1(2 * i + 1, r[i] | 1); }
+        } else {
+            for (let i = 0; i < 2; i++) { this.setChr1(2 * i, r[i] & 0xFE); this.setChr1(2 * i + 1, r[i] | 1); }
+            for (let i = 0; i < 4; i++) this.setChr1(4 + i, r[2 + i]);
+        }
+    }
+
+    // ---- expansion audio ----
+    audioOutput() { return this.level; }
+
+    mixAudio() { this.level = (this.pulse1.out + this.pulse2.out + this.saw.out) * VRC6_UNIT; }
+
+    audioClock(n) {
+        if (this.audioHalt) return;
+        const sh = this.audioShift;
+        this.pulse1.clock(n, sh); this.pulse2.clock(n, sh); this.saw.clock(n, sh);
+        this.mixAudio();
     }
 
     writeRegister(addr, val) {
@@ -1094,12 +1207,22 @@ class MapperVRC6 extends Mapper {
         switch ((addr >> 12) & 7) {
             case 0: this.prg16 = val & 0x0F; this.updateBanks(); break;
             case 4: this.prg8 = val & 0x1F; this.updateBanks(); break;
+            case 1:
+                if (idx === 3) {            // $9003: bit 0 halt, bit 1 frequency x16, bit 2 x256
+                    this.audioHalt = val & 1;
+                    this.audioShift = (val & 4) ? 8 : (val & 2) ? 4 : 0;
+                } else { this.pulse1.write(idx, val); this.mixAudio(); }
+                break;
+            case 2:
+                if (idx !== 3) { this.pulse2.write(idx, val); this.mixAudio(); }
+                break;
             case 3:
                 if (idx === 3) {
                     this.b003 = val;
                     this.prgRamEnabled = (val & 0x80) !== 0;
-                    if ((val & 3) === 0 && !this.fourScreen) this.mirroring = [1, 0, 2, 3][(val >> 2) & 3];
-                }
+                    if (!this.fourScreen) this.mirroring = [1, 0, 2, 3][(val >> 2) & 3];
+                    this.updateBanks();
+                } else { this.saw.write(idx, val); this.mixAudio(); }
                 break;
             case 5: this.chrReg[idx] = val; this.updateBanks(); break;
             case 6: this.chrReg[4 + idx] = val; this.updateBanks(); break;
@@ -1108,15 +1231,16 @@ class MapperVRC6 extends Mapper {
                 else if (idx === 1) this.irq.writeControl(val);
                 else if (idx === 2) this.irq.acknowledge();
                 break;
-            // case 1 ($9000) / case 2 ($A000) / $B000-$B002: audio, ignored
         }
     }
 
-    cpuClock(cycles) { this.irq.clock(cycles); }
+    cpuClock(cycles) { this.irq.clock(cycles); this.audioClock(cycles); }
 
     saveRegs() {
         return { prg16: this.prg16, prg8: this.prg8, chrReg: Array.from(this.chrReg),
-            b003: this.b003, irq: this.irq.save() };
+            b003: this.b003, irq: this.irq.save(),
+            audio: { halt: this.audioHalt, shift: this.audioShift,
+                p1: this.pulse1.save(), p2: this.pulse2.save(), saw: this.saw.save() } };
     }
 
     loadRegs(r) {
@@ -1125,6 +1249,11 @@ class MapperVRC6 extends Mapper {
         this.b003 = r.b003 & 0xFF;
         this.prgRamEnabled = (this.b003 & 0x80) !== 0;
         this.irq.load(r.irq);
+        const a = r.audio || {};         // states from before expansion audio have no `audio`
+        this.audioHalt = a.halt ? 1 : 0;
+        this.audioShift = (a.shift === 4 || a.shift === 8) ? a.shift : 0;
+        this.pulse1.load(a.p1); this.pulse2.load(a.p2); this.saw.load(a.saw);
+        this.mixAudio();
     }
 }
 class Mapper24 extends MapperVRC6 { constructor(nes) { super(nes, 24, false); } }
@@ -1141,8 +1270,92 @@ class Mapper26 extends MapperVRC6 { constructor(nes) { super(nes, 26, true); } }
 //  E/F counter low/high byte.
 // IRQ: 16-bit counter decrements every CPU cycle while counter-enable is set;
 // the IRQ asserts when it wraps $0000 -> $FFFF (if IRQ enabled) and stays
-// until acknowledged.  5B audio ($C000-$FFFF writes) is ignored.
+// until acknowledged.
+// Sunsoft 5B audio (YM2149-style PSG): $C000-$DFFF write = register select (the
+// high nibble must be 0 for data writes to take effect), $E000-$FFFF write =
+// data.  Registers: 0/1 2/3 4/5 tone period lo / hi (12 bit) of channels A-C |
+// 6 noise period (5 bit) | 7 mixer (bit n: tone n off, bit n+3: noise n off) |
+// 8-A volume (low 4 bits).  Tone: the prescaler ticks every 16 CPU cycles, a
+// channel toggles every `period` ticks (period 0 = 1), i.e. f = CPU/(32*P).
+// Noise: 17-bit LFSR (feedback bit0 ^ bit3), shifted every 2*period ticks.  A
+// channel outputs when (tone or tone-off) and (noise or noise-off); volume via
+// a logarithmic DAC (3 dB per step, 0 = silent).
+// NOT implemented: hardware envelope (regs B-D; volume bit 4 is ignored).
 // ----------------------------------------------------------------------------
+const S5B_VOL = new Float64Array(16);
+for (let i = 1; i < 16; i++) S5B_VOL[i] = 0.1488 * Math.pow(2, -(15 - i) / 2);   // top step ~ one APU pulse at 15
+
+class Sunsoft5BAudio {
+    constructor() { this.reset(); }
+    reset() {
+        this.sel = 0;
+        this.regs = new Uint8Array(16);
+        this.div = 0;
+        this.cnt = [1, 1, 1];
+        this.phase = [0, 0, 0];
+        this.noiseCnt = 1;
+        this.lfsr = 1;
+        this.level = 0;
+    }
+    write(addr, val) {
+        if (addr < 0xE000) { this.sel = val; return; }
+        if (this.sel & 0xF0) return;
+        const r = this.sel & 15;
+        this.regs[r] = val;
+        this.mix();
+    }
+    mix() {
+        const g = this.regs, mixer = g[7];
+        const noise = this.lfsr & 1;
+        let sum = 0;
+        for (let c = 0; c < 3; c++) {
+            const tone = this.phase[c] | ((mixer >> c) & 1);
+            const nz = noise | ((mixer >> (c + 3)) & 1);
+            if (tone & nz) sum += S5B_VOL[g[8 + c] & 15];
+        }
+        this.level = sum;
+    }
+    clock(n) {
+        const d = this.div + n;
+        let ticks = d >> 4;
+        this.div = d & 15;
+        if (ticks === 0) return;
+        const g = this.regs;
+        for (let c = 0; c < 3; c++) {
+            const p = (g[c * 2] | ((g[c * 2 + 1] & 15) << 8)) || 1;
+            let t = this.cnt[c] - ticks;
+            while (t <= 0) { t += p; this.phase[c] ^= 1; }
+            this.cnt[c] = t;
+        }
+        const np = ((g[6] & 31) || 1) * 2;
+        let t = this.noiseCnt - ticks;
+        while (t <= 0) {
+            t += np;
+            this.lfsr = (this.lfsr >> 1) | (((this.lfsr ^ (this.lfsr >> 3)) & 1) << 16);
+        }
+        this.noiseCnt = t;
+        this.mix();
+    }
+    save() {
+        return { sel: this.sel, regs: Array.from(this.regs), div: this.div, cnt: this.cnt.slice(),
+            phase: this.phase.slice(), noiseCnt: this.noiseCnt, lfsr: this.lfsr };
+    }
+    load(s) {
+        this.reset();
+        if (!s) return;
+        this.sel = s.sel & 0xFF;
+        for (let i = 0; i < 16; i++) this.regs[i] = (s.regs && s.regs[i]) & 0xFF;
+        this.div = s.div & 15;
+        for (let c = 0; c < 3; c++) {
+            this.cnt[c] = Math.max(1, (s.cnt && s.cnt[c]) & 0xFFF || 1);
+            this.phase[c] = (s.phase && s.phase[c]) & 1;
+        }
+        this.noiseCnt = Math.max(1, s.noiseCnt & 0x3F || 1);
+        this.lfsr = (s.lfsr & 0x1FFFF) || 1;
+        this.mix();
+    }
+}
+
 class Mapper69 extends Mapper {
     constructor(nes) {
         super(nes);
@@ -1153,9 +1366,14 @@ class Mapper69 extends Mapper {
         this.lowReg = 0;
         this.irqCtl = 0;
         this.irqCounter = 0;
+        this.audio = new Sunsoft5BAudio();
     }
 
+    audioOutput() { return this.audio.level; }
+    audioClock(n) { this.audio.clock(n); }
+
     reset() {
+        this.audio.reset();
         this.command = 0;
         this.chrReg.fill(0);
         this.prgReg.fill(0);
@@ -1187,7 +1405,7 @@ class Mapper69 extends Mapper {
 
     writeRegister(addr, val) {
         if (addr < 0xA000) { this.command = val & 0x0F; return; }
-        if (addr >= 0xC000) return;                 // 5B audio: ignored
+        if (addr >= 0xC000) { this.audio.write(addr, val); return; }
         const c = this.command;
         if (c < 8) { this.chrReg[c] = val; this.updateBanks(); }
         else if (c === 8) this.lowReg = val;
@@ -1202,6 +1420,7 @@ class Mapper69 extends Mapper {
     }
 
     cpuClock(cycles) {
+        this.audio.clock(cycles);
         if (!(this.irqCtl & 0x80)) return;
         const old = this.irqCounter;
         this.irqCounter = (old - cycles) & 0xFFFF;
@@ -1210,7 +1429,7 @@ class Mapper69 extends Mapper {
 
     saveRegs() {
         return { command: this.command, chrReg: Array.from(this.chrReg), prgReg: Array.from(this.prgReg),
-            lowReg: this.lowReg, irqCtl: this.irqCtl, irqCounter: this.irqCounter };
+            lowReg: this.lowReg, irqCtl: this.irqCtl, irqCounter: this.irqCounter, audio: this.audio.save() };
     }
 
     loadRegs(r) {
@@ -1220,6 +1439,7 @@ class Mapper69 extends Mapper {
         this.lowReg = r.lowReg & 0xFF;
         this.irqCtl = r.irqCtl & 0x81;
         this.irqCounter = r.irqCounter & 0xFFFF;
+        this.audio.load(r.audio);            // absent in states from before 5B audio
     }
 }
 
