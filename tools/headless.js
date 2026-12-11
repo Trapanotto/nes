@@ -4,8 +4,8 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const vm = require('vm');
 const crypto = require('crypto');
+const { loadJsSource, newNES } = require('./lib-load');
 
 const ROOT = path.resolve(__dirname, '..');
 const args = process.argv.slice(2);
@@ -28,43 +28,16 @@ const framesN = opt('--frames') ? parseInt(opt('--frames'), 10) : 600;
 const romFilter = opt('--rom');
 
 const CHECKPOINTS = [60, 180, 300, 450, 600];
-const JS_FILES = ['palette', 'cpu', 'ppu', 'apu', 'mappers', 'controller', 'nes'].map(f => 'js/' + f + '.js');
-
 function loadSource() {
-    let code;
-    if (srcMode === 'html') {
-        const html = fs.readFileSync(path.resolve(htmlPath), 'utf8');
-        const m = html.match(/<script>([\s\S]*?)<\/script>/);
-        if (!m) throw new Error('no inline <script> found');
-        code = m[1].replace(/^\s*window\.onload\s*=\s*init\s*;?\s*$/m, '');
-        // Main-application UI code needs DOM; cut it off at its banner (core classes end before it).
-        const idx = code.indexOf('// Main Application');
-        if (idx >= 0) code = code.slice(0, code.lastIndexOf('// ====', idx));
-    } else {
-        code = JS_FILES.map(f => fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\n;\n');
-    }
+    if (srcMode !== 'html') return loadJsSource(ROOT);
+    const html = fs.readFileSync(path.resolve(htmlPath), 'utf8');
+    const m = html.match(/<script>([\s\S]*?)<\/script>/);
+    if (!m) throw new Error('no inline <script> found');
+    let code = m[1].replace(/^\s*window\.onload\s*=\s*init\s*;?\s*$/m, '');
+    // Main-application UI code needs DOM; cut it off at its banner (core classes end before it).
+    const idx = code.indexOf('// Main Application');
+    if (idx >= 0) code = code.slice(0, code.lastIndexOf('// ====', idx));
     return code + '\n;globalThis.__NES = NES;\n';
-}
-
-function makeContext() {
-    const noop = () => {};
-    const el = () => new Proxy(function () {}, { get: (t, k) => (k === 'style' ? {} : noop), set: () => true });
-    const sandbox = {
-        console,
-        performance,
-        localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-        document: { getElementById: el, createElement: el, addEventListener: noop },
-        setTimeout, clearTimeout,
-    };
-    sandbox.window = sandbox;
-    sandbox.globalThis = sandbox;
-    return vm.createContext(sandbox);
-}
-
-function newNES(code) {
-    const ctx = makeContext();
-    vm.runInContext(code, ctx, { filename: 'nes-bundle.js' });
-    return new ctx.__NES();
 }
 
 function fnv(arr) {

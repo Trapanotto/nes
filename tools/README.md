@@ -23,3 +23,46 @@ changes (bug fixes) require re-recording.
 
 Other tools: `node tools/mapper-selftest.js` (mapper spec + differential test against `mappers.orig.js`),
 `node tools/ui-selftest.js` (front-end logic with a fake core), `node tools/audio-dump.js --rom <file.nes> --out x.wav`.
+
+## Test-ROM runner (`tools/testroms.js`)
+
+Runs the public NES test-ROM collection against the core in `js/` (loaded via `tools/lib-load.js`, same as `headless.js`)
+and reports PASS / FAIL / ERROR / TIMEOUT / UNKNOWN per ROM, grouped into cpu / ppu / apu / mapper / input.
+
+    git clone --depth 1 https://github.com/christopherpow/nes-test-roms test-roms/suite   # once (keep it out of git)
+    node tools/testroms.js                                  # whole suite, ~30 s
+    node tools/testroms.js --filter instr_test --verbose    # substring filter, show each ROM's text output
+    node tools/testroms.js --group apu --json out.json      # machine-readable results
+    node tools/testroms.js --list                           # what would run (method, frame limit, notes)
+    node tools/testroms.js --update-baseline                # store status per ROM in tools/testroms-baseline.json
+    node tools/testroms.js --compare tools/testroms-baseline.json   # exit 1 only if a baseline PASS now fails/errors
+
+Suite location: `--suite-dir <dir>`, env `NES_TEST_ROMS`, default `<project>/test-roms/suite` (missing -> hint + exit 2).
+Other options: `--manifest`, `--baseline <file>`, `--strict` (exit 1 if anything is not PASS), `--frames <n>` (override all
+frame limits), `--shots <dir>` (PNG of the last frame of every UNKNOWN/TIMEOUT ROM), `--reset-clears-ram`,
+`--core-root <dir>` (load `<dir>/js`, e.g. a deliberately broken copy to check that the runner notices).
+`--update-baseline` together with `--filter`/`--group` only updates the selected ROMs.
+
+Result detection (`method` in `tools/testroms.json`):
+
+- `blargg` - the `$6000` protocol: `DE B0 61` at `$6001-$6003`, `$6000` = `$80` running / `$81` press reset / else result
+  code (0 = pass), text at `$6004` (read directly from `mapper.prgRam`). On `$81` the runner waits 10 frames and calls
+  `nes.reset()` once. Because `nes.reset()` also clears the 2 KB RAM (a real reset button does not, and the reset tests keep
+  state there), the runner restores RAM after the reset ("warm reset"); `--reset-clears-ram` shows the raw behaviour (those
+  ROMs then wait forever -> TIMEOUT). Other reset side effects (A/X/Y/SP zeroed, VRAM cleared) are the core's and are not hidden.
+- `nestest` - automation mode: `PC=$C000`, `P=$24`, `SP=$FD`, 7 cycles; before every instruction PC, A, X, Y, P (bits 4/5
+  ignored), SP and `CYC` are compared with `nestest.log` (PPU columns ignored). Reports the first mismatching line with
+  expected/actual state and the instruction before it; at the end `$02/$03` must be 0. Only `cpu.step()` is run (no PPU/APU).
+- `screen` - older ROMs that print only on screen: the four nametables are decoded as ASCII tiles (these ROMs have ASCII-ordered
+  CHR fonts) and searched for `PASSED` / `FAILED #n` / `Error n` / `$nn` (`$01` = pass; code meanings come from the readmes,
+  stored in `codeTables`). The verdict must stay on screen unchanged for 20 frames. `crcs` entries (dmc_dma_during_read4) accept
+  any of the CRCs given in the ROM source header. `info` entries are informational (UNKNOWN).
+- `visual` - nothing decodable: fixed number of frames, UNKNOWN with the framebuffer hash. A manifest `known` table can map a
+  hash that was checked by eye to a verdict (only used for `ppu_read_buffer`, whose font is DTE-compressed and not ASCII).
+
+PAL ROMs (`"region": "pal"`) are loaded with `nes.loadROM(buffer, {region: 'pal'})`; the core ignores the option for now, so
+`pal_apu_tests` are expected to fail until PAL exists. Skipped on purpose (see `skipped` in the manifest): demos / visual-only
+ROMs, ROMs for unsupported mappers (MMC5, FDS, VRC...), interactive `read_joy3/test_buttons`, older duplicates of the CPU
+tests (`instr_test-v3`, `nes_instr_test`, `blargg_nes_cpu_test5`) and the combined multi-test ROMs whose `rom_singles` are run
+instead. Note: `power_up_palette` tests values of the author's console, the `5/6` MMC3 pairs are revision-exclusive (at
+most one can pass), and `oam_stress`/`oam_read` pass on hardware only for some CPU/PPU alignments.
