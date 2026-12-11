@@ -402,6 +402,149 @@ function testRender() {
     }
 }
 
+// ============================ vertical split ===============================
+function testSplit() {
+    const { nes, chr } = boot();
+    const m = nes.mapper;
+    setPalettes(nes);
+    const rnd = randBytes(4096, 777);
+    wr(nes, 0x5105, 0x00);
+    ppuAddr(nes, 0x2000);
+    for (let i = 0; i < 0x400; i++) wr(nes, 0x2007, rnd[i]);
+    wr(nes, 0x5104, 2);
+    for (let i = 0; i < 0x400; i++) wr(nes, 0x5C00 + i, rnd[0x800 + i]);
+    wr(nes, 0x5101, 1);
+    const regs = [];
+    for (let i = 0; i < 12; i++) { wr(nes, 0x5130, 0); wr(nes, 0x5120 + i, rnd[0x500 + i]); regs[i] = { v: rnd[0x500 + i], hi: 0 }; }
+    const n1 = chr.length >> 10;
+    for (const [ctl, scroll, bank, exMode] of [[0x80 | 10, 0, 5, 0], [0xC0 | 20, 37, 0x2A, 0], [0x80 | 31, 250, 0x13, 1],
+        [0xC0 | 3, 239, 0x77, 0], [0xC0 | 0, 100, 0x40, 0], [0x00 | 12, 0, 1, 0], [0x80 | 12, 0, 1, 2]]) {
+        wr(nes, 0x5104, exMode);
+        wr(nes, 0x5200, ctl); wr(nes, 0x5201, scroll); wr(nes, 0x5202, bank);
+        const ctrl = 0x10;
+        const fb = renderFrame(nes, ctrl, 0x0A);
+        const s = { ntMap: 0, fillTile: 0, fillAttr: 0, exMode, ciram: nes.ppu.vram, exram: m.exram,
+            chrMode: 1, regs, ctrl, chrHi: 0 };
+        const thr = ctl & 0x1F, right = (ctl & 0x40) !== 0, on = (ctl & 0x80) !== 0 && exMode <= 1;
+        const model = (x, y) => {
+            const col = x >> 3;
+            if (!on || (right ? col < thr : col >= thr)) return modelBgIndex(s, chr, x, y);
+            // split counter: starts at $5201 each frame, +1 per line, 239 -> 0 (values >= 240 run up to 255 -> 0)
+            let sy = scroll;
+            for (let l = 0; l < y; l++) sy = sy === 239 ? 0 : (sy + 1) & 0xFF;
+            const tile = m.exram[(sy >> 3) * 32 + col];
+            const at = m.exram[0x3C0 + (sy >> 5) * 8 + (col >> 2)];
+            const pal = (at >> ((((sy >> 4) & 1) << 2) | (((col >> 1) & 1) << 1))) & 3;
+            const base = ((bank * 4) % n1) * 1024;
+            const lo = chr[base + tile * 16 + (sy & 7)], hi = chr[base + tile * 16 + 8 + (sy & 7)];
+            const b = 7 - (x & 7);
+            const p = ((lo >> b) & 1) | (((hi >> b) & 1) << 1);
+            return p ? pal * 4 + p : 0;
+        };
+        compareFrame(nes, fb, model, `split ctl ${ctl.toString(16)} scroll ${scroll} bank ${bank} exMode ${exMode}`);
+    }
+    wr(nes, 0x5200, 0);
+}
+
+// ============================ scanline IRQ ==================================
+// Unit level: ppuScanline() calls 341 dots apart
+function testIrqUnit() {
+    const t = make();
+    const m = t.m, ppu = t.nes.ppu, cpu = t.nes.cpu;
+    const frame = (from, to, cb) => {
+        for (let l = from; l <= to; l++) {
+            ppu.dotClock += 341; ppu.scanline = l; ppu.mask = 0x18;
+            m.ppuScanline(l);
+            if (cb) cb(l);
+        }
+        ppu.dotClock += 341 * 22; ppu.scanline = 241;
+    };
+    W(t, 0x5203, 100); W(t, 0x5204, 0x80);
+    let fired = -1;
+    frame(0, 239, l => { if ((cpu.irqLine & 4) && fired < 0) fired = l; });
+    eq(fired, 100, 'IRQ on the line whose counter equals $5203');
+    eq(m.readLow(0x5204) & 0xC0, 0x80, '$5204 after frame: pending, not in frame');
+    eq(cpu.irqLine & 4, 0, '$5204 read acknowledges');
+    eq(m.readLow(0x5204) & 0x80, 0, 'pending cleared by the read');
+    // next frame starts the count again (gap between frames)
+    fired = -1;
+    frame(0, 239, l => { if ((cpu.irqLine & 4) && fired < 0) fired = l; });
+    eq(fired, 100, 'second frame: same line');
+    // compare 0 never matches
+    W(t, 0x5203, 0); m.readLow(0x5204); fired = -1;
+    frame(0, 239, l => { if (cpu.irqLine & 4) fired = l; });
+    eq(fired, -1, '$5203 = 0 never matches');
+    // pending without enable; enabling asserts at once; disabling drops /IRQ
+    W(t, 0x5204, 0); W(t, 0x5203, 50);
+    frame(0, 239);
+    eq(cpu.irqLine & 4, 0, 'disabled: no IRQ');
+    W(t, 0x5204, 0x80); eq(cpu.irqLine & 4, 4, 'enable with pending set -> IRQ');
+    W(t, 0x5204, 0x00); eq(cpu.irqLine & 4, 0, 'disable drops /IRQ');
+    eq(m.readLow(0x5204) & 0x80, 0x80, 'pending flag kept while disabled');
+    // in-frame flag
+    W(t, 0x5204, 0x80);
+    frame(0, 120);
+    ppu.scanline = 120;  // reading during line 120 (dotClock still close to the last detection)
+    ppu.dotClock -= 341 * 22;
+    eq(m.readLow(0x5204) & 0x40, 0x40, 'in-frame during rendering');
+    ppu.mask = 0; eq(m.readLow(0x5204) & 0x40, 0, 'rendering off clears in-frame');
+    // NMI vector read: in-frame, counter and pending cleared
+    ppu.mask = 0x18;
+    frame(0, 60); ppu.dotClock -= 341 * 22; ppu.scanline = 60;
+    eq(m.irqPending, true, 'pending at line 60 ($5203 = 50)');
+    m.cpuRead(0xFFFA);
+    eq(m.irqPending, false, 'NMI vector read clears pending'); eq(m.inFrame, false, 'NMI vector read clears in-frame');
+    eq(cpu.irqLine & 4, 0, 'NMI vector read drops /IRQ');
+    // rendering pause inside the frame restarts the count
+    W(t, 0x5203, 30); m.readLow(0x5204); fired = -1;
+    for (let l = 0; l < 20; l++) { ppu.dotClock += 341; m.ppuScanline(l); }
+    ppu.dotClock += 341 * 5;                  // 5 lines without detection
+    for (let l = 25; l < 70; l++) { ppu.dotClock += 341; m.ppuScanline(l); if ((cpu.irqLine & 4) && fired < 0) fired = l; }
+    eq(fired, 25 + 30, 'count restarts after a gap');
+}
+
+// Whole core: the CPU sees the IRQ at dot 4 of the target line
+function testIrqSystem() {
+    const { nes } = boot();
+    const cpu = nes.cpu, ppu = nes.ppu;
+    for (const target of [1, 10, 100, 200, 239]) {
+        wr(nes, 0x5203, target); wr(nes, 0x5204, 0x80);
+        wr(nes, 0x2000, 0x00); wr(nes, 0x2001, 0x0A);
+        nes.cpuRead(0x5204);
+        let seen = null;
+        const limit = cpu.cycles + 40000;
+        while (cpu.cycles < limit) {
+            cpu.step();
+            if (cpu.irqLine & 4) { seen = [ppu.scanline, ppu.cycle]; break; }
+        }
+        ok(seen !== null, `IRQ seen for line ${target}`);
+        if (seen) {
+            eq(seen[0], target, `IRQ line for $5203=${target}`);
+            ok(seen[1] >= 5 && seen[1] <= 5 + 12, `IRQ dot for $5203=${target} (got ${seen[1]})`);
+        }
+        const st = nes.cpuRead(0x5204);
+        eq(st & 0xC0, 0xC0, `$5204 at IRQ (line ${target}): pending + in-frame`);
+        eq(cpu.irqLine & 4, 0, 'acknowledged');
+        nes.stepFrame();
+        eq(nes.cpuRead(0x5204) & 0x40, 0, 'not in frame in vblank');
+    }
+    wr(nes, 0x5204, 0); wr(nes, 0x2001, 0);
+    // savestate mid-frame: the IRQ comes at the same point after loading
+    wr(nes, 0x5203, 150); wr(nes, 0x5204, 0x80); wr(nes, 0x2001, 0x0A);
+    nes.stepFrame();
+    while (ppu.scanline < 60) cpu.step();
+    const saved = JSON.parse(JSON.stringify(nes.saveState()));
+    const runToIrq = n => { const lim = n.cpu.cycles + 40000; while (n.cpu.cycles < lim) { n.cpu.step(); if (n.cpu.irqLine & 4) return n.cpu.cycles; } return -1; };
+    const a = runToIrq(nes);
+    const rom = buildRom(64, 256);
+    const n2 = newNES(CODE);
+    n2.loadROM(rom.buf, { name: 'mmc5-selftest.nes' });
+    n2.loadState(saved);
+    const b = runToIrq(n2);
+    ok(a > 0, 'IRQ after save point'); eq(b, a, 'IRQ cycle identical after savestate load');
+    eq(n2.mapper.irqCompare, 150, 'state $5203');
+}
+
 // ============================ savestates ===================================
 function testSavestate() {
     const t = make();
@@ -427,7 +570,7 @@ function testSavestate() {
     ok(!make().m.loadState(foreign), 'foreign state rejected');
 }
 
-for (const f of [testPrg, testChr, testNametables, testRender, testSavestate]) {
+for (const f of [testPrg, testChr, testNametables, testRender, testSplit, testIrqUnit, testIrqSystem, testSavestate]) {
     const before = failures;
     try { f(); } catch (e) { failures++; console.log(`EXCEPTION in ${f.name}: ${e.stack}`); }
     console.log(`${failures === before ? 'ok  ' : 'FAIL'} ${f.name}`);

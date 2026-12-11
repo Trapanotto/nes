@@ -1068,6 +1068,19 @@ class Mapper25 extends MapperVRC4x {
 //  Extended attributes: per tile, ExRAM bits 0-5 select a 4K CHR bank (with
 //  $5130 as bits 6-7) and bits 6-7 the palette.
 //  $5205/$5206 8x8 multiplier.
+//  Scanline IRQ: the PPU reports dot 4 of every rendered line 0-239
+//  (ppuScanline).  First line of a frame: in-frame set, counter = 0, pending
+//  cleared; later lines: counter + 1, pending set when it equals $5203 (0
+//  never matches).  /IRQ = pending AND enable ($5204 bit 7).  $5204 read:
+//  bit 7 pending (cleared by the read), bit 6 in-frame.  In-frame clears at
+//  the post-render line / with rendering off; reading the NMI vector
+//  ($FFFA/$FFFB) clears in-frame, the counter and the pending flag.
+//  Vertical split ($5200 bit 7 enable, bit 6 right side, bits 0-4 tile
+//  threshold; $5201 scroll; $5202 4K CHR bank): counted in tile fetches
+//  (0-33 per line, two prefetched tiles first); in the split region the
+//  nametable/attribute come from ExRAM at row (scroll + line, wrapping at
+//  240) and the pattern from the $5202 bank with fine Y from that row.
+//  Disabled in ExRAM modes 2/3.
 // The PPU routes its fetches through ntFetch/atFetch/bgRead/sprRead (see
 // PPU.setExtHook) and $2007 nametable accesses through ntRead/ntWrite.
 // Simplifications: the 10-bit CHR registers keep the written byte plus the
@@ -1075,6 +1088,7 @@ class Mapper25 extends MapperVRC4x {
 // write does not reproduce the hardware's bit shuffling); ExRAM writes in
 // modes 0/1 are accepted at any time; no MMC5A extras ($5207-$520A, $5800).
 // ----------------------------------------------------------------------------
+const MMC5_LINE_GAP = 400;       // PPU dots: more than this between two detected lines = new frame
 class Mapper5 extends Mapper {
     constructor(nes) {
         super(nes);
@@ -1106,6 +1120,43 @@ class Mapper5 extends Mapper {
         this.chrHi = 0; this.lastB = false;
         this.mulA = 0xFF; this.mulB = 0xFF;
         this.tileMode = 0; this.tileOff = 0; this.tilePal = 0; this.tileFy = 0;
+        this.splitCtl = 0; this.splitScroll = 0; this.splitBank = 0;
+        this.irqCompare = 0; this.irqEnabled = false; this.irqPending = false;
+        this.inFrame = false; this.irqCounter = 0; this.lastDetect = -1e9;
+        this.lineIrq = false;
+    }
+
+    // ---- scanline IRQ ----
+    updateIrq() {
+        this.lineIrq = this.irqEnabled;
+        const nes = this.nes;
+        if (nes && nes.cpu) nes.cpu.setIRQ(IRQ_MAPPER, this.irqPending && this.irqEnabled);
+    }
+
+    // PPU hook: scanline detected (dot 4 of a rendered line 0-239).  A line
+    // detected more than ~1 line after the previous one (vblank, rendering
+    // off) starts a new frame: in-frame set, counter 0, IRQ acknowledged.
+    ppuScanline(sl) {
+        const now = this.nes.ppu.dotClock;
+        if (!this.inFrame || now - this.lastDetect > MMC5_LINE_GAP) {
+            this.inFrame = true;
+            this.irqCounter = 0;
+            this.irqPending = false;
+        } else {
+            this.irqCounter = (this.irqCounter + 1) & 0xFF;
+            if (this.irqCounter === this.irqCompare) this.irqPending = true;
+        }
+        this.lastDetect = now;
+        this.updateIrq();
+    }
+
+    // In-frame flag as seen now: cleared once the PPU stops rendering
+    // (post-render line, rendering disabled, or no line detected for a while).
+    inFrameNow() {
+        const ppu = this.nes.ppu;
+        if (this.inFrame && ((ppu.mask & 0x18) === 0 || ppu.scanline >= 240 ||
+            ppu.dotClock - this.lastDetect > MMC5_LINE_GAP)) this.inFrame = false;
+        return this.inFrame;
     }
 
     load(prgRom, chrRom, mirroring, fourScreen) {
@@ -1117,6 +1168,7 @@ class Mapper5 extends Mapper {
         this.initRegs();
         this.ramAll.fill(0, 8192);
         this.exram.fill(0);
+        this.updateIrq();
     }
 
     // ---- banking ----
@@ -1175,6 +1227,10 @@ class Mapper5 extends Mapper {
 
     cpuRead(addr) {
         if (addr >= 0x6000) {
+            if (addr >= 0xFFFA && addr <= 0xFFFB) {       // NMI vector fetch: end of frame
+                this.inFrame = false; this.irqCounter = 0; this.irqPending = false;
+                this.updateIrq();
+            }
             const s = (addr >> 13) - 3;
             return this.slotMem[s][this.slotOff[s] + (addr & 0x1FFF)];
         }
@@ -1186,6 +1242,13 @@ class Mapper5 extends Mapper {
     readLow(addr) {
         if (addr >= 0x5C00) return this.exMode >= 2 ? this.exram[addr & 0x3FF] : -1;
         switch (addr) {
+            case 0x5204: {
+                if (this.nes.syncPPU) this.nes.syncPPU();
+                const v = (this.irqPending ? 0x80 : 0) | (this.inFrameNow() ? 0x40 : 0);
+                this.irqPending = false;
+                this.updateIrq();
+                return v;
+            }
             case 0x5205: return (this.mulA * this.mulB) & 0xFF;
             case 0x5206: return (this.mulA * this.mulB) >> 8;
         }
@@ -1224,6 +1287,11 @@ class Mapper5 extends Mapper {
             case 0x5106: this.fillTile = val; break;
             case 0x5107: this.fillAttr = val & 3; break;
             case 0x5130: this.chrHi = val & 3; break;
+            case 0x5200: this.splitCtl = val; break;
+            case 0x5201: this.splitScroll = val; break;
+            case 0x5202: this.splitBank = val; break;
+            case 0x5203: this.irqCompare = val; break;
+            case 0x5204: this.irqEnabled = (val & 0x80) !== 0; this.updateIrq(); break;
             case 0x5205: this.mulA = val; break;
             case 0x5206: this.mulB = val; break;
         }
@@ -1248,6 +1316,19 @@ class Mapper5 extends Mapper {
 
     // Background nametable fetch (rendering)
     ntFetch(v, slot, line) {
+        const sc = this.splitCtl;
+        if ((sc & 0x80) && this.exMode <= 1 && ((sc & 0x40) ? slot >= (sc & 0x1F) : slot < (sc & 0x1F))) {
+            const s = this.splitScroll;
+            let y = s + line;
+            if (s < 240) { if (y >= 240) y -= 240; } else if (y >= 256) y -= 256;
+            const col = slot & 31;
+            this.tileMode = 2;
+            this.tileFy = y & 7;
+            this.tileOff = ((this.splitBank << 2) % this.chrBanks1) << 10;
+            const at = this.exram[0x3C0 | ((y >> 5) << 3) | (col >> 2)];
+            this.tilePal = (at >> (((y >> 2) & 4) | (col & 2))) & 3;
+            return this.exram[((y >> 3) << 5) | col];
+        }
         if (this.exMode === 1) {
             const e = this.exram[v & 0x3FF];
             this.tileMode = 1;
@@ -1282,8 +1363,6 @@ class Mapper5 extends Mapper {
         return this.chrData[this.mapA[addr >> 10] + (addr & 0x3FF)];
     }
 
-    ppuScanline(sl) {}
-
     // ---- savestate ----
     saveRegs() {
         return {
@@ -1292,6 +1371,9 @@ class Mapper5 extends Mapper {
             prgReg: Array.from(this.prgReg), chrRegs: Array.from(this.chrRegs), chrHi: this.chrHi, lastB: this.lastB,
             mulA: this.mulA, mulB: this.mulB,
             tileMode: this.tileMode, tileOff: this.tileOff, tilePal: this.tilePal, tileFy: this.tileFy,
+            splitCtl: this.splitCtl, splitScroll: this.splitScroll, splitBank: this.splitBank,
+            irqCompare: this.irqCompare, irqEnabled: this.irqEnabled, irqPending: this.irqPending,
+            inFrame: this.inFrame, irqCounter: this.irqCounter, lastDetect: this.lastDetect,
             exram: Array.from(this.exram), ramHi: Array.from(this.ramAll.subarray(8192))
         };
     }
@@ -1308,6 +1390,11 @@ class Mapper5 extends Mapper {
         this.tileMode = (r.tileMode | 0) % 3; this.tilePal = r.tilePal & 3; this.tileFy = r.tileFy & 7;
         const off = r.tileOff | 0;
         this.tileOff = (off >= 0 && off + 4096 <= this.chrData.length) ? off & ~0x3FF : 0;
+        this.splitCtl = r.splitCtl & 0xFF; this.splitScroll = r.splitScroll & 0xFF; this.splitBank = r.splitBank & 0xFF;
+        this.irqCompare = r.irqCompare & 0xFF; this.irqEnabled = !!r.irqEnabled; this.irqPending = !!r.irqPending;
+        this.inFrame = !!r.inFrame; this.irqCounter = r.irqCounter & 0xFF;
+        this.lastDetect = typeof r.lastDetect === 'number' && isFinite(r.lastDetect) ? r.lastDetect : -1e9;
+        this.lineIrq = this.irqEnabled;      // the CPU saves its own IRQ line state
         this.exram.fill(0);
         if (Array.isArray(r.exram) && r.exram.length === 1024) this.exram.set(r.exram);
         this.ramAll.fill(0, 8192);

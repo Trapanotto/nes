@@ -245,7 +245,8 @@ function runScreen(nes, entry, limit) {
 
 function runVisual(nes, entry, limit) {
     const mask = buttonMask(entry.buttons);
-    for (let f = 1; f <= limit; f++) { nes.controller1.setButtons(mask); nes.stepFrame(); }
+    const from = entry.buttonsFrom | 0;     // optional: buttons pressed only from this frame on
+    for (let f = 1; f <= limit; f++) { nes.controller1.setButtons(f >= from ? mask : 0); nes.stepFrame(); }
     const lines = screenLines(nes);
     const fb = fbHash(nes);
     // "known" maps framebuffer hashes (verified by eye once) to a verdict; anything else stays UNKNOWN
