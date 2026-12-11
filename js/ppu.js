@@ -1,0 +1,808 @@
+// ============================================================================
+// PPU - Picture Processing Unit (2C02)
+// ============================================================================
+// The PPU is advanced with run(dots). Work is dispatched per dot range:
+//  - dots 1-256 and 321-336 of rendering lines go through renderRange():
+//    background fetches happen at their real dots (nametable, attribute and
+//    the two pattern reads through mapper.ppuRead, coarse X/Y increments);
+//    each fetched tile row is decoded into bgLine, and pixels are produced
+//    from bgLine (+ fine X), the per-line sprite buffer and a palette table
+//    of final colours;
+//  - dots with side effects (vblank set/clear, copyX + sprite evaluation at
+//    257, the MMC3 scanline clock at 260, copyY on the pre-render line, the
+//    NMI delay countdown) are executed one at a time by tickSlow();
+//  - everything else (hblank idle dots, vblank lines) is skipped in one step;
+//    visible lines with rendering disabled are filled with the backdrop.
+// Register side effects take place between run() calls; NES.syncPPU() runs
+// the PPU up to the CPU access cycle before a register access.
+const NMI_DELAY_DOTS = 3;       // vblank NMI edge -> CPU sees it ~1 CPU cycle later
+
+class PPU {
+    constructor(nes) {
+        this.nes = nes;
+
+        // Memory (allocated once; reset() clears it)
+        this.vram = new Uint8Array(4096);      // nametable RAM (2 KB used, 4 KB for four-screen)
+        this.palette = new Uint8Array(32);     // Palette RAM
+        this.oam = new Uint8Array(256);        // OAM (sprite memory)
+        this.secondaryOam = new Uint8Array(32); // Secondary OAM
+
+        // Sprite data
+        this.spritePatterns = new Uint32Array(8);
+        this.spritePositions = new Uint8Array(8);
+        this.spritePriorities = new Uint8Array(8);
+        this.spriteIndexes = new Uint8Array(8);
+        // Per-line sprite pixels: 0 = none, else bits 0-1 pixel, 2-3 palette,
+        // bit 5 behind-background, bit 6 sprite 0
+        this.spriteLine = new Uint8Array(256);
+        // Per-line background pixels, 34 fetched tiles x 8: (palette << 2) | pixel,
+        // 0 for transparent. Slots 0-1 are prefetched on the previous line.
+        this.bgLine = new Uint8Array(34 * 8);
+
+        // Final colours for the 32 palette entries (mirrors, greyscale and
+        // colour emphasis resolved)
+        this.paletteColors = new Uint32Array(32);
+        // Nametable base offset (into vram) for each of the 4 logical nametables
+        this.ntBase = new Int32Array(4);
+
+        // Output
+        this.frameBuffer = new Uint32Array(256 * 240);
+
+        this.reset();
+    }
+
+    reset() {
+        this.cycle = 0;
+        this.scanline = 0;
+        this.frame = 0;
+
+        // Registers
+        this.ctrl = 0;      // $2000
+        this.mask = 0;      // $2001
+        this.status = 0;    // $2002 bits 5 (overflow) and 6 (sprite 0 hit); bit 7 is nmiOccurred
+        this.oamAddr = 0;   // $2003
+
+        // Internal registers
+        this.v = 0;         // Current VRAM address (15 bits)
+        this.t = 0;         // Temporary VRAM address (15 bits)
+        this.x = 0;         // Fine X scroll (3 bits)
+        this.w = 0;         // Write toggle (1 bit)
+        this.f = 0;         // Even/odd frame flag
+
+        this.dataBuffer = 0;   // PPUDATA read buffer
+        this.openBus = 0;      // PPU I/O data latch (returned by write-only registers)
+
+        this.vram.fill(0);
+        this.palette.fill(0);
+        this.oam.fill(0);
+        this.secondaryOam.fill(0);
+
+        // Fetch latches
+        this.ntByte = 0;
+        this.atByte = 0;
+        this.tileLo = 0;
+        this.bgLine.fill(0);
+
+        // Sprite data
+        this.spriteCount = 0;
+        this.spritePatterns.fill(0);
+        this.spritePositions.fill(0);
+        this.spritePriorities.fill(0);
+        this.spriteIndexes.fill(0);
+        this.spriteLine.fill(0);
+        this.spriteLineDirty = true;
+        this.spriteLineEmpty = true;
+
+        this.frameBuffer.fill(0);
+        this.frameReady = false;
+
+        // NMI
+        this.nmiOccurred = false;   // vblank flag ($2002 bit 7)
+        this.nmiOutput = false;     // $2000 bit 7
+        this.nmiPrevious = false;
+        this.nmiDelay = 0;
+        this.vblSuppress = false;   // $2002 read on the dot the flag would be set
+
+        // Sprite 0 hit
+        this.sprite0Hit = false;
+        this.sprite0Present = false;
+
+        this.mirrorMode = -1;
+        this.updatePaletteColors();
+    }
+
+    // ------------------------------------------------------------------
+    // Nametable mirroring
+    // ------------------------------------------------------------------
+    updateMirroring() {
+        const m = this.nes.mapper ? this.nes.mapper.mirroring : 0;
+        const nt = this.ntBase;
+        switch (m) {
+            case 0: nt[0] = 0; nt[1] = 0; nt[2] = 0x400; nt[3] = 0x400; break;      // horizontal
+            case 2: nt[0] = 0; nt[1] = 0; nt[2] = 0; nt[3] = 0; break;              // single lower
+            case 3: nt[0] = 0x400; nt[1] = 0x400; nt[2] = 0x400; nt[3] = 0x400; break; // single upper
+            case 4: nt[0] = 0; nt[1] = 0x400; nt[2] = 0x800; nt[3] = 0xC00; break;  // four-screen
+            default: nt[0] = 0; nt[1] = 0x400; nt[2] = 0; nt[3] = 0x400; break;     // vertical
+        }
+        this.mirrorMode = m;
+    }
+
+    // Maps $2000-$3EFF to an offset into vram
+    mirrorAddress(addr) {
+        if (this.nes.mapper.mirroring !== this.mirrorMode) this.updateMirroring();
+        return this.ntBase[(addr >> 10) & 3] | (addr & 0x3FF);
+    }
+
+    // ------------------------------------------------------------------
+    // Palette
+    // ------------------------------------------------------------------
+    colorFor(val) {
+        const m = this.mask;
+        return PALETTE_ABGR_EMPH[((m & 0xE0) << 1) | (val & ((m & 1) ? 0x30 : 0x3F))];
+    }
+
+    updatePaletteColors() {
+        const pc = this.paletteColors, pal = this.palette;
+        for (let i = 0; i < 32; i++) {
+            const a = (i & 0x13) === 0x10 ? i - 16 : i;
+            pc[i] = this.colorFor(pal[a]);
+        }
+    }
+
+    readPalette(addr) {
+        addr &= 0x1F;
+        if (addr >= 16 && (addr & 3) === 0) addr -= 16;
+        const val = this.palette[addr];
+        return (this.mask & 1) ? (val & 0x30) : val;
+    }
+
+    writePalette(addr, val) {
+        addr &= 0x1F;
+        if (addr >= 16 && (addr & 3) === 0) addr -= 16;
+        val &= 0x3F;
+        this.palette[addr] = val;
+        const c = this.colorFor(val);
+        this.paletteColors[addr] = c;
+        if ((addr & 3) === 0) this.paletteColors[addr | 16] = c;
+    }
+
+    // ------------------------------------------------------------------
+    // CPU-visible registers
+    // ------------------------------------------------------------------
+    readRegister(addr) {
+        switch (addr) {
+            case 0x2002: { // PPUSTATUS
+                let result = (this.status & 0x60) | (this.openBus & 0x1F);
+                if (this.nmiOccurred) result |= 0x80;
+                // Reading on the dot the flag gets set: reads 0, flag and NMI suppressed
+                if (this.scanline === 241 && this.cycle === 1) this.vblSuppress = true;
+                this.nmiOccurred = false;
+                this.nmiChange(0);
+                this.w = 0;
+                this.openBus = result;
+                return result;
+            }
+
+            case 0x2004: { // OAMDATA
+                let val;
+                if ((this.mask & 0x18) !== 0 && this.scanline < 240 && this.cycle >= 1 && this.cycle <= 64) {
+                    val = 0xFF; // secondary OAM clear in progress
+                } else {
+                    val = this.oam[this.oamAddr];
+                    if ((this.oamAddr & 3) === 2) val &= 0xE3; // unimplemented attribute bits
+                }
+                this.openBus = val;
+                return val;
+            }
+
+            case 0x2007: { // PPUDATA
+                const v = this.v & 0x3FFF;
+                let value;
+                if (v < 0x3F00) {
+                    value = this.dataBuffer;
+                    this.dataBuffer = this.ppuRead(v);
+                } else {
+                    // Palette reads are immediate; the buffer gets the nametable byte underneath
+                    value = (this.readPalette(v) & 0x3F) | (this.openBus & 0xC0);
+                    this.dataBuffer = this.ppuRead(v - 0x1000);
+                }
+                this.v = (this.v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
+                this.openBus = value;
+                return value;
+            }
+
+            default: // write-only registers
+                return this.openBus;
+        }
+    }
+
+    writeRegister(addr, val) {
+        this.openBus = val;
+        switch (addr) {
+            case 0x2000: // PPUCTRL
+                this.ctrl = val;
+                this.nmiOutput = (val & 0x80) !== 0;
+                // Enabling NMI during vblank: NMI after the next instruction
+                this.nmiChange(NMI_DELAY_DOTS + 1);
+                this.t = (this.t & 0xF3FF) | ((val & 0x03) << 10);
+                break;
+
+            case 0x2001: // PPUMASK
+                if ((this.mask ^ val) & 0xE1) {
+                    this.mask = val;
+                    this.updatePaletteColors();
+                } else {
+                    this.mask = val;
+                }
+                break;
+
+            case 0x2003: // OAMADDR
+                this.oamAddr = val;
+                break;
+
+            case 0x2004: // OAMDATA
+                this.oam[this.oamAddr] = val;
+                this.oamAddr = (this.oamAddr + 1) & 0xFF;
+                break;
+
+            case 0x2005: // PPUSCROLL
+                if (this.w === 0) {
+                    this.t = (this.t & 0xFFE0) | (val >> 3);
+                    this.x = val & 0x07;
+                    this.w = 1;
+                } else {
+                    this.t = (this.t & 0x8C1F) | ((val & 0x07) << 12) | ((val & 0xF8) << 2);
+                    this.w = 0;
+                }
+                break;
+
+            case 0x2006: // PPUADDR
+                if (this.w === 0) {
+                    this.t = (this.t & 0x80FF) | ((val & 0x3F) << 8);
+                    this.w = 1;
+                } else {
+                    this.t = (this.t & 0xFF00) | val;
+                    this.v = this.t;
+                    this.w = 0;
+                }
+                break;
+
+            case 0x2007: // PPUDATA
+                this.ppuWrite(this.v, val);
+                this.v = (this.v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
+                break;
+        }
+    }
+
+    ppuRead(addr) {
+        addr &= 0x3FFF;
+        if (addr < 0x2000) {
+            return this.nes.mapper.ppuRead(addr);
+        } else if (addr < 0x3F00) {
+            return this.vram[this.mirrorAddress(addr)];
+        } else {
+            return this.readPalette(addr);
+        }
+    }
+
+    ppuWrite(addr, val) {
+        addr &= 0x3FFF;
+        if (addr < 0x2000) {
+            this.nes.mapper.ppuWrite(addr, val);
+        } else if (addr < 0x3F00) {
+            this.vram[this.mirrorAddress(addr)] = val;
+        } else {
+            this.writePalette(addr, val);
+        }
+    }
+
+    // Track the NMI output (vblank flag AND enable). On a rising edge the CPU
+    // is signalled after `delay` dots, unless the flag is cleared before.
+    nmiChange(delay) {
+        const nmi = this.nmiOutput && this.nmiOccurred;
+        if (nmi && !this.nmiPrevious) {
+            this.nmiDelay = delay;
+        }
+        this.nmiPrevious = nmi;
+    }
+
+    // ------------------------------------------------------------------
+    // Timing
+    // ------------------------------------------------------------------
+    step() {
+        this.run(3);
+    }
+
+    tick() {
+        this.run(1);
+    }
+
+    // Advance the PPU by n dots.
+    run(n) {
+        while (n > 0) {
+            if (this.nmiDelay > 0) { this.tickSlow(); n--; continue; }
+
+            const c = this.cycle;
+            const sl = this.scanline;
+            let next; // exclusive end of an idle stretch on this line
+
+            if ((this.mask & 0x18) !== 0) {
+                if (sl < 240 || sl === 261) {
+                    if (c >= 1 && c <= 256) {
+                        if (c === 1 && sl === 261) { this.tickSlow(); n--; continue; }
+                        let e = c + n;
+                        if (e > 257) e = 257;
+                        this.renderRange(c, e);
+                        n -= e - c;
+                        this.cycle = e;
+                        continue;
+                    }
+                    if (c >= 321 && c <= 336) {
+                        let e = c + n;
+                        if (e > 337) e = 337;
+                        this.renderRange(c, e);
+                        n -= e - c;
+                        this.cycle = e;
+                        continue;
+                    }
+                    if (c === 257 || c === 260 || (sl === 261 && c >= 280 && c <= 304)) {
+                        this.tickSlow(); n--; continue;
+                    }
+                    if (c === 0) next = 1;
+                    else if (c < 260) next = 260;
+                    else if (c < 321) next = (sl === 261 && c < 280) ? 280 : 321;
+                    else next = (sl === 261 && this.f === 1) ? 340 : 341; // odd frame: skip last dot
+                } else {
+                    if (c === 257 || (sl === 241 && c === 1)) { this.tickSlow(); n--; continue; }
+                    if (c < 1 && sl === 241) next = 1;
+                    else if (c < 257) next = 257;
+                    else next = 341;
+                }
+            } else {
+                if (c === 1 && (sl === 241 || sl === 261)) { this.tickSlow(); n--; continue; }
+                if (sl < 240 && c >= 1 && c <= 256) {
+                    // Rendering disabled: backdrop colour
+                    let e = c + n;
+                    if (e > 257) e = 257;
+                    this.fillBackdrop(c, e);
+                    n -= e - c;
+                    this.cycle = e;
+                    continue;
+                }
+                next = (c < 1 && (sl === 241 || sl === 261)) ? 1 : (sl < 240 && c < 1) ? 1 : 341;
+            }
+
+            let skip = next - c;
+            if (skip > n) skip = n;
+            n -= skip;
+            this.cycle = c + skip;
+            if (this.cycle > 340 || (this.cycle === 340 && sl === 261 && this.f === 1 && (this.mask & 0x18) !== 0)) {
+                this.nextLine();
+            }
+        }
+    }
+
+    // Number of dots to run until the next dot whose effect the CPU must see
+    // without touching a PPU register (NMI edge/trigger, vblank / frame end,
+    // mapper scanline clock). May err on the early side, never late.
+    dotsToNextEvent() {
+        if (this.nmiDelay > 0) return this.nmiDelay;
+        const FRAME = 262 * 341 - 1;
+        const sl = this.scanline, c = this.cycle;
+        const pos = sl * 341 + c;
+        let d = 241 * 341 + 1 - pos;           // vblank flag set at (241, 1)
+        if (d < 0) d += FRAME;
+        if ((this.mask & 0x18) !== 0 && this.nes.mapper.scanlineClock) {
+            // next dot 260 on a rendering line (0-239, 261)
+            let line = c <= 260 ? sl : sl + 1;
+            if (line > 261) line = 0;
+            if (line >= 240 && line < 261) line = 261;
+            let t = line * 341 + 260 - pos;
+            if (t < 0) t += FRAME;
+            if (t < d) d = t;
+        }
+        return d + 1;
+    }
+
+    nextLine() {
+        this.cycle = 0;
+        this.scanline++;
+        if (this.scanline > 261) {
+            this.scanline = 0;
+            this.frame++;
+            this.f ^= 1;
+        }
+    }
+
+    // One dot, all side effects (used for the dots that have them).
+    tickSlow() {
+        if (this.nmiDelay > 0) {
+            this.nmiDelay--;
+            if (this.nmiDelay === 0 && this.nmiOutput && this.nmiOccurred) {
+                this.nes.cpu.triggerNMI();
+            }
+        }
+
+        const c = this.cycle;
+        const sl = this.scanline;
+        const preLine = sl === 261;
+        const visibleLine = sl < 240;
+        const rendering = (this.mask & 0x18) !== 0;
+
+        if (rendering) {
+            const renderLine = preLine || visibleLine;
+            if (renderLine) {
+                if ((c >= 1 && c <= 256) || (c >= 321 && c <= 336)) {
+                    this.renderRange(c, c + 1);
+                } else if (c === 257) {
+                    this.v = (this.v & 0xFBE0) | (this.t & 0x041F); // copyX
+                    this.oamAddr = 0;
+                }
+            }
+
+            // Sprite evaluation (for the next line)
+            if (c === 257) {
+                if (visibleLine) {
+                    this.evaluateSprites();
+                } else {
+                    this.spriteCount = 0;
+                    this.spriteLineDirty = true;
+                }
+            }
+
+            // MMC3 scanline counter
+            if (c === 260 && renderLine) {
+                const mapper = this.nes.mapper;
+                if (mapper.scanlineClock) mapper.scanlineClock();
+            }
+        } else if (visibleLine && c >= 1 && c <= 256) {
+            this.fillBackdrop(c, c + 1);
+        }
+
+        // VBlank
+        if (sl === 241 && c === 1) {
+            if (!this.vblSuppress) {
+                this.nmiOccurred = true;
+                this.nmiChange(NMI_DELAY_DOTS);
+            }
+            this.vblSuppress = false;
+            this.frameReady = true;
+        }
+
+        // Pre-render line
+        if (preLine) {
+            if (c === 1) {
+                this.nmiOccurred = false;
+                this.nmiChange(0);
+                this.status &= ~0x60; // Clear sprite 0 hit + sprite overflow
+                this.sprite0Hit = false;
+            }
+            if (rendering && c >= 280 && c <= 304) {
+                this.v = (this.v & 0x841F) | (this.t & 0x7BE0); // copyY
+            }
+        }
+
+        this.cycle = c + 1;
+        if (this.cycle > 340 || (this.cycle === 340 && preLine && this.f === 1 && rendering)) {
+            this.nextLine();
+        }
+    }
+
+    // Visible line, rendering disabled: output the backdrop colour (or the
+    // palette entry v points at, if v is in palette space) for dots [c0, c1).
+    fillBackdrop(c0, c1) {
+        const v = this.v & 0x3FFF;
+        const color = v >= 0x3F00 ? this.paletteColors[v & 0x1F] : this.paletteColors[0];
+        const base = this.scanline * 256 - 1;
+        this.frameBuffer.fill(color, base + c0, base + c1);
+    }
+
+    // Background fetches for dots [c0, c1) which lie within 1-256 or within
+    // 321-336 of a rendering line, plus pixel output on visible lines.
+    // Rendering must be enabled.
+    renderRange(c0, c1) {
+        const sl = this.scanline;
+        const mapper = this.nes.mapper;
+        if (c0 === 321 && sl < 240) this.fetchSprites();
+        if (mapper.mirroring !== this.mirrorMode) this.updateMirroring();
+
+        const vram = this.vram, nt = this.ntBase, bgLine = this.bgLine;
+        const bgTable = (this.ctrl & 0x10) << 8;
+        let v = this.v;
+        let ntByte = this.ntByte, atByte = this.atByte, tileLo = this.tileLo;
+
+        // Skip straight to the first dot that does something (odd dots and multiples of 8)
+        let d = c0;
+        if ((d & 1) === 0 && (d & 7) !== 0) d++;
+        for (; d < c1; d++) {
+            if ((d & 7) === 1 && d + 8 <= c1) {
+                // Whole 8-dot fetch group at once (same accesses, same order)
+                const ntOff = nt[(v >> 10) & 3];
+                ntByte = vram[ntOff | (v & 0x3FF)];
+                atByte = vram[ntOff | 0x3C0 | ((v >> 4) & 0x38) | ((v >> 2) & 0x07)];
+                if (v & 0x40) atByte >>= 4;
+                if (v & 2) atByte >>= 2;
+                atByte &= 3;
+                const addr = bgTable + (ntByte << 4) + ((v >> 12) & 7);
+                tileLo = mapper.ppuRead(addr);
+                const tileHi = mapper.ppuRead(addr + 8);
+                let p = d < 321 ? d + 15 : d - 321;
+                const a = atByte << 2;
+                for (let b = 7; b >= 0; b--, p++) {
+                    const pix = ((tileLo >> b) & 1) | (((tileHi >> b) & 1) << 1);
+                    bgLine[p] = pix !== 0 ? (a | pix) : 0;
+                }
+                if ((v & 0x001F) === 31) {
+                    v = (v & ~0x001F) ^ 0x0400;
+                } else {
+                    v++;
+                }
+                d += 7;
+                continue;
+            }
+            switch (d & 7) {
+                case 1:
+                    ntByte = vram[nt[(v >> 10) & 3] | (v & 0x3FF)];
+                    break;
+                case 3:
+                    atByte = vram[nt[(v >> 10) & 3] | 0x3C0 | ((v >> 4) & 0x38) | ((v >> 2) & 0x07)];
+                    if (v & 0x40) atByte >>= 4;
+                    if (v & 2) atByte >>= 2;
+                    atByte &= 3;
+                    break;
+                case 5:
+                    tileLo = mapper.ppuRead(bgTable + (ntByte << 4) + ((v >> 12) & 7));
+                    break;
+                case 7: {
+                    const tileHi = mapper.ppuRead(bgTable + (ntByte << 4) + ((v >> 12) & 7) + 8);
+                    // Decode the tile row into its slot (2 prefetched tiles come first)
+                    let p = d < 321 ? ((d + 15) & ~7) : (d - 321) & ~7;
+                    const a = atByte << 2;
+                    for (let b = 7; b >= 0; b--, p++) {
+                        const pix = ((tileLo >> b) & 1) | (((tileHi >> b) & 1) << 1);
+                        bgLine[p] = pix !== 0 ? (a | pix) : 0;
+                    }
+                    break;
+                }
+                case 0:
+                    // incrementX
+                    if ((v & 0x001F) === 31) {
+                        v = (v & ~0x001F) ^ 0x0400;
+                    } else {
+                        v++;
+                    }
+                    break;
+            }
+        }
+
+        if (c1 === 257) {
+            // incrementY
+            if ((v & 0x7000) !== 0x7000) {
+                v += 0x1000;
+            } else {
+                v &= ~0x7000;
+                let y = (v & 0x03E0) >> 5;
+                if (y === 29) {
+                    y = 0;
+                    v ^= 0x0800;
+                } else if (y === 31) {
+                    y = 0;
+                } else {
+                    y++;
+                }
+                v = (v & ~0x03E0) | (y << 5);
+            }
+        }
+
+        this.v = v;
+        this.ntByte = ntByte; this.atByte = atByte; this.tileLo = tileLo;
+
+        if (sl < 240 && c0 <= 256) this.drawPixels(c0 - 1, c1 - 1);
+    }
+
+    // Output pixels x0..x1-1 of the current (visible) line.
+    drawPixels(x0, x1) {
+        const mask = this.mask;
+        const fb = this.frameBuffer, pc = this.paletteColors;
+        const base = this.scanline * 256;
+        const bgLine = this.bgLine, fx = this.x;
+        const bgStart = (mask & 0x08) ? ((mask & 0x02) ? 0 : 8) : 256;
+        const spStart = (mask & 0x10) ? ((mask & 0x04) ? 0 : 8) : 256;
+
+        if (spStart < x1 && this.spriteLineDirty) this.buildSpriteLine();
+        const spLine = this.spriteLine;
+
+        if (spStart >= x1 || this.spriteLineEmpty) {
+            // Background only
+            if (bgStart <= x0) {
+                for (let x = x0; x < x1; x++) fb[base + x] = pc[bgLine[x + fx]];
+            } else {
+                const backdrop = pc[0];
+                for (let x = x0; x < x1; x++) fb[base + x] = x >= bgStart ? pc[bgLine[x + fx]] : backdrop;
+            }
+            return;
+        }
+
+        for (let x = x0; x < x1; x++) {
+            const b = x >= bgStart ? bgLine[x + fx] : 0;
+            const s = x >= spStart ? spLine[x] : 0;
+            let color;
+            if (s === 0) {
+                color = pc[b];
+            } else if (b === 0) {
+                color = pc[16 | (s & 0x0F)];
+            } else {
+                // Sprite 0 hit (never at x = 255; clipping handled via bgStart/spStart)
+                if ((s & 0x40) !== 0 && x !== 255) this.status |= 0x40;
+                color = (s & 0x20) ? pc[b] : pc[16 | (s & 0x0F)];
+            }
+            fb[base + x] = color;
+        }
+    }
+
+    buildSpriteLine() {
+        const line = this.spriteLine;
+        line.fill(0);
+        let any = 0;
+        for (let i = this.spriteCount - 1; i >= 0; i--) {
+            const pattern = this.spritePatterns[i];
+            const pos = this.spritePositions[i];
+            let attr = (((pattern >> 24) & 3) << 2) | (this.spritePriorities[i] << 5);
+            if (this.sprite0Present && this.spriteIndexes[i] === 0) attr |= 0x40;
+            for (let k = 0; k < 8; k++) {
+                const x = pos + k;
+                if (x > 255) break;
+                const o = 7 - k;
+                const p = ((pattern >> o) & 1) | (((pattern >> (o + 8)) & 1) << 1);
+                if (p !== 0) { line[x] = p | attr; any = 1; }
+            }
+        }
+        this.spriteLineEmpty = any === 0;
+        this.spriteLineDirty = false;
+    }
+
+    evaluateSprites() {
+        const h = this.ctrl & 0x20 ? 16 : 8;
+        const oam = this.oam, sec = this.secondaryOam;
+        const sl = this.scanline;
+        let count = 0;
+        let i = 0;
+        this.sprite0Present = false;
+
+        for (; i < 64 && count < 8; i++) {
+            const row = sl - oam[i * 4];
+            if (row >= 0 && row < h) {
+                if (i === 0) this.sprite0Present = true;
+                const s = count * 4, o = i * 4;
+                sec[s] = oam[o]; sec[s + 1] = oam[o + 1]; sec[s + 2] = oam[o + 2]; sec[s + 3] = oam[o + 3];
+                this.spriteIndexes[count] = i;
+                count++;
+            }
+        }
+        this.spriteCount = count;
+        this.spriteLineDirty = true;
+
+        // Sprite overflow, including the hardware's buggy diagonal OAM scan
+        if (count === 8) {
+            let m = 0;
+            for (; i < 64; i++) {
+                const row = sl - oam[i * 4 + m];
+                if (row >= 0 && row < h) {
+                    this.status |= 0x20;
+                    break;
+                }
+                m = (m + 1) & 3;
+            }
+        }
+    }
+
+    fetchSprites() {
+        const mapper = this.nes.mapper;
+        const h = this.ctrl & 0x20 ? 16 : 8;
+        const sec = this.secondaryOam;
+        for (let i = 0; i < this.spriteCount; i++) {
+            const y = sec[i * 4];
+            const tile = sec[i * 4 + 1];
+            const attr = sec[i * 4 + 2];
+            const x = sec[i * 4 + 3];
+
+            let row = this.scanline - y;
+            if (attr & 0x80) row = h - 1 - row;
+
+            let addr;
+            if (h === 8) {
+                addr = ((this.ctrl & 0x08) << 9) + (tile << 4) + row;
+            } else {
+                const table = (tile & 1) << 12;
+                let tileNum = tile & 0xFE;
+                if (row >= 8) {
+                    tileNum++;
+                    row -= 8;
+                }
+                addr = table + (tileNum << 4) + row;
+            }
+
+            let lo = mapper.ppuRead(addr & 0x1FFF);
+            let hi = mapper.ppuRead((addr + 8) & 0x1FFF);
+
+            if (attr & 0x40) {
+                lo = REVERSE_BYTE[lo];
+                hi = REVERSE_BYTE[hi];
+            }
+
+            this.spritePatterns[i] = lo | (hi << 8) | ((attr & 3) << 24);
+            this.spritePositions[i] = x;
+            this.spritePriorities[i] = (attr >> 5) & 1;
+        }
+        this.spriteLineDirty = true;
+    }
+
+    reverseByte(b) {
+        return REVERSE_BYTE[b & 0xFF];
+    }
+
+    saveState() {
+        return {
+            ctrl: this.ctrl, mask: this.mask, status: this.status, oamAddr: this.oamAddr,
+            v: this.v, t: this.t, x: this.x, w: this.w, f: this.f,
+            cycle: this.cycle, scanline: this.scanline, frame: this.frame,
+            dataBuffer: this.dataBuffer, openBus: this.openBus,
+            vram: Array.from(this.vram),
+            palette: Array.from(this.palette),
+            oam: Array.from(this.oam),
+            secondaryOam: Array.from(this.secondaryOam),
+            bgLine: Array.from(this.bgLine),
+            ntByte: this.ntByte, atByte: this.atByte, tileLo: this.tileLo,
+            spriteCount: this.spriteCount,
+            spritePatterns: Array.from(this.spritePatterns),
+            spritePositions: Array.from(this.spritePositions),
+            spritePriorities: Array.from(this.spritePriorities),
+            spriteIndexes: Array.from(this.spriteIndexes),
+            nmiOccurred: this.nmiOccurred, nmiOutput: this.nmiOutput,
+            nmiPrevious: this.nmiPrevious, nmiDelay: this.nmiDelay,
+            sprite0Hit: this.sprite0Hit, sprite0Present: this.sprite0Present
+        };
+    }
+
+    loadState(state) {
+        this.ctrl = state.ctrl; this.mask = state.mask; this.status = state.status; this.oamAddr = state.oamAddr;
+        this.v = state.v; this.t = state.t; this.x = state.x; this.w = state.w; this.f = state.f;
+        if (state.cycle !== undefined) {
+            this.cycle = state.cycle; this.scanline = state.scanline; this.frame = state.frame;
+        }
+        this.dataBuffer = state.dataBuffer;
+        this.openBus = state.openBus || 0;
+        this.vram.fill(0);
+        this.vram.set(state.vram);
+        this.palette.set(state.palette);
+        this.oam.set(state.oam);
+        this.secondaryOam.set(state.secondaryOam);
+        if (state.bgLine) this.bgLine.set(state.bgLine);
+        this.ntByte = state.ntByte; this.atByte = state.atByte; this.tileLo = state.tileLo || 0;
+        if (state.spritePatterns) {
+            this.spriteCount = state.spriteCount;
+            this.spritePatterns.set(state.spritePatterns);
+            this.spritePositions.set(state.spritePositions);
+            this.spritePriorities.set(state.spritePriorities);
+            this.spriteIndexes.set(state.spriteIndexes);
+        }
+        this.nmiOccurred = state.nmiOccurred; this.nmiOutput = state.nmiOutput;
+        this.nmiPrevious = state.nmiPrevious; this.nmiDelay = state.nmiDelay;
+        this.sprite0Hit = state.sprite0Hit; this.sprite0Present = state.sprite0Present;
+        this.vblSuppress = false;
+        this.frameReady = false;
+        this.spriteLineDirty = true;
+        this.mirrorMode = -1;
+        this.updatePaletteColors();
+    }
+}
+
+// Bit-reversal lookup for horizontally flipped sprites
+const REVERSE_BYTE = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+    let b = i;
+    b = ((b & 0xF0) >> 4) | ((b & 0x0F) << 4);
+    b = ((b & 0xCC) >> 2) | ((b & 0x33) << 2);
+    b = ((b & 0xAA) >> 1) | ((b & 0x55) << 1);
+    REVERSE_BYTE[i] = b;
+}

@@ -1,0 +1,57 @@
+{
+  "DuckTales (Europe).nes": {
+    "checkpoints": {
+      "60": "a11809980b17b82a",
+      "180": "6054dec58b6dda4c",
+      "300": "ec35798560457093",
+      "450": "e1ccf0d23c733cb7",
+      "600": "75a9b1e1eb34dd3c"
+    },
+    "ram": "cd09b23c2a9b993c",
+    "audio": "2af6a39b5c6d47a0"
+  },
+  "Legend of Zelda, The (U) (PRG0) [!].nes": {
+    "checkpoints": {
+      "60": "ab2584a12a852387",
+      "180": "d49ffb54060e17d7",
+      "300": "73567d8dccd2310d",
+      "450": "0d5b6230239ef52b",
+      "600": "2dbdd995c68f46ce"
+    },
+    "ram": "81417190ee2ecb77",
+    "audio": "21008cb87f801d90"
+  },
+  "Super Mario Bros. (World).nes": {
+    "checkpoints": {
+      "60": "f4ee85e306232aeb",
+      "180": "ebcfd94b7c1d177a",
+      "300": "8d00df01280fe4c2",
+      "450": "36aa764b39097247",
+      "600": "36aa764b39097247"
+    },
+    "ram": "761efe25b4b52f2d",
+    "audio": "d965614fab3078a3"
+  },
+  "Super Mario Bros. 3 (U) (PRG0) [!].nes": {
+    "checkpoints": {
+      "60": "f22d07e750f4994a",
+      "180": "7b6857cf6d5b38b5",
+      "300": "1d1aa3e2681a85dc",
+      "450": "22fd7269290c95a3",
+      "600": "3e0b18b8bec28890"
+    },
+    "ram": "c7166d0232d92da5",
+    "audio": "aeccdc5a8e85a63d"
+  },
+  "Zelda II - The Adventure of Link (U) [!].nes": {
+    "checkpoints": {
+      "60": "90bd1ad7875d2d64",
+      "180": "36c903dd08cd8178",
+      "300": "ddd9a534cb304890",
+      "450": "22d16326923d6ef8",
+      "600": "d3621e5466541cd7"
+    },
+    "ram": "4c99fc5c8adad5b9",
+    "audio": "6a7bb184ad391aad"
+  }
+}

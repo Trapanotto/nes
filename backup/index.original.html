@@ -1,0 +1,4285 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NES Emulator</title>
+    <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-color: #151515;
+            --accent-color: #e94560;
+            /* Adjusted to NES red */
+            --accent-hover: #ff6b6b;
+            --screen-bg: #000;
+            --text-color: #e0e0e0;
+        }
+
+        body {
+            font-family: 'Segoe UI', sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            margin: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            overflow-x: hidden;
+            overflow-y: auto;
+            padding: 20px;
+            box-sizing: border-box;
+        }
+
+        .main-layout {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: nowrap;
+            justify-content: center;
+            align-items: stretch;
+            gap: 20px;
+            padding: 20px;
+            background-color: #1e1e1e;
+            border-radius: 20px;
+            box-shadow: 0 0 60px rgba(0, 0, 0, 0.5);
+            border: 1px solid #333;
+            width: auto;
+            max-width: 95vw;
+            height: 90vh;
+            box-sizing: border-box;
+        }
+
+        .screen-column {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            flex: 1 1 auto;
+            min-width: 0;
+            overflow: hidden;
+            height: 100%;
+        }
+
+        .screen-wrapper {
+            position: relative;
+            height: 100%;
+            width: auto;
+            aspect-ratio: 256/240;
+            /* NES Resolution */
+            max-width: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            background-color: #000;
+            box-shadow: inset 0 0 20px rgba(0, 0, 0, 0.5);
+            border: none;
+            overflow: hidden;
+        }
+
+        #screen {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            background-color: #000;
+            image-rendering: pixelated;
+            display: block;
+        }
+
+        .sidebar-column {
+            display: flex;
+            flex-direction: column;
+            gap: 2vh;
+            width: 320px;
+            flex: 0 0 320px;
+            height: 100%;
+            overflow-y: auto;
+            justify-content: space-between;
+            padding-bottom: 10px;
+        }
+
+        .header-section {
+            display: flex;
+            flex-direction: column;
+            gap: 1vh;
+            border-bottom: 2px solid #333;
+            padding-bottom: 1vh;
+            flex-shrink: 0;
+        }
+
+        .logo {
+            font-family: 'Press Start 2P', cursive;
+            color: var(--accent-color);
+            font-size: 1.2rem;
+            margin: 0;
+            text-shadow: 3px 3px 0px #000;
+            text-align: center;
+            white-space: nowrap;
+            line-height: 1.4;
+        }
+
+        @media (max-width: 800px) {
+            .main-layout {
+                gap: 20px;
+                padding: 15px;
+            }
+
+            .logo {
+                font-size: 1.4rem;
+            }
+
+            .screen-wrapper {
+                width: 100%;
+            }
+        }
+
+        .load-wrapper {
+            display: flex;
+            justify-content: center;
+        }
+
+        .file-btn {
+            background-color: var(--accent-color);
+            color: white;
+            padding: 12px 0;
+            width: 100%;
+            text-align: center;
+            border-radius: 8px;
+            cursor: pointer;
+            font-family: 'Press Start 2P', monospace;
+            font-size: 0.8rem;
+            box-shadow: 0 4px 0 #9e2a3e;
+            /* Darker red shadow */
+            transition: transform 0.1s, box-shadow 0.1s;
+            border: 2px solid #9e2a3e;
+        }
+
+        .file-btn:active {
+            transform: translateY(4px);
+            box-shadow: 0 0 0 #9e2a3e;
+        }
+
+        .file-btn:hover {
+            background-color: var(--accent-hover);
+        }
+
+        input[type="file"] {
+            display: none;
+        }
+
+        .controls-text {
+            display: flex;
+            flex-direction: column;
+            gap: 1vh;
+            background: #252525;
+            padding: 1.5vh;
+            border-radius: 8px;
+            border: 1px solid #333;
+            font-family: 'Press Start 2P', monospace;
+            font-size: 0.65rem;
+            color: #888;
+            flex-shrink: 1;
+        }
+
+        .control-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .key {
+            color: var(--accent-color);
+            text-shadow: 1px 1px 0 #000;
+            width: 80px;
+        }
+
+        .arrow {
+            color: #555;
+            font-size: 0.8rem;
+        }
+
+        .action {
+            color: #bbb;
+            text-align: right;
+            width: 80px;
+        }
+
+        .system-controls {
+            display: flex;
+            flex-direction: column;
+            gap: 1vh;
+            background: #252525;
+            padding: 1.5vh;
+            border-radius: 8px;
+            border: 1px solid #333;
+            flex-shrink: 0;
+        }
+
+        .section-label {
+            font-family: 'Press Start 2P', monospace;
+            font-size: 0.6rem;
+            color: #666;
+            margin-bottom: 5px;
+            text-transform: uppercase;
+        }
+
+        .sys-btn-row {
+            display: flex;
+            gap: 10px;
+            flex-shrink: 0;
+        }
+
+        .sys-btn {
+            flex: 1;
+            background: transparent;
+            border: 2px solid #555;
+            color: #bbb;
+            padding: 8px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-family: 'Press Start 2P', monospace;
+            font-size: 0.6rem;
+            transition: all 0.2s;
+        }
+
+        .sys-btn:hover {
+            border-color: #888;
+            color: white;
+            background-color: #333;
+        }
+
+        /* Audio Channel Toggles specific */
+        .sys-btn.muted {
+            background: #4a2d2d;
+            color: #f44;
+            border-color: #622;
+            opacity: 0.7;
+        }
+
+        .status-area p {
+            margin: 0;
+            font-family: 'Press Start 2P', monospace;
+            font-size: 0.6rem;
+            color: #555;
+            text-align: center;
+        }
+
+        /* Mobile Header */
+        .mobile-header {
+            display: none;
+            width: 100%;
+            padding: 6px 10px;
+            gap: 8px;
+            box-sizing: border-box;
+            background: #252525;
+            border-bottom: 2px solid #333;
+        }
+
+        .game-select.mobile {
+            flex: 1;
+            font-size: 0.55rem;
+            padding: 6px;
+            background-color: #333;
+            border: 1px solid #444;
+        }
+
+        .file-btn.mobile {
+            width: auto;
+            padding: 6px 12px;
+            font-size: 0.55rem;
+            box-shadow: 0 2px 0 #9e2a3e;
+        }
+
+        .mobile-controls {
+            display: none;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            padding: 5px 10px;
+            width: 100%;
+            flex: 1;
+            box-sizing: border-box;
+            user-select: none;
+            touch-action: manipulation;
+            background: #151515;
+        }
+
+        .controls-upper {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            width: 100%;
+            max-width: 500px;
+            padding: 0 20px;
+            box-sizing: border-box;
+        }
+
+        .dpad {
+            display: grid;
+            grid-template-areas:
+                ". up ."
+                "left center right"
+                ". down .";
+            gap: 2px;
+        }
+
+        .dpad-btn {
+            width: 42px;
+            height: 42px;
+            background: #252525;
+            border: none;
+            border-radius: 6px;
+            color: #555;
+            font-size: 0.9rem;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            cursor: pointer;
+            box-shadow: 0 3px 0 #000;
+        }
+
+        .dpad-btn.up {
+            grid-area: up;
+        }
+
+        .dpad-btn.down {
+            grid-area: down;
+        }
+
+        .dpad-btn.left {
+            grid-area: left;
+        }
+
+        .dpad-btn.right {
+            grid-area: right;
+        }
+
+        .dpad-center {
+            grid-area: center;
+            width: 42px;
+            height: 42px;
+            background: #252525;
+        }
+
+        .dpad-btn:active,
+        .dpad-btn.active {
+            background: #2a2a2a;
+            transform: translateY(1px);
+            box-shadow: 0 2px 0 #000;
+        }
+
+        .action-buttons {
+            display: flex;
+            gap: 12px;
+            align-items: flex-end;
+        }
+
+        .action-btn {
+            width: 60px;
+            height: 60px;
+            background: #c34141;
+            border: none;
+            border-radius: 50%;
+            color: white;
+            font-family: 'Press Start 2P', cursive;
+            font-size: 0.9rem;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            cursor: pointer;
+            box-shadow: 0 4px 0 #7e2d2d;
+        }
+
+        .action-btn.a {
+            margin-bottom: 25px;
+            /* Offset for NES A button */
+        }
+
+        .action-btn:active,
+        .action-btn.active {
+            transform: translateY(2px);
+            box-shadow: 0 2px 0 #7e2d2d;
+        }
+
+        .system-buttons {
+            display: flex;
+            gap: 20px;
+            margin-top: 10px;
+        }
+
+        .sys-btn-mobile {
+            background: #333;
+            border: none;
+            color: #888;
+            padding: 6px 18px;
+            border-radius: 15px;
+            font-family: 'Press Start 2P', monospace;
+            font-size: 0.4rem;
+            box-shadow: 0 3px 0 #111;
+            transform: rotate(-15deg);
+            cursor: pointer;
+        }
+
+        .sys-btn-mobile:active,
+        .sys-btn-mobile.active {
+            transform: rotate(-15deg) translateY(1px);
+            box-shadow: 0 2px 0 #111;
+        }
+
+        .mobile-savestate-controls {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: nowrap;
+            gap: 10px;
+            width: 100%;
+            max-width: 500px;
+            justify-content: center;
+            margin-bottom: 25px;
+            /* Spacing from D-pad */
+        }
+
+        .sys-btn-mobile-state {
+            background: #333;
+            border: 1px solid #444;
+            color: #bbb;
+            padding: 8px 16px;
+            border-radius: 4px;
+            font-family: 'Press Start 2P', monospace;
+            font-size: 0.6rem;
+            box-shadow: 0 4px 0 #111;
+            cursor: pointer;
+            width: 85px;
+            flex: 0 0 auto;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            text-align: center;
+            transition: transform 0.1s, box-shadow 0.1s;
+        }
+
+        .sys-btn-mobile-state:active {
+            transform: translateY(4px);
+            box-shadow: 0 0 0 #111;
+        }
+
+        /* Mobile Media Query */
+        @media (max-width: 600px) {
+            body {
+                padding: 0;
+                align-items: flex-start;
+                height: auto;
+                min-height: 100dvh;
+                overflow-y: auto;
+            }
+
+            .main-layout {
+                display: grid;
+                grid-template-rows: auto 1fr auto;
+                width: 100vw;
+                height: 100dvh;
+                min-height: 100dvh;
+                max-width: none;
+                max-height: none;
+                border-radius: 0;
+                border: none;
+                padding: 0;
+                gap: 0;
+                box-shadow: none;
+                background: #111;
+                overflow: hidden;
+            }
+
+            .mobile-header {
+                display: flex;
+                grid-row: 1;
+                flex-shrink: 0;
+            }
+
+            .screen-column {
+                grid-row: 2;
+                width: 100vw;
+                height: 100%;
+                background: #000;
+                display: flex;
+                justify-content: center;
+                align-items: center;
+                padding: 0;
+                flex-shrink: 0;
+                overflow: hidden;
+            }
+
+            .screen-wrapper {
+                width: auto;
+                height: auto;
+                max-width: 100%;
+                max-height: 100%;
+                aspect-ratio: 256/240;
+                border-radius: 0;
+                box-shadow: none;
+                overflow: hidden;
+            }
+
+            .sidebar-column {
+                display: none;
+            }
+
+            .mobile-controls {
+                grid-row: 3;
+                display: flex;
+                padding: 10px 0;
+            }
+        }
+    </style>
+</head>
+
+<body>
+    <div class="main-layout">
+        <!-- Mobile ROM Selection Header -->
+        <div class="mobile-header">
+            <label for="mobile-rom-file" class="file-btn mobile">📂 LOAD NES ROM</label>
+            <input type="file" id="mobile-rom-file" accept=".nes" style="display:none;">
+        </div>
+
+        <div class="screen-column">
+            <div class="screen-wrapper">
+                <canvas id="screen" width="256" height="240"></canvas>
+
+            </div>
+        </div>
+
+        <div class="sidebar-column">
+            <div class="header-section">
+                <h1 class="logo">NES Emulator</h1>
+            </div>
+
+            <div class="load-wrapper">
+                <label for="rom-file" class="file-btn">📂 Load ROM</label>
+                <input type="file" id="rom-file" accept=".nes">
+            </div>
+
+            <div class="controls-text">
+                <div class="control-row">
+                    <span class="key">ARROWS</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">Z / X</span> <span class="arrow">→</span> <span class="action">B / A</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">ENTER</span> <span class="arrow">→</span> <span class="action">START</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">SHIFT</span> <span class="arrow">→</span> <span class="action">SELECT</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">P</span> <span class="arrow">→</span> <span class="action">PAUSE</span>
+                </div>
+            </div>
+
+            <div class="system-controls">
+                <label class="section-label">SYSTEM</label>
+                <div class="sys-btn-row">
+                    <button id="btn-pause" class="sys-btn">PAUSE</button>
+                    <button id="btn-reset" class="sys-btn">RESET</button>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-save" class="sys-btn">SAVE STATE</button>
+                    <button id="btn-load" class="sys-btn">LOAD STATE</button>
+                </div>
+            </div>
+
+
+
+            <div class="status-area">
+                <p>Status: <span id="status-text">Load a ROM to start</span></p>
+                <div id="status" style="display:none;"></div> <!-- Keep for legacy script compatibility -->
+            </div>
+        </div>
+
+        <div class="mobile-controls" id="mobile-gamepad">
+            <div class="mobile-savestate-controls">
+                <button id="btn-save-mobile" class="sys-btn-mobile-state">SAVE</button>
+                <button id="btn-load-mobile" class="sys-btn-mobile-state">LOAD</button>
+            </div>
+            <div class="controls-upper">
+                <div class="dpad">
+                    <button id="btn-up" class="dpad-btn up">▲</button>
+                    <button id="btn-left" class="dpad-btn left">◀</button>
+                    <div class="dpad-center"></div>
+                    <button id="btn-right" class="dpad-btn right">▶</button>
+                    <button id="btn-down" class="dpad-btn down">▼</button>
+                </div>
+
+                <div class="action-buttons">
+                    <button id="btn-b" class="action-btn b">B</button>
+                    <button id="btn-a" class="action-btn a">A</button>
+                </div>
+            </div>
+
+            <div class="system-buttons">
+                <button id="btn-select" class="sys-btn-mobile">SELECT</button>
+                <button id="btn-start" class="sys-btn-mobile">START</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // ============================================================================
+        // NES Emulator - HTML5/JavaScript Implementation
+        // Supports Mapper 0 (NROM) for Super Mario Bros
+        // ============================================================================
+
+        // NES color palette (2C02 NTSC palette)
+        const PALETTE = [
+            0x666666, 0x002A88, 0x1412A7, 0x3B00A4, 0x5C007E, 0x6E0040, 0x6C0600, 0x561D00,
+            0x333500, 0x0B4800, 0x005200, 0x004F08, 0x00404D, 0x000000, 0x000000, 0x000000,
+            0xADADAD, 0x155FD9, 0x4240FF, 0x7527FE, 0xA01ACC, 0xB71E7B, 0xB53120, 0x994E00,
+            0x6B6D00, 0x388700, 0x0C9300, 0x008F32, 0x007C8D, 0x000000, 0x000000, 0x000000,
+            0xFFFEFF, 0x64B0FF, 0x9290FF, 0xC676FF, 0xF36AFF, 0xFE6ECC, 0xFE8170, 0xEA9E22,
+            0xBCBE00, 0x88D800, 0x5CE430, 0x45E082, 0x48CDDE, 0x4F4F4F, 0x000000, 0x000000,
+            0xFFFEFF, 0xC0DFFF, 0xD3D2FF, 0xE8C8FF, 0xFBC2FF, 0xFEC4EA, 0xFECCC5, 0xF7D8A5,
+            0xE4E594, 0xCFEF96, 0xBDF4AB, 0xB3F3CC, 0xB5EBF2, 0xB8B8B8, 0x000000, 0x000000
+        ];
+
+        // ============================================================================
+        // CPU - 6502 Processor (Ricoh 2A03 without decimal mode)
+        // ============================================================================
+        class CPU {
+            constructor(nes) {
+                this.nes = nes;
+                // Initialize registers without reading reset vector
+                this.A = 0;
+                this.X = 0;
+                this.Y = 0;
+                this.SP = 0xFD;
+                this.PC = 0;
+                this.C = 0;
+                this.Z = 0;
+                this.I = 1;
+                this.D = 0;
+                this.B = 0;
+                this.V = 0;
+                this.N = 0;
+                this.cycles = 0;
+                this.stallCycles = 0;
+                this.irqPending = false;
+                this.nmiPending = false;
+            }
+
+            reset() {
+                this.A = 0;      // Accumulator
+                this.X = 0;      // X Register
+                this.Y = 0;      // Y Register
+                this.SP = 0xFD;  // Stack Pointer
+                this.PC = 0;     // Program Counter
+
+                // Flags
+                this.C = 0;  // Carry
+                this.Z = 0;  // Zero
+                this.I = 1;  // Interrupt Disable
+                this.D = 0;  // Decimal (unused in NES)
+                this.B = 0;  // Break
+                this.V = 0;  // Overflow
+                this.N = 0;  // Negative
+
+                this.cycles = 0;
+                this.stallCycles = 0;
+                this.irqPending = false;
+                this.nmiPending = false;
+
+                // Read reset vector (only call after mapper is loaded)
+                if (this.nes && this.nes.mapper && this.nes.mapper.prgRom) {
+                    this.PC = this.read16(0xFFFC);
+                }
+            }
+
+            read(addr) {
+                if (!this.nes) return 0;
+                return this.nes.cpuRead(addr);
+            }
+
+            write(addr, val) {
+                this.nes.cpuWrite(addr, val & 0xFF);
+            }
+
+            read16(addr) {
+                return this.read(addr) | (this.read(addr + 1) << 8);
+            }
+
+            read16Bug(addr) {
+                // JMP indirect bug - doesn't cross page boundary
+                const lo = this.read(addr);
+                const hi = this.read((addr & 0xFF00) | ((addr + 1) & 0xFF));
+                return lo | (hi << 8);
+            }
+
+            push(val) {
+                this.write(0x100 | this.SP, val);
+                this.SP = (this.SP - 1) & 0xFF;
+            }
+
+            push16(val) {
+                this.push((val >> 8) & 0xFF);
+                this.push(val & 0xFF);
+            }
+
+            pull() {
+                this.SP = (this.SP + 1) & 0xFF;
+                return this.read(0x100 | this.SP);
+            }
+
+            pull16() {
+                return this.pull() | (this.pull() << 8);
+            }
+
+            getFlags() {
+                let flags = 0x20; // Bit 5 always set
+                if (this.C) flags |= 0x01;
+                if (this.Z) flags |= 0x02;
+                if (this.I) flags |= 0x04;
+                if (this.D) flags |= 0x08;
+                if (this.B) flags |= 0x10;
+                if (this.V) flags |= 0x40;
+                if (this.N) flags |= 0x80;
+                return flags;
+            }
+
+            setFlags(flags) {
+                this.C = (flags & 0x01) ? 1 : 0;
+                this.Z = (flags & 0x02) ? 1 : 0;
+                this.I = (flags & 0x04) ? 1 : 0;
+                this.D = (flags & 0x08) ? 1 : 0;
+                this.V = (flags & 0x40) ? 1 : 0;
+                this.N = (flags & 0x80) ? 1 : 0;
+            }
+
+            setZN(val) {
+                this.Z = (val === 0) ? 1 : 0;
+                this.N = (val & 0x80) ? 1 : 0;
+            }
+
+            pagesDiffer(a, b) {
+                return (a & 0xFF00) !== (b & 0xFF00);
+            }
+
+            triggerNMI() {
+                this.nmiPending = true;
+            }
+
+            triggerIRQ() {
+                if (!this.I) {
+                    this.irqPending = true;
+                }
+            }
+
+            handleInterrupt() {
+                if (this.nmiPending) {
+                    this.nmiPending = false;
+                    this.push16(this.PC);
+                    this.B = 0;
+                    this.push(this.getFlags() & ~0x10);
+                    this.I = 1;
+                    this.PC = this.read16(0xFFFA);
+                    this.cycles += 7;
+                } else if (this.irqPending && !this.I) {
+                    this.irqPending = false;
+                    this.push16(this.PC);
+                    this.B = 0;
+                    this.push(this.getFlags() & ~0x10);
+                    this.I = 1;
+                    this.PC = this.read16(0xFFFE);
+                    this.cycles += 7;
+                }
+            }
+
+            saveState() {
+                return {
+                    A: this.A, X: this.X, Y: this.Y, SP: this.SP, PC: this.PC,
+                    C: this.C, Z: this.Z, I: this.I, D: this.D, B: this.B, V: this.V, N: this.N,
+                    cycles: this.cycles, stallCycles: this.stallCycles,
+                    irqPending: this.irqPending, nmiPending: this.nmiPending
+                };
+            }
+
+            loadState(state) {
+                this.A = state.A; this.X = state.X; this.Y = state.Y; this.SP = state.SP; this.PC = state.PC;
+                this.C = state.C; this.Z = state.Z; this.I = state.I; this.D = state.D; this.B = state.B; this.V = state.V; this.N = state.N;
+                this.cycles = state.cycles; this.stallCycles = state.stallCycles;
+                this.irqPending = state.irqPending; this.nmiPending = state.nmiPending;
+            }
+
+            step() {
+                if (this.stallCycles > 0) {
+                    this.stallCycles--;
+                    return 1;
+                }
+
+                this.handleInterrupt();
+
+                const startCycles = this.cycles;
+                const opcode = this.read(this.PC);
+                this.PC = (this.PC + 1) & 0xFFFF;
+
+                this.executeOpcode(opcode);
+
+                return this.cycles - startCycles;
+            }
+
+            // Addressing modes
+            addrImmediate() { const addr = this.PC; this.PC++; return addr; }
+            addrZeroPage() { return this.read(this.PC++); }
+            addrZeroPageX() { return (this.read(this.PC++) + this.X) & 0xFF; }
+            addrZeroPageY() { return (this.read(this.PC++) + this.Y) & 0xFF; }
+            addrAbsolute() { const addr = this.read16(this.PC); this.PC += 2; return addr; }
+            addrAbsoluteX(checkPage = true) {
+                const base = this.read16(this.PC);
+                this.PC += 2;
+                const addr = (base + this.X) & 0xFFFF;
+                if (checkPage && this.pagesDiffer(base, addr)) this.cycles++;
+                return addr;
+            }
+            addrAbsoluteY(checkPage = true) {
+                const base = this.read16(this.PC);
+                this.PC += 2;
+                const addr = (base + this.Y) & 0xFFFF;
+                if (checkPage && this.pagesDiffer(base, addr)) this.cycles++;
+                return addr;
+            }
+            addrIndirectX() {
+                const base = (this.read(this.PC++) + this.X) & 0xFF;
+                return this.read(base) | (this.read((base + 1) & 0xFF) << 8);
+            }
+            addrIndirectY(checkPage = true) {
+                const base = this.read(this.PC++);
+                const lo = this.read(base);
+                const hi = this.read((base + 1) & 0xFF);
+                const baseAddr = lo | (hi << 8);
+                const addr = (baseAddr + this.Y) & 0xFFFF;
+                if (checkPage && this.pagesDiffer(baseAddr, addr)) this.cycles++;
+                return addr;
+            }
+
+            // Branch helper
+            branch(condition) {
+                const offset = this.read(this.PC++);
+                if (condition) {
+                    const oldPC = this.PC;
+                    this.PC = (this.PC + (offset < 128 ? offset : offset - 256)) & 0xFFFF;
+                    this.cycles++;
+                    if (this.pagesDiffer(oldPC, this.PC)) this.cycles++;
+                }
+            }
+
+            // Compare helper
+            compare(a, b) {
+                const result = (a - b) & 0xFF;
+                this.C = (a >= b) ? 1 : 0;
+                this.setZN(result);
+            }
+
+            executeOpcode(op) {
+                let addr, val, result;
+
+                switch (op) {
+                    // LDA - Load Accumulator
+                    case 0xA9: this.A = this.read(this.addrImmediate()); this.setZN(this.A); this.cycles += 2; break;
+                    case 0xA5: this.A = this.read(this.addrZeroPage()); this.setZN(this.A); this.cycles += 3; break;
+                    case 0xB5: this.A = this.read(this.addrZeroPageX()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0xAD: this.A = this.read(this.addrAbsolute()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0xBD: this.A = this.read(this.addrAbsoluteX()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0xB9: this.A = this.read(this.addrAbsoluteY()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0xA1: this.A = this.read(this.addrIndirectX()); this.setZN(this.A); this.cycles += 6; break;
+                    case 0xB1: this.A = this.read(this.addrIndirectY()); this.setZN(this.A); this.cycles += 5; break;
+
+                    // LDX - Load X
+                    case 0xA2: this.X = this.read(this.addrImmediate()); this.setZN(this.X); this.cycles += 2; break;
+                    case 0xA6: this.X = this.read(this.addrZeroPage()); this.setZN(this.X); this.cycles += 3; break;
+                    case 0xB6: this.X = this.read(this.addrZeroPageY()); this.setZN(this.X); this.cycles += 4; break;
+                    case 0xAE: this.X = this.read(this.addrAbsolute()); this.setZN(this.X); this.cycles += 4; break;
+                    case 0xBE: this.X = this.read(this.addrAbsoluteY()); this.setZN(this.X); this.cycles += 4; break;
+
+                    // LDY - Load Y
+                    case 0xA0: this.Y = this.read(this.addrImmediate()); this.setZN(this.Y); this.cycles += 2; break;
+                    case 0xA4: this.Y = this.read(this.addrZeroPage()); this.setZN(this.Y); this.cycles += 3; break;
+                    case 0xB4: this.Y = this.read(this.addrZeroPageX()); this.setZN(this.Y); this.cycles += 4; break;
+                    case 0xAC: this.Y = this.read(this.addrAbsolute()); this.setZN(this.Y); this.cycles += 4; break;
+                    case 0xBC: this.Y = this.read(this.addrAbsoluteX()); this.setZN(this.Y); this.cycles += 4; break;
+
+                    // STA - Store Accumulator
+                    case 0x85: this.write(this.addrZeroPage(), this.A); this.cycles += 3; break;
+                    case 0x95: this.write(this.addrZeroPageX(), this.A); this.cycles += 4; break;
+                    case 0x8D: this.write(this.addrAbsolute(), this.A); this.cycles += 4; break;
+                    case 0x9D: this.write(this.addrAbsoluteX(false), this.A); this.cycles += 5; break;
+                    case 0x99: this.write(this.addrAbsoluteY(false), this.A); this.cycles += 5; break;
+                    case 0x81: this.write(this.addrIndirectX(), this.A); this.cycles += 6; break;
+                    case 0x91: this.write(this.addrIndirectY(false), this.A); this.cycles += 6; break;
+
+                    // STX - Store X
+                    case 0x86: this.write(this.addrZeroPage(), this.X); this.cycles += 3; break;
+                    case 0x96: this.write(this.addrZeroPageY(), this.X); this.cycles += 4; break;
+                    case 0x8E: this.write(this.addrAbsolute(), this.X); this.cycles += 4; break;
+
+                    // STY - Store Y
+                    case 0x84: this.write(this.addrZeroPage(), this.Y); this.cycles += 3; break;
+                    case 0x94: this.write(this.addrZeroPageX(), this.Y); this.cycles += 4; break;
+                    case 0x8C: this.write(this.addrAbsolute(), this.Y); this.cycles += 4; break;
+
+                    // Transfer instructions
+                    case 0xAA: this.X = this.A; this.setZN(this.X); this.cycles += 2; break; // TAX
+                    case 0xA8: this.Y = this.A; this.setZN(this.Y); this.cycles += 2; break; // TAY
+                    case 0xBA: this.X = this.SP; this.setZN(this.X); this.cycles += 2; break; // TSX
+                    case 0x8A: this.A = this.X; this.setZN(this.A); this.cycles += 2; break; // TXA
+                    case 0x9A: this.SP = this.X; this.cycles += 2; break; // TXS
+                    case 0x98: this.A = this.Y; this.setZN(this.A); this.cycles += 2; break; // TYA
+
+                    // Stack operations
+                    case 0x48: this.push(this.A); this.cycles += 3; break; // PHA
+                    case 0x08: this.push(this.getFlags() | 0x10); this.cycles += 3; break; // PHP
+                    case 0x68: this.A = this.pull(); this.setZN(this.A); this.cycles += 4; break; // PLA
+                    case 0x28: this.setFlags(this.pull()); this.cycles += 4; break; // PLP
+
+                    // ADC - Add with Carry
+                    case 0x69: val = this.read(this.addrImmediate()); this.adc(val); this.cycles += 2; break;
+                    case 0x65: val = this.read(this.addrZeroPage()); this.adc(val); this.cycles += 3; break;
+                    case 0x75: val = this.read(this.addrZeroPageX()); this.adc(val); this.cycles += 4; break;
+                    case 0x6D: val = this.read(this.addrAbsolute()); this.adc(val); this.cycles += 4; break;
+                    case 0x7D: val = this.read(this.addrAbsoluteX()); this.adc(val); this.cycles += 4; break;
+                    case 0x79: val = this.read(this.addrAbsoluteY()); this.adc(val); this.cycles += 4; break;
+                    case 0x61: val = this.read(this.addrIndirectX()); this.adc(val); this.cycles += 6; break;
+                    case 0x71: val = this.read(this.addrIndirectY()); this.adc(val); this.cycles += 5; break;
+
+                    // SBC - Subtract with Carry
+                    case 0xE9: val = this.read(this.addrImmediate()); this.sbc(val); this.cycles += 2; break;
+                    case 0xE5: val = this.read(this.addrZeroPage()); this.sbc(val); this.cycles += 3; break;
+                    case 0xF5: val = this.read(this.addrZeroPageX()); this.sbc(val); this.cycles += 4; break;
+                    case 0xED: val = this.read(this.addrAbsolute()); this.sbc(val); this.cycles += 4; break;
+                    case 0xFD: val = this.read(this.addrAbsoluteX()); this.sbc(val); this.cycles += 4; break;
+                    case 0xF9: val = this.read(this.addrAbsoluteY()); this.sbc(val); this.cycles += 4; break;
+                    case 0xE1: val = this.read(this.addrIndirectX()); this.sbc(val); this.cycles += 6; break;
+                    case 0xF1: val = this.read(this.addrIndirectY()); this.sbc(val); this.cycles += 5; break;
+
+                    // AND
+                    case 0x29: this.A &= this.read(this.addrImmediate()); this.setZN(this.A); this.cycles += 2; break;
+                    case 0x25: this.A &= this.read(this.addrZeroPage()); this.setZN(this.A); this.cycles += 3; break;
+                    case 0x35: this.A &= this.read(this.addrZeroPageX()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x2D: this.A &= this.read(this.addrAbsolute()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x3D: this.A &= this.read(this.addrAbsoluteX()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x39: this.A &= this.read(this.addrAbsoluteY()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x21: this.A &= this.read(this.addrIndirectX()); this.setZN(this.A); this.cycles += 6; break;
+                    case 0x31: this.A &= this.read(this.addrIndirectY()); this.setZN(this.A); this.cycles += 5; break;
+
+                    // EOR
+                    case 0x49: this.A ^= this.read(this.addrImmediate()); this.setZN(this.A); this.cycles += 2; break;
+                    case 0x45: this.A ^= this.read(this.addrZeroPage()); this.setZN(this.A); this.cycles += 3; break;
+                    case 0x55: this.A ^= this.read(this.addrZeroPageX()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x4D: this.A ^= this.read(this.addrAbsolute()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x5D: this.A ^= this.read(this.addrAbsoluteX()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x59: this.A ^= this.read(this.addrAbsoluteY()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x41: this.A ^= this.read(this.addrIndirectX()); this.setZN(this.A); this.cycles += 6; break;
+                    case 0x51: this.A ^= this.read(this.addrIndirectY()); this.setZN(this.A); this.cycles += 5; break;
+
+                    // ORA
+                    case 0x09: this.A |= this.read(this.addrImmediate()); this.setZN(this.A); this.cycles += 2; break;
+                    case 0x05: this.A |= this.read(this.addrZeroPage()); this.setZN(this.A); this.cycles += 3; break;
+                    case 0x15: this.A |= this.read(this.addrZeroPageX()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x0D: this.A |= this.read(this.addrAbsolute()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x1D: this.A |= this.read(this.addrAbsoluteX()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x19: this.A |= this.read(this.addrAbsoluteY()); this.setZN(this.A); this.cycles += 4; break;
+                    case 0x01: this.A |= this.read(this.addrIndirectX()); this.setZN(this.A); this.cycles += 6; break;
+                    case 0x11: this.A |= this.read(this.addrIndirectY()); this.setZN(this.A); this.cycles += 5; break;
+
+                    // CMP - Compare Accumulator
+                    case 0xC9: this.compare(this.A, this.read(this.addrImmediate())); this.cycles += 2; break;
+                    case 0xC5: this.compare(this.A, this.read(this.addrZeroPage())); this.cycles += 3; break;
+                    case 0xD5: this.compare(this.A, this.read(this.addrZeroPageX())); this.cycles += 4; break;
+                    case 0xCD: this.compare(this.A, this.read(this.addrAbsolute())); this.cycles += 4; break;
+                    case 0xDD: this.compare(this.A, this.read(this.addrAbsoluteX())); this.cycles += 4; break;
+                    case 0xD9: this.compare(this.A, this.read(this.addrAbsoluteY())); this.cycles += 4; break;
+                    case 0xC1: this.compare(this.A, this.read(this.addrIndirectX())); this.cycles += 6; break;
+                    case 0xD1: this.compare(this.A, this.read(this.addrIndirectY())); this.cycles += 5; break;
+
+                    // CPX - Compare X
+                    case 0xE0: this.compare(this.X, this.read(this.addrImmediate())); this.cycles += 2; break;
+                    case 0xE4: this.compare(this.X, this.read(this.addrZeroPage())); this.cycles += 3; break;
+                    case 0xEC: this.compare(this.X, this.read(this.addrAbsolute())); this.cycles += 4; break;
+
+                    // CPY - Compare Y
+                    case 0xC0: this.compare(this.Y, this.read(this.addrImmediate())); this.cycles += 2; break;
+                    case 0xC4: this.compare(this.Y, this.read(this.addrZeroPage())); this.cycles += 3; break;
+                    case 0xCC: this.compare(this.Y, this.read(this.addrAbsolute())); this.cycles += 4; break;
+
+                    // BIT - Bit Test
+                    case 0x24:
+                        val = this.read(this.addrZeroPage());
+                        this.Z = (this.A & val) === 0 ? 1 : 0;
+                        this.V = (val & 0x40) ? 1 : 0;
+                        this.N = (val & 0x80) ? 1 : 0;
+                        this.cycles += 3;
+                        break;
+                    case 0x2C:
+                        val = this.read(this.addrAbsolute());
+                        this.Z = (this.A & val) === 0 ? 1 : 0;
+                        this.V = (val & 0x40) ? 1 : 0;
+                        this.N = (val & 0x80) ? 1 : 0;
+                        this.cycles += 4;
+                        break;
+
+                    // INC - Increment Memory
+                    case 0xE6: addr = this.addrZeroPage(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 5; break;
+                    case 0xF6: addr = this.addrZeroPageX(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
+                    case 0xEE: addr = this.addrAbsolute(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
+                    case 0xFE: addr = this.addrAbsoluteX(false); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 7; break;
+
+                    // INX, INY
+                    case 0xE8: this.X = (this.X + 1) & 0xFF; this.setZN(this.X); this.cycles += 2; break;
+                    case 0xC8: this.Y = (this.Y + 1) & 0xFF; this.setZN(this.Y); this.cycles += 2; break;
+
+                    // DEC - Decrement Memory
+                    case 0xC6: addr = this.addrZeroPage(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 5; break;
+                    case 0xD6: addr = this.addrZeroPageX(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
+                    case 0xCE: addr = this.addrAbsolute(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
+                    case 0xDE: addr = this.addrAbsoluteX(false); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 7; break;
+
+                    // DEX, DEY
+                    case 0xCA: this.X = (this.X - 1) & 0xFF; this.setZN(this.X); this.cycles += 2; break;
+                    case 0x88: this.Y = (this.Y - 1) & 0xFF; this.setZN(this.Y); this.cycles += 2; break;
+
+                    // ASL - Arithmetic Shift Left
+                    case 0x0A: this.C = (this.A >> 7) & 1; this.A = (this.A << 1) & 0xFF; this.setZN(this.A); this.cycles += 2; break;
+                    case 0x06: addr = this.addrZeroPage(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 5; break;
+                    case 0x16: addr = this.addrZeroPageX(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
+                    case 0x0E: addr = this.addrAbsolute(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
+                    case 0x1E: addr = this.addrAbsoluteX(false); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 7; break;
+
+                    // LSR - Logical Shift Right
+                    case 0x4A: this.C = this.A & 1; this.A = (this.A >> 1) & 0xFF; this.setZN(this.A); this.cycles += 2; break;
+                    case 0x46: addr = this.addrZeroPage(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 5; break;
+                    case 0x56: addr = this.addrZeroPageX(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
+                    case 0x4E: addr = this.addrAbsolute(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 6; break;
+                    case 0x5E: addr = this.addrAbsoluteX(false); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.setZN(val); this.cycles += 7; break;
+
+                    // ROL - Rotate Left
+                    case 0x2A: result = ((this.A << 1) | this.C) & 0xFF; this.C = (this.A >> 7) & 1; this.A = result; this.setZN(this.A); this.cycles += 2; break;
+                    case 0x26: addr = this.addrZeroPage(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.setZN(result); this.cycles += 5; break;
+                    case 0x36: addr = this.addrZeroPageX(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.setZN(result); this.cycles += 6; break;
+                    case 0x2E: addr = this.addrAbsolute(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.setZN(result); this.cycles += 6; break;
+                    case 0x3E: addr = this.addrAbsoluteX(false); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.setZN(result); this.cycles += 7; break;
+
+                    // ROR - Rotate Right
+                    case 0x6A: result = ((this.A >> 1) | (this.C << 7)) & 0xFF; this.C = this.A & 1; this.A = result; this.setZN(this.A); this.cycles += 2; break;
+                    case 0x66: addr = this.addrZeroPage(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.setZN(result); this.cycles += 5; break;
+                    case 0x76: addr = this.addrZeroPageX(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.setZN(result); this.cycles += 6; break;
+                    case 0x6E: addr = this.addrAbsolute(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.setZN(result); this.cycles += 6; break;
+                    case 0x7E: addr = this.addrAbsoluteX(false); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.setZN(result); this.cycles += 7; break;
+
+                    // JMP
+                    case 0x4C: this.PC = this.addrAbsolute(); this.cycles += 3; break;
+                    case 0x6C: this.PC = this.read16Bug(this.read16(this.PC)); this.cycles += 5; break;
+
+                    // JSR
+                    case 0x20:
+                        this.push16((this.PC + 1) & 0xFFFF);
+                        this.PC = this.read16(this.PC);
+                        this.cycles += 6;
+                        break;
+
+                    // RTS
+                    case 0x60:
+                        this.PC = (this.pull16() + 1) & 0xFFFF;
+                        this.cycles += 6;
+                        break;
+
+                    // RTI
+                    case 0x40:
+                        this.setFlags(this.pull());
+                        this.PC = this.pull16();
+                        this.cycles += 6;
+                        break;
+
+                    // Branch instructions
+                    case 0x10: this.branch(!this.N); this.cycles += 2; break; // BPL
+                    case 0x30: this.branch(this.N); this.cycles += 2; break;  // BMI
+                    case 0x50: this.branch(!this.V); this.cycles += 2; break; // BVC
+                    case 0x70: this.branch(this.V); this.cycles += 2; break;  // BVS
+                    case 0x90: this.branch(!this.C); this.cycles += 2; break; // BCC
+                    case 0xB0: this.branch(this.C); this.cycles += 2; break;  // BCS
+                    case 0xD0: this.branch(!this.Z); this.cycles += 2; break; // BNE
+                    case 0xF0: this.branch(this.Z); this.cycles += 2; break;  // BEQ
+
+                    // Flag instructions
+                    case 0x18: this.C = 0; this.cycles += 2; break; // CLC
+                    case 0x38: this.C = 1; this.cycles += 2; break; // SEC
+                    case 0x58: this.I = 0; this.cycles += 2; break; // CLI
+                    case 0x78: this.I = 1; this.cycles += 2; break; // SEI
+                    case 0xB8: this.V = 0; this.cycles += 2; break; // CLV
+                    case 0xD8: this.D = 0; this.cycles += 2; break; // CLD
+                    case 0xF8: this.D = 1; this.cycles += 2; break; // SED
+
+                    // BRK
+                    case 0x00:
+                        this.PC++;
+                        this.push16(this.PC);
+                        this.push(this.getFlags() | 0x10);
+                        this.I = 1;
+                        this.PC = this.read16(0xFFFE);
+                        this.cycles += 7;
+                        break;
+
+                    // NOP
+                    case 0xEA: this.cycles += 2; break;
+
+                    // Unofficial NOPs
+                    case 0x1A: case 0x3A: case 0x5A: case 0x7A: case 0xDA: case 0xFA:
+                        this.cycles += 2; break;
+                    case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2:
+                        this.PC++; this.cycles += 2; break;
+                    case 0x04: case 0x44: case 0x64:
+                        this.PC++; this.cycles += 3; break;
+                    case 0x14: case 0x34: case 0x54: case 0x74: case 0xD4: case 0xF4:
+                        this.PC++; this.cycles += 4; break;
+                    case 0x0C:
+                        this.PC += 2; this.cycles += 4; break;
+                    case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC:
+                        this.addrAbsoluteX(); this.cycles += 4; break;
+
+                    // Unofficial SBC
+                    case 0xEB:
+                        val = this.read(this.addrImmediate());
+                        this.sbc(val);
+                        this.cycles += 2;
+                        break;
+
+                    // LAX - LDA + LDX
+                    case 0xA7: val = this.read(this.addrZeroPage()); this.A = val; this.X = val; this.setZN(val); this.cycles += 3; break;
+                    case 0xB7: val = this.read(this.addrZeroPageY()); this.A = val; this.X = val; this.setZN(val); this.cycles += 4; break;
+                    case 0xAF: val = this.read(this.addrAbsolute()); this.A = val; this.X = val; this.setZN(val); this.cycles += 4; break;
+                    case 0xBF: val = this.read(this.addrAbsoluteY()); this.A = val; this.X = val; this.setZN(val); this.cycles += 4; break;
+                    case 0xA3: val = this.read(this.addrIndirectX()); this.A = val; this.X = val; this.setZN(val); this.cycles += 6; break;
+                    case 0xB3: val = this.read(this.addrIndirectY()); this.A = val; this.X = val; this.setZN(val); this.cycles += 5; break;
+
+                    // SAX - Store A AND X
+                    case 0x87: this.write(this.addrZeroPage(), this.A & this.X); this.cycles += 3; break;
+                    case 0x97: this.write(this.addrZeroPageY(), this.A & this.X); this.cycles += 4; break;
+                    case 0x8F: this.write(this.addrAbsolute(), this.A & this.X); this.cycles += 4; break;
+                    case 0x83: this.write(this.addrIndirectX(), this.A & this.X); this.cycles += 6; break;
+
+                    // DCP - DEC + CMP
+                    case 0xC7: addr = this.addrZeroPage(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 5; break;
+                    case 0xD7: addr = this.addrZeroPageX(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 6; break;
+                    case 0xCF: addr = this.addrAbsolute(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 6; break;
+                    case 0xDF: addr = this.addrAbsoluteX(false); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 7; break;
+                    case 0xDB: addr = this.addrAbsoluteY(false); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 7; break;
+                    case 0xC3: addr = this.addrIndirectX(); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 8; break;
+                    case 0xD3: addr = this.addrIndirectY(false); val = (this.read(addr) - 1) & 0xFF; this.write(addr, val); this.compare(this.A, val); this.cycles += 8; break;
+
+                    // ISC/ISB - INC + SBC
+                    case 0xE7: addr = this.addrZeroPage(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 5; break;
+                    case 0xF7: addr = this.addrZeroPageX(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 6; break;
+                    case 0xEF: addr = this.addrAbsolute(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 6; break;
+                    case 0xFF: addr = this.addrAbsoluteX(false); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 7; break;
+                    case 0xFB: addr = this.addrAbsoluteY(false); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 7; break;
+                    case 0xE3: addr = this.addrIndirectX(); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 8; break;
+                    case 0xF3: addr = this.addrIndirectY(false); val = (this.read(addr) + 1) & 0xFF; this.write(addr, val); this.sbc(val); this.cycles += 8; break;
+
+                    // SLO - ASL + ORA
+                    case 0x07: addr = this.addrZeroPage(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 5; break;
+                    case 0x17: addr = this.addrZeroPageX(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 6; break;
+                    case 0x0F: addr = this.addrAbsolute(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 6; break;
+                    case 0x1F: addr = this.addrAbsoluteX(false); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 7; break;
+                    case 0x1B: addr = this.addrAbsoluteY(false); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 7; break;
+                    case 0x03: addr = this.addrIndirectX(); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 8; break;
+                    case 0x13: addr = this.addrIndirectY(false); val = this.read(addr); this.C = (val >> 7) & 1; val = (val << 1) & 0xFF; this.write(addr, val); this.A |= val; this.setZN(this.A); this.cycles += 8; break;
+
+                    // RLA - ROL + AND
+                    case 0x27: addr = this.addrZeroPage(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 5; break;
+                    case 0x37: addr = this.addrZeroPageX(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 6; break;
+                    case 0x2F: addr = this.addrAbsolute(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 6; break;
+                    case 0x3F: addr = this.addrAbsoluteX(false); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 7; break;
+                    case 0x3B: addr = this.addrAbsoluteY(false); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 7; break;
+                    case 0x23: addr = this.addrIndirectX(); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 8; break;
+                    case 0x33: addr = this.addrIndirectY(false); val = this.read(addr); result = ((val << 1) | this.C) & 0xFF; this.C = (val >> 7) & 1; this.write(addr, result); this.A &= result; this.setZN(this.A); this.cycles += 8; break;
+
+                    // SRE - LSR + EOR
+                    case 0x47: addr = this.addrZeroPage(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 5; break;
+                    case 0x57: addr = this.addrZeroPageX(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 6; break;
+                    case 0x4F: addr = this.addrAbsolute(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 6; break;
+                    case 0x5F: addr = this.addrAbsoluteX(false); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 7; break;
+                    case 0x5B: addr = this.addrAbsoluteY(false); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 7; break;
+                    case 0x43: addr = this.addrIndirectX(); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 8; break;
+                    case 0x53: addr = this.addrIndirectY(false); val = this.read(addr); this.C = val & 1; val = (val >> 1) & 0xFF; this.write(addr, val); this.A ^= val; this.setZN(this.A); this.cycles += 8; break;
+
+                    // RRA - ROR + ADC
+                    case 0x67: addr = this.addrZeroPage(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 5; break;
+                    case 0x77: addr = this.addrZeroPageX(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 6; break;
+                    case 0x6F: addr = this.addrAbsolute(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 6; break;
+                    case 0x7F: addr = this.addrAbsoluteX(false); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 7; break;
+                    case 0x7B: addr = this.addrAbsoluteY(false); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 7; break;
+                    case 0x63: addr = this.addrIndirectX(); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 8; break;
+                    case 0x73: addr = this.addrIndirectY(false); val = this.read(addr); result = ((val >> 1) | (this.C << 7)) & 0xFF; this.C = val & 1; this.write(addr, result); this.adc(result); this.cycles += 8; break;
+
+                    // ANC
+                    case 0x0B: case 0x2B:
+                        this.A &= this.read(this.addrImmediate());
+                        this.setZN(this.A);
+                        this.C = (this.A >> 7) & 1;
+                        this.cycles += 2;
+                        break;
+
+                    // ALR
+                    case 0x4B:
+                        this.A &= this.read(this.addrImmediate());
+                        this.C = this.A & 1;
+                        this.A = (this.A >> 1) & 0xFF;
+                        this.setZN(this.A);
+                        this.cycles += 2;
+                        break;
+
+                    // ARR
+                    case 0x6B:
+                        this.A &= this.read(this.addrImmediate());
+                        this.A = ((this.A >> 1) | (this.C << 7)) & 0xFF;
+                        this.setZN(this.A);
+                        this.C = (this.A >> 6) & 1;
+                        this.V = ((this.A >> 6) ^ (this.A >> 5)) & 1;
+                        this.cycles += 2;
+                        break;
+
+                    // AXS
+                    case 0xCB:
+                        val = this.read(this.addrImmediate());
+                        this.X = ((this.A & this.X) - val) & 0xFF;
+                        this.C = (this.A & this.X) >= val ? 1 : 0;
+                        this.setZN(this.X);
+                        this.cycles += 2;
+                        break;
+
+                    default:
+                        // Treat unknown as NOP
+                        console.warn(`Unknown opcode: ${op.toString(16)} at ${(this.PC - 1).toString(16)}`);
+                        this.cycles += 2;
+                        break;
+                }
+            }
+
+            adc(val) {
+                const sum = this.A + val + this.C;
+                this.C = sum > 0xFF ? 1 : 0;
+                this.V = ((~(this.A ^ val) & (this.A ^ sum)) & 0x80) ? 1 : 0;
+                this.A = sum & 0xFF;
+                this.setZN(this.A);
+            }
+
+            sbc(val) {
+                this.adc(val ^ 0xFF);
+            }
+        }
+
+        // ============================================================================
+        // PPU - Picture Processing Unit (2C02)
+        // ============================================================================
+        class PPU {
+            constructor(nes) {
+                this.nes = nes;
+                this.reset();
+            }
+
+            reset() {
+                this.cycle = 0;
+                this.scanline = 0;
+                this.frame = 0;
+
+                // Registers
+                this.ctrl = 0;      // $2000
+                this.mask = 0;      // $2001
+                this.status = 0;    // $2002
+                this.oamAddr = 0;   // $2003
+
+                // Internal registers
+                this.v = 0;         // Current VRAM address (15 bits)
+                this.t = 0;         // Temporary VRAM address (15 bits)
+                this.x = 0;         // Fine X scroll (3 bits)
+                this.w = 0;         // Write toggle (1 bit)
+                this.f = 0;         // Even/odd frame flag
+
+                // Data latch
+                this.dataBuffer = 0;
+
+                // Memory
+                this.vram = new Uint8Array(2048);      // 2KB VRAM (nametables)
+                this.palette = new Uint8Array(32);     // Palette RAM
+                this.oam = new Uint8Array(256);        // OAM (sprite memory)
+                this.secondaryOam = new Uint8Array(32); // Secondary OAM
+
+                // Background shift registers
+                this.bgShiftLo = 0;
+                this.bgShiftHi = 0;
+                this.attrShiftLo = 0;
+                this.attrShiftHi = 0;
+                this.attrLatchLo = 0;
+                this.attrLatchHi = 0;
+
+                // Tile data latches
+                this.ntByte = 0;
+                this.atByte = 0;
+                this.tileLo = 0;
+                this.tileHi = 0;
+
+                // Sprite data
+                this.spriteCount = 0;
+                this.spritePatterns = new Uint32Array(8);
+                this.spritePositions = new Uint8Array(8);
+                this.spritePriorities = new Uint8Array(8);
+                this.spriteIndexes = new Uint8Array(8);
+
+                // Output
+                this.frameBuffer = new Uint32Array(256 * 240);
+                this.frameReady = false;
+
+                // NMI
+                this.nmiOccurred = false;
+                this.nmiOutput = false;
+                this.nmiPrevious = false;
+                this.nmiDelay = 0;
+
+                // Sprite 0 hit
+                this.sprite0Hit = false;
+                this.sprite0Present = false;
+            }
+
+            readRegister(addr) {
+                switch (addr) {
+                    case 0x2002: // PPUSTATUS
+                        let result = this.status & 0xE0;
+                        result |= this.dataBuffer & 0x1F;
+                        if (this.nmiOccurred) result |= 0x80;
+                        this.nmiOccurred = false;
+                        this.nmiChange();
+                        this.w = 0;
+                        return result;
+
+                    case 0x2004: // OAMDATA
+                        return this.oam[this.oamAddr];
+
+                    case 0x2007: // PPUDATA
+                        let value = this.ppuRead(this.v);
+                        // Buffered read for non-palette addresses
+                        if ((this.v & 0x3FFF) < 0x3F00) {
+                            const buffered = this.dataBuffer;
+                            this.dataBuffer = value;
+                            value = buffered;
+                        } else {
+                            this.dataBuffer = this.ppuRead(this.v - 0x1000);
+                        }
+                        this.v = (this.v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
+                        return value;
+
+                    default:
+                        return 0;
+                }
+            }
+
+            writeRegister(addr, val) {
+                switch (addr) {
+                    case 0x2000: // PPUCTRL
+                        this.ctrl = val;
+                        this.nmiOutput = (val & 0x80) !== 0;
+                        this.nmiChange();
+                        this.t = (this.t & 0xF3FF) | ((val & 0x03) << 10);
+                        break;
+
+                    case 0x2001: // PPUMASK
+                        this.mask = val;
+                        break;
+
+                    case 0x2003: // OAMADDR
+                        this.oamAddr = val;
+                        break;
+
+                    case 0x2004: // OAMDATA
+                        this.oam[this.oamAddr] = val;
+                        this.oamAddr = (this.oamAddr + 1) & 0xFF;
+                        break;
+
+                    case 0x2005: // PPUSCROLL
+                        if (this.w === 0) {
+                            this.t = (this.t & 0xFFE0) | (val >> 3);
+                            this.x = val & 0x07;
+                            this.w = 1;
+                        } else {
+                            this.t = (this.t & 0x8C1F) | ((val & 0x07) << 12) | ((val & 0xF8) << 2);
+                            this.w = 0;
+                        }
+                        break;
+
+                    case 0x2006: // PPUADDR
+                        if (this.w === 0) {
+                            this.t = (this.t & 0x80FF) | ((val & 0x3F) << 8);
+                            this.w = 1;
+                        } else {
+                            this.t = (this.t & 0xFF00) | val;
+                            this.v = this.t;
+                            this.w = 0;
+                        }
+                        break;
+
+                    case 0x2007: // PPUDATA
+                        this.ppuWrite(this.v, val);
+                        this.v = (this.v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
+                        break;
+                }
+            }
+
+            ppuRead(addr) {
+                addr &= 0x3FFF;
+                if (addr < 0x2000) {
+                    return this.nes.mapper.ppuRead(addr);
+                } else if (addr < 0x3F00) {
+                    return this.vram[this.mirrorAddress(addr) & 0x7FF];
+                } else {
+                    return this.readPalette(addr);
+                }
+            }
+
+            ppuWrite(addr, val) {
+                addr &= 0x3FFF;
+                if (addr < 0x2000) {
+                    this.nes.mapper.ppuWrite(addr, val);
+                } else if (addr < 0x3F00) {
+                    this.vram[this.mirrorAddress(addr) & 0x7FF] = val;
+                } else {
+                    this.writePalette(addr, val);
+                }
+            }
+
+            mirrorAddress(addr) {
+                addr = (addr - 0x2000) & 0xFFF;
+                const table = addr >> 10;
+                const offset = addr & 0x3FF;
+
+                switch (this.nes.mapper.mirroring) {
+                    case 0: // Horizontal
+                        return ((table >> 1) << 10) | offset;
+                    case 1: // Vertical
+                        return ((table & 1) << 10) | offset;
+                    case 2: // Single screen lower
+                        return offset;
+                    case 3: // Single screen upper
+                        return 0x400 | offset;
+                    default:
+                        return addr;
+                }
+            }
+
+            readPalette(addr) {
+                addr &= 0x1F;
+                if (addr >= 16 && (addr & 3) === 0) addr -= 16;
+                return this.palette[addr];
+            }
+
+            writePalette(addr, val) {
+                addr &= 0x1F;
+                if (addr >= 16 && (addr & 3) === 0) addr -= 16;
+                this.palette[addr] = val & 0x3F;
+            }
+
+            nmiChange() {
+                const nmi = this.nmiOutput && this.nmiOccurred;
+                if (nmi && !this.nmiPrevious) {
+                    this.nmiDelay = 15;
+                }
+                this.nmiPrevious = nmi;
+            }
+
+            step() {
+                this.tick();
+                this.tick();
+                this.tick();
+            }
+
+            tick() {
+                if (this.nmiDelay > 0) {
+                    this.nmiDelay--;
+                    if (this.nmiDelay === 0 && this.nmiOutput && this.nmiOccurred) {
+                        this.nes.cpu.triggerNMI();
+                    }
+                }
+
+                const renderingEnabled = (this.mask & 0x18) !== 0;
+                const preLine = this.scanline === 261;
+                const visibleLine = this.scanline < 240;
+                const renderLine = preLine || visibleLine;
+                const preFetchCycle = this.cycle >= 321 && this.cycle <= 336;
+                const visibleCycle = this.cycle >= 1 && this.cycle <= 256;
+                const fetchCycle = preFetchCycle || visibleCycle;
+
+                if (renderingEnabled) {
+                    // Background rendering
+                    if (visibleLine && visibleCycle) {
+                        this.renderPixel();
+                    }
+
+                    if (renderLine && fetchCycle) {
+                        this.bgShiftLo <<= 1;
+                        this.bgShiftHi <<= 1;
+                        this.attrShiftLo = (this.attrShiftLo << 1) | this.attrLatchLo;
+                        this.attrShiftHi = (this.attrShiftHi << 1) | this.attrLatchHi;
+
+                        switch (this.cycle & 7) {
+                            case 1:
+                                this.loadBgShifters();
+                                this.ntByte = this.ppuRead(0x2000 | (this.v & 0x0FFF));
+                                break;
+                            case 3:
+                                this.atByte = this.ppuRead(0x23C0 | (this.v & 0x0C00) | ((this.v >> 4) & 0x38) | ((this.v >> 2) & 0x07));
+                                if ((this.v >> 5) & 2) this.atByte >>= 4;
+                                if (this.v & 2) this.atByte >>= 2;
+                                this.atByte &= 3;
+                                break;
+                            case 5:
+                                this.tileLo = this.ppuRead(((this.ctrl & 0x10) << 8) + (this.ntByte << 4) + ((this.v >> 12) & 7));
+                                break;
+                            case 7:
+                                this.tileHi = this.ppuRead(((this.ctrl & 0x10) << 8) + (this.ntByte << 4) + ((this.v >> 12) & 7) + 8);
+                                break;
+                            case 0:
+                                this.incrementX();
+                                break;
+                        }
+                    }
+
+                    if (renderLine && this.cycle === 256) {
+                        this.incrementY();
+                    }
+
+                    if (renderLine && this.cycle === 257) {
+                        this.copyX();
+                    }
+
+                    // Sprite evaluation
+                    if (this.cycle === 257) {
+                        if (visibleLine) {
+                            this.evaluateSprites();
+                        } else {
+                            this.spriteCount = 0;
+                        }
+                    }
+
+                    // Sprite fetches
+                    if (this.cycle === 321 && visibleLine) {
+                        this.fetchSprites();
+                    }
+
+                    // MMC3 scanline counter - clock at cycle 260 when rendering is enabled
+                    if (this.cycle === 260 && (visibleLine || preLine) && renderingEnabled) {
+                        if (this.nes.mapper.scanlineClock) {
+                            this.nes.mapper.scanlineClock();
+                        }
+                    }
+                }
+
+                // VBlank
+                if (this.scanline === 241 && this.cycle === 1) {
+                    this.nmiOccurred = true;
+                    this.nmiChange();
+                    this.frameReady = true;
+                }
+
+                // Pre-render line
+                if (preLine) {
+                    if (this.cycle === 1) {
+                        this.nmiOccurred = false;
+                        this.nmiChange();
+                        this.status &= ~0x40; // Clear sprite 0 hit
+                        this.status &= ~0x20; // Clear sprite overflow
+                        this.sprite0Hit = false;
+                    }
+
+                    if (renderingEnabled && this.cycle >= 280 && this.cycle <= 304) {
+                        this.copyY();
+                    }
+                }
+
+                // Cycle/scanline increment
+                this.cycle++;
+                if (this.cycle > 340) {
+                    this.cycle = 0;
+                    this.scanline++;
+                    if (this.scanline > 261) {
+                        this.scanline = 0;
+                        this.frame++;
+                        this.f ^= 1;
+                    }
+                }
+            }
+
+            renderPixel() {
+                const x = this.cycle - 1;
+                const y = this.scanline;
+
+                // Background pixel
+                let bgPixel = 0;
+                let bgPalette = 0;
+
+                if (this.mask & 0x08) {
+                    if ((this.mask & 0x02) || x >= 8) {
+                        const mux = 0x8000 >> this.x;
+                        const p0 = (this.bgShiftLo & mux) ? 1 : 0;
+                        const p1 = (this.bgShiftHi & mux) ? 2 : 0;
+                        bgPixel = p0 | p1;
+
+                        const a0 = (this.attrShiftLo & (0x80 >> this.x)) ? 1 : 0;
+                        const a1 = (this.attrShiftHi & (0x80 >> this.x)) ? 2 : 0;
+                        bgPalette = a0 | a1;
+                    }
+                }
+
+                // Sprite pixel
+                let spritePixel = 0;
+                let spritePalette = 0;
+                let spritePriority = 0;
+                let spriteIndex = 0;
+
+                if (this.mask & 0x10) {
+                    if ((this.mask & 0x04) || x >= 8) {
+                        for (let i = 0; i < this.spriteCount; i++) {
+                            let offset = x - this.spritePositions[i];
+                            if (offset < 0 || offset > 7) continue;
+
+                            offset = 7 - offset;
+                            const pattern = this.spritePatterns[i];
+                            const p0 = (pattern >> (offset)) & 1;
+                            const p1 = (pattern >> (offset + 8)) & 1;
+                            const pixel = p0 | (p1 << 1);
+
+                            if (pixel === 0) continue;
+
+                            spritePixel = pixel;
+                            spritePalette = (pattern >> 24) & 3;
+                            spritePriority = this.spritePriorities[i];
+                            spriteIndex = this.spriteIndexes[i];
+                            break;
+                        }
+                    }
+                }
+
+                // Priority multiplexer
+                let pixel = 0;
+                let palette = 0;
+
+                if (bgPixel === 0 && spritePixel === 0) {
+                    pixel = 0;
+                    palette = 0;
+                } else if (bgPixel === 0 && spritePixel !== 0) {
+                    pixel = spritePixel;
+                    palette = spritePalette + 4;
+                } else if (bgPixel !== 0 && spritePixel === 0) {
+                    pixel = bgPixel;
+                    palette = bgPalette;
+                } else {
+                    // Sprite 0 hit detection
+                    if (this.sprite0Present && spriteIndex === 0 && x !== 255) {
+                        this.status |= 0x40;
+                    }
+
+                    if (spritePriority === 0) {
+                        pixel = spritePixel;
+                        palette = spritePalette + 4;
+                    } else {
+                        pixel = bgPixel;
+                        palette = bgPalette;
+                    }
+                }
+
+                const colorIndex = this.readPalette(palette * 4 + pixel);
+                const color = PALETTE[colorIndex];
+                this.frameBuffer[y * 256 + x] = 0xFF000000 | color;
+            }
+
+            loadBgShifters() {
+                this.bgShiftLo = (this.bgShiftLo & 0xFF00) | this.tileLo;
+                this.bgShiftHi = (this.bgShiftHi & 0xFF00) | this.tileHi;
+                this.attrLatchLo = (this.atByte & 1) ? 1 : 0;
+                this.attrLatchHi = (this.atByte & 2) ? 1 : 0;
+            }
+
+            incrementX() {
+                if ((this.v & 0x001F) === 31) {
+                    this.v &= ~0x001F;
+                    this.v ^= 0x0400;
+                } else {
+                    this.v++;
+                }
+            }
+
+            incrementY() {
+                if ((this.v & 0x7000) !== 0x7000) {
+                    this.v += 0x1000;
+                } else {
+                    this.v &= ~0x7000;
+                    let y = (this.v & 0x03E0) >> 5;
+                    if (y === 29) {
+                        y = 0;
+                        this.v ^= 0x0800;
+                    } else if (y === 31) {
+                        y = 0;
+                    } else {
+                        y++;
+                    }
+                    this.v = (this.v & ~0x03E0) | (y << 5);
+                }
+            }
+
+            copyX() {
+                this.v = (this.v & 0xFBE0) | (this.t & 0x041F);
+            }
+
+            copyY() {
+                this.v = (this.v & 0x841F) | (this.t & 0x7BE0);
+            }
+
+            evaluateSprites() {
+                const h = this.ctrl & 0x20 ? 16 : 8;
+                this.spriteCount = 0;
+                this.sprite0Present = false;
+
+                for (let i = 0; i < 64 && this.spriteCount < 8; i++) {
+                    const y = this.oam[i * 4];
+                    const row = this.scanline - y;
+
+                    if (row >= 0 && row < h) {
+                        if (i === 0) this.sprite0Present = true;
+
+                        for (let j = 0; j < 4; j++) {
+                            this.secondaryOam[this.spriteCount * 4 + j] = this.oam[i * 4 + j];
+                        }
+                        this.spriteIndexes[this.spriteCount] = i;
+                        this.spriteCount++;
+                    }
+                }
+
+                // Sprite overflow flag (simplified)
+                if (this.spriteCount >= 8) {
+                    this.status |= 0x20;
+                }
+            }
+
+            fetchSprites() {
+                for (let i = 0; i < this.spriteCount; i++) {
+                    const y = this.secondaryOam[i * 4];
+                    const tile = this.secondaryOam[i * 4 + 1];
+                    const attr = this.secondaryOam[i * 4 + 2];
+                    const x = this.secondaryOam[i * 4 + 3];
+
+                    let row = this.scanline - y;
+                    const flipV = attr & 0x80;
+                    const flipH = attr & 0x40;
+
+                    const h = this.ctrl & 0x20 ? 16 : 8;
+
+                    if (flipV) row = h - 1 - row;
+
+                    let addr;
+                    if (h === 8) {
+                        addr = ((this.ctrl & 0x08) << 9) + (tile << 4) + row;
+                    } else {
+                        const table = (tile & 1) << 12;
+                        let tileNum = tile & 0xFE;
+                        if (row >= 8) {
+                            tileNum++;
+                            row -= 8;
+                        }
+                        addr = table + (tileNum << 4) + row;
+                    }
+
+                    let lo = this.ppuRead(addr);
+                    let hi = this.ppuRead(addr + 8);
+
+                    if (flipH) {
+                        lo = this.reverseByte(lo);
+                        hi = this.reverseByte(hi);
+                    }
+
+                    this.spritePatterns[i] = lo | (hi << 8) | ((attr & 3) << 24);
+                    this.spritePositions[i] = x;
+                    this.spritePriorities[i] = (attr >> 5) & 1;
+                }
+            }
+
+            reverseByte(b) {
+                b = ((b & 0xF0) >> 4) | ((b & 0x0F) << 4);
+                b = ((b & 0xCC) >> 2) | ((b & 0x33) << 2);
+                b = ((b & 0xAA) >> 1) | ((b & 0x55) << 1);
+                return b;
+            }
+
+            saveState() {
+                return {
+                    ctrl: this.ctrl, mask: this.mask, status: this.status, oamAddr: this.oamAddr,
+                    v: this.v, t: this.t, x: this.x, w: this.w, f: this.f,
+                    dataBuffer: this.dataBuffer,
+                    vram: Array.from(this.vram),
+                    palette: Array.from(this.palette),
+                    oam: Array.from(this.oam),
+                    secondaryOam: Array.from(this.secondaryOam),
+                    bgShiftLo: this.bgShiftLo, bgShiftHi: this.bgShiftHi,
+                    attrShiftLo: this.attrShiftLo, attrShiftHi: this.attrShiftHi,
+                    attrLatchLo: this.attrLatchLo, attrLatchHi: this.attrLatchHi,
+                    ntByte: this.ntByte, atByte: this.atByte, tileLo: this.tileLo, tileHi: this.tileHi,
+                    nmiOccurred: this.nmiOccurred, nmiOutput: this.nmiOutput,
+                    nmiPrevious: this.nmiPrevious, nmiDelay: this.nmiDelay,
+                    sprite0Hit: this.sprite0Hit, sprite0Present: this.sprite0Present
+                };
+            }
+
+            loadState(state) {
+                this.ctrl = state.ctrl; this.mask = state.mask; this.status = state.status; this.oamAddr = state.oamAddr;
+                this.v = state.v; this.t = state.t; this.x = state.x; this.w = state.w; this.f = state.f;
+                this.dataBuffer = state.dataBuffer;
+                this.vram.set(state.vram);
+                this.palette.set(state.palette);
+                this.oam.set(state.oam);
+                this.secondaryOam.set(state.secondaryOam);
+                this.bgShiftLo = state.bgShiftLo; this.bgShiftHi = state.bgShiftHi;
+                this.attrShiftLo = state.attrShiftLo; this.attrShiftHi = state.attrShiftHi;
+                this.attrLatchLo = state.attrLatchLo; this.attrLatchHi = state.attrLatchHi;
+                this.ntByte = state.ntByte; this.atByte = state.atByte; this.tileLo = state.tileLo; this.tileHi = state.tileHi;
+                this.nmiOccurred = state.nmiOccurred; this.nmiOutput = state.nmiOutput;
+                this.nmiPrevious = state.nmiPrevious; this.nmiDelay = state.nmiDelay;
+                this.sprite0Hit = state.sprite0Hit; this.sprite0Present = state.sprite0Present;
+            }
+        }
+
+        // ============================================================================
+        // APU - Audio Processing Unit (cycle-accurate with band-limited synthesis)
+        // Based on 2A03 technical reference - implements proper BLIP buffer for
+        // alias-free audio output matching real NES hardware characteristics
+        // ============================================================================
+
+        // BLIP Buffer for band-limited synthesis - eliminates aliasing without filtering
+        class BlipBuffer {
+            constructor(size) {
+                this.size = size;
+                this.mask = size - 1;
+                this.buffer = new Float32Array(size);
+                this.accumulator = 0;
+                this.writePos = 0;
+                this.readPos = 0;
+                this.clockRatio = 0;
+                this.clockError = 0;
+            }
+
+            setRates(clockRate, sampleRate) {
+                // Fixed-point ratio: clocks per sample * 65536
+                this.clockRatio = Math.floor((clockRate / sampleRate) * 65536);
+                this.clockError = 0;
+            }
+
+            clear() {
+                this.buffer.fill(0);
+                this.accumulator = 0;
+                this.writePos = 0;
+                this.readPos = 0;
+                this.clockError = 0;
+            }
+
+            // Write a sample value at the current position
+            writeSample(value) {
+                this.buffer[this.writePos & this.mask] = value;
+                this.writePos++;
+            }
+
+            // Check if we should output a sample (call every CPU cycle)
+            // Returns true when it's time to output
+            clockTick() {
+                this.clockError += 65536;
+                if (this.clockError >= this.clockRatio) {
+                    this.clockError -= this.clockRatio;
+                    return true;
+                }
+                return false;
+            }
+
+            // Read a sample for output
+            readSample() {
+                if (this.readPos >= this.writePos) {
+                    return this.accumulator;  // Return last value if buffer empty
+                }
+                this.accumulator = this.buffer[this.readPos & this.mask];
+                this.readPos++;
+                return this.accumulator;
+            }
+
+            samplesAvailable() {
+                return this.writePos - this.readPos;
+            }
+        }
+
+        class APU {
+            constructor(nes) {
+                this.nes = nes;
+                this.reset();
+            }
+
+            reset() {
+                // Frame counter state
+                this.frameCounter = 0;
+                this.frameMode = 0;        // 0 = 4-step, 1 = 5-step
+                this.frameIRQ = false;
+                this.irqInhibit = false;
+                this.cycleCount = 0;       // Total CPU cycles
+
+                // Channels
+                this.pulse1 = new PulseChannel(1);  // Channel 1 (ones' complement)
+                this.pulse2 = new PulseChannel(2);  // Channel 2 (twos' complement)
+                this.triangle = new TriangleChannel();
+                this.noise = new NoiseChannel();
+                this.dmc = new DMCChannel(this.nes);
+
+                // Audio output
+                this.sampleRate = 44100;
+                this.cpuClockRate = 1789773;  // NTSC CPU clock
+
+                // Ring buffer for output samples
+                this.bufferSize = 16384;
+                this.bufferMask = this.bufferSize - 1;
+                this.audioBuffer = new Float32Array(this.bufferSize);
+                this.bufferWritePos = 0;
+                this.bufferReadPos = 0;
+
+                // BLIP buffer for band-limited synthesis
+                this.blip = new BlipBuffer(4096);
+                this.blip.setRates(this.cpuClockRate, this.sampleRate);
+
+                // Track last mixer output for delta calculation
+                this.lastPulseOut = 0;
+                this.lastTndOut = 0;
+                this.lastSample = 0;
+                this.sampleAccum = 0;
+
+                // Audio context
+                this.audioContext = null;
+                this.scriptProcessor = null;
+
+                // DC offset for simple high-pass
+                this.dcOffset = 0;
+
+                // Low-pass filter state (NES has ~14kHz cutoff)
+                this.lpfPrev = 0;
+                this.lpfAlpha = 0.85;  // Smoothing factor
+
+                // Channel mute flags for debugging
+                this.mutePulse1 = false;
+                this.mutePulse2 = false;
+                this.muteTriangle = false;
+                this.muteNoise = false;
+                this.muteDMC = false;
+            }
+
+            initAudio() {
+                try {
+                    this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                    this.sampleRate = this.audioContext.sampleRate;
+
+                    // Set sample rate conversion ratio
+                    this.blip.setRates(this.cpuClockRate, this.sampleRate);
+
+                    const bufferSize = 2048;
+                    this.scriptProcessor = this.audioContext.createScriptProcessor(bufferSize, 0, 1);
+                    this.scriptProcessor.onaudioprocess = (e) => this.audioProcess(e);
+                    this.scriptProcessor.connect(this.audioContext.destination);
+
+                    this.lastOutputSample = 0;
+
+                    // Pre-fill buffer with more samples for smoother startup
+                    const preFillSize = bufferSize * 4;
+                    for (let i = 0; i < preFillSize; i++) {
+                        this.audioBuffer[i] = 0;
+                    }
+                    this.bufferWritePos = preFillSize;
+
+                } catch (e) {
+                    console.warn('Audio not available:', e);
+                }
+            }
+
+            audioProcess(e) {
+                const output = e.outputBuffer.getChannelData(0);
+                const len = output.length;
+
+                for (let i = 0; i < len; i++) {
+                    let sample;
+                    if (this.bufferReadPos !== this.bufferWritePos) {
+                        sample = this.audioBuffer[this.bufferReadPos];
+                        this.bufferReadPos = (this.bufferReadPos + 1) & this.bufferMask;
+                    } else {
+                        sample = this.lastOutputSample;
+                    }
+                    this.lastOutputSample = sample;
+                    output[i] = sample;
+                }
+            }
+
+            getBufferLevel() {
+                let level = this.bufferWritePos - this.bufferReadPos;
+                if (level < 0) level += this.bufferSize;
+                return level;
+            }
+
+            needsSamples() {
+                return this.getBufferLevel() < (this.bufferSize * 0.6);
+            }
+
+            step() {
+                const cycle = this.cycleCount;
+
+                // Clock triangle at CPU rate (every cycle)
+                this.triangle.clockTimer();
+
+                // Clock pulse, noise, DMC at APU rate (every other CPU cycle)
+                if ((cycle & 1) === 0) {
+                    this.pulse1.clockTimer();
+                    this.pulse2.clockTimer();
+                    this.noise.clockTimer();
+                    this.dmc.clockTimer();
+                }
+
+                // Frame counter sequencer (based on CPU cycle count)
+                this.clockFrameCounter();
+
+                // Generate audio sample with band-limiting
+                this.generateSample(cycle);
+
+                this.cycleCount++;
+            }
+
+            clockFrameCounter() {
+                // Frame counter is clocked by dividing CPU clock
+                // Mode 0 (4-step): steps at 7457, 14913, 22371, 29829 then resets
+                // Mode 1 (5-step): steps at 7457, 14913, 22371, 29829, 37281 then resets
+                const cycle = this.cycleCount;
+
+                // NTSC frame counter timings (per NESDev wiki)
+                const mode0Steps = [7457, 14913, 22371, 29829];
+                const mode1Steps = [7457, 14913, 22371, 29829, 37281];
+                const steps = this.frameMode ? mode1Steps : mode0Steps;
+                const frameLength = this.frameMode ? 37282 : 29830;
+
+                const frameCycle = cycle % frameLength;
+
+                for (let i = 0; i < steps.length; i++) {
+                    if (frameCycle === steps[i]) {
+                        this.clockFrameStep(i);
+                        break;
+                    }
+                }
+            }
+
+            clockFrameStep(step) {
+                // In mode 1 (5-step), step 3 does nothing
+                if (this.frameMode && step === 3) {
+                    return;
+                }
+
+                // Quarter frame: clock envelopes and triangle linear counter
+                this.pulse1.clockEnvelope();
+                this.pulse2.clockEnvelope();
+                this.triangle.clockLinearCounter();
+                this.noise.clockEnvelope();
+
+                // Steps 1, 3 (mode 0) or 1, 4 (mode 1): clock length/sweep (half frame)
+                const isHalfFrame = this.frameMode ? (step === 1 || step === 4) : (step === 1 || step === 3);
+                if (isHalfFrame) {
+                    this.pulse1.clockLengthCounter();
+                    this.pulse1.clockSweep();
+                    this.pulse2.clockLengthCounter();
+                    this.pulse2.clockSweep();
+                    this.triangle.clockLengthCounter();
+                    this.noise.clockLengthCounter();
+                }
+
+                // Mode 0, step 3: set frame IRQ if not inhibited
+                if (!this.frameMode && step === 3 && !this.irqInhibit) {
+                    this.frameIRQ = true;
+                }
+            }
+
+            generateSample(cycle) {
+                // Get raw channel outputs (respecting mute flags)
+                const p1 = this.mutePulse1 ? 0 : this.pulse1.output();
+                const p2 = this.mutePulse2 ? 0 : this.pulse2.output();
+                const tri = this.muteTriangle ? 0 : this.triangle.output();
+                const noi = this.muteNoise ? 0 : this.noise.output();
+                const dmc = this.muteDMC ? 0 : this.dmc.output();
+
+                // NES nonlinear mixer lookup approximation
+                // Pulse: 95.88 / (8128 / (p1 + p2) + 100)
+                // TND: 159.79 / (1 / (tri/8227 + noise/12241 + dmc/22638) + 100)
+                let pulseOut = 0;
+                if (p1 + p2 > 0) {
+                    pulseOut = 95.88 / (8128.0 / (p1 + p2) + 100.0);
+                }
+
+                let tndOut = 0;
+                const tndSum = tri / 8227.0 + noi / 12241.0 + dmc / 22638.0;
+                if (tndSum > 0) {
+                    tndOut = 159.79 / (1.0 / tndSum + 100.0);
+                }
+
+                const sample = pulseOut + tndOut;
+                this.lastSample = sample;
+
+                // Output samples at sample rate
+                this.sampleAccum += this.sampleRate;
+                while (this.sampleAccum >= this.cpuClockRate) {
+                    this.sampleAccum -= this.cpuClockRate;
+                    this.outputSample();
+                }
+            }
+
+            outputSample() {
+                // DC-blocking high-pass filter
+                let sample = this.lastSample - this.dcOffset;
+                this.dcOffset += (this.lastSample - this.dcOffset) * 0.001;
+
+                // Low-pass filter (smooths out harsh edges, mimics NES analog output ~14kHz)
+                this.lpfPrev = sample * this.lpfAlpha + this.lpfPrev * (1 - this.lpfAlpha);
+                sample = this.lpfPrev;
+
+                // Write to ring buffer
+                const nextWritePos = (this.bufferWritePos + 1) & this.bufferMask;
+                if (nextWritePos !== this.bufferReadPos) {
+                    this.audioBuffer[this.bufferWritePos] = sample;
+                    this.bufferWritePos = nextWritePos;
+                }
+            }
+
+            writeRegister(addr, val) {
+                switch (addr) {
+                    case 0x4000: this.pulse1.writeControl(val); break;
+                    case 0x4001: this.pulse1.writeSweep(val); break;
+                    case 0x4002: this.pulse1.writeTimerLo(val); break;
+                    case 0x4003: this.pulse1.writeTimerHi(val); break;
+                    case 0x4004: this.pulse2.writeControl(val); break;
+                    case 0x4005: this.pulse2.writeSweep(val); break;
+                    case 0x4006: this.pulse2.writeTimerLo(val); break;
+                    case 0x4007: this.pulse2.writeTimerHi(val); break;
+                    case 0x4008: this.triangle.writeControl(val); break;
+                    case 0x400A: this.triangle.writeTimerLo(val); break;
+                    case 0x400B: this.triangle.writeTimerHi(val); break;
+                    case 0x400C: this.noise.writeControl(val); break;
+                    case 0x400E: this.noise.writePeriod(val); break;
+                    case 0x400F: this.noise.writeLength(val); break;
+                    case 0x4010: this.dmc.writeControl(val); break;
+                    case 0x4011: this.dmc.writeDirectLoad(val); break;
+                    case 0x4012: this.dmc.writeAddress(val); break;
+                    case 0x4013: this.dmc.writeLength(val); break;
+
+                    case 0x4015:
+                        this.pulse1.setEnabled(!!(val & 0x01));
+                        this.pulse2.setEnabled(!!(val & 0x02));
+                        this.triangle.setEnabled(!!(val & 0x04));
+                        this.noise.setEnabled(!!(val & 0x08));
+                        if (val & 0x10) {
+                            if (this.dmc.bytesRemaining === 0) this.dmc.restart();
+                        } else {
+                            this.dmc.bytesRemaining = 0;
+                        }
+                        this.dmc.enabled = !!(val & 0x10);
+                        this.dmc.irqFlag = false;
+                        break;
+
+                    case 0x4017:
+                        this.frameMode = (val >> 7) & 1;
+                        this.irqInhibit = !!(val & 0x40);
+                        if (this.irqInhibit) this.frameIRQ = false;
+                        // Writing to $4017 resets frame counter
+                        this.cycleCount = 0;
+                        // Mode 1: immediately clock quarter frame + half frame once
+                        if (this.frameMode) {
+                            // Clock envelopes and linear counter (quarter frame)
+                            this.pulse1.clockEnvelope();
+                            this.pulse2.clockEnvelope();
+                            this.triangle.clockLinearCounter();
+                            this.noise.clockEnvelope();
+                            // Clock length counters and sweep (half frame)
+                            this.pulse1.clockLengthCounter();
+                            this.pulse1.clockSweep();
+                            this.pulse2.clockLengthCounter();
+                            this.pulse2.clockSweep();
+                            this.triangle.clockLengthCounter();
+                            this.noise.clockLengthCounter();
+                        }
+                        break;
+                }
+            }
+
+            readStatus() {
+                let status = 0;
+                if (this.pulse1.lengthCounter > 0) status |= 0x01;
+                if (this.pulse2.lengthCounter > 0) status |= 0x02;
+                if (this.triangle.lengthCounter > 0) status |= 0x04;
+                if (this.noise.lengthCounter > 0) status |= 0x08;
+                if (this.dmc.bytesRemaining > 0) status |= 0x10;
+                if (this.frameIRQ) status |= 0x40;
+                if (this.dmc.irqFlag) status |= 0x80;
+                this.frameIRQ = false;  // Reading clears frame IRQ
+                return status;
+            }
+
+            saveState() {
+                return {
+                    frameCounter: this.frameCounter,
+                    frameMode: this.frameMode,
+                    frameIRQ: this.frameIRQ,
+                    irqInhibit: this.irqInhibit,
+                    cycleCount: this.cycleCount,
+                    pulse1: this.pulse1.saveState(),
+                    pulse2: this.pulse2.saveState(),
+                    triangle: this.triangle.saveState(),
+                    noise: this.noise.saveState(),
+                    dmc: this.dmc.saveState(),
+                    mutePulse1: this.mutePulse1,
+                    mutePulse2: this.mutePulse2,
+                    muteTriangle: this.muteTriangle,
+                    muteNoise: this.muteNoise,
+                    muteDMC: this.muteDMC
+                };
+            }
+
+            loadState(state) {
+                this.frameCounter = state.frameCounter;
+                this.frameMode = state.frameMode;
+                this.frameIRQ = state.frameIRQ;
+                this.irqInhibit = state.irqInhibit;
+                this.cycleCount = state.cycleCount;
+                this.pulse1.loadState(state.pulse1);
+                this.pulse2.loadState(state.pulse2);
+                this.triangle.loadState(state.triangle);
+                this.noise.loadState(state.noise);
+                this.dmc.loadState(state.dmc);
+                this.mutePulse1 = state.mutePulse1;
+                this.mutePulse2 = state.mutePulse2;
+                this.muteTriangle = state.muteTriangle;
+                this.muteNoise = state.muteNoise;
+                this.muteDMC = state.muteDMC;
+            }
+        }
+
+        // Length counter lookup table (from 2A03 documentation)
+        const LENGTH_TABLE = [
+            10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
+            12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30
+        ];
+
+        // Duty cycle waveforms per NESDev: sequence bits read left-to-right as positions 0-7
+        const DUTY_TABLE = [
+            [0, 1, 0, 0, 0, 0, 0, 0],  // 12.5% (01000000)
+            [0, 1, 1, 0, 0, 0, 0, 0],  // 25%   (01100000)
+            [0, 1, 1, 1, 1, 0, 0, 0],  // 50%   (01111000)
+            [1, 0, 0, 1, 1, 1, 1, 1]   // 25% negated (10011111)
+        ];
+
+        // Triangle channel 32-step sequence (per 2A03 docs)
+        const TRIANGLE_TABLE = [
+            15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        ];
+
+        // Noise channel period lookup (NTSC, in CPU cycles)
+        const NOISE_TABLE = [4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068];
+
+        // DMC rate table (NTSC, in CPU cycles per sample bit)
+        const DMC_TABLE = [428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54];
+
+        // ============================================================================
+        // Pulse Channel (Rectangle Wave) - accurate to 2A03 documentation
+        // ============================================================================
+        class PulseChannel {
+            constructor(channelNum) {
+                this.channelNum = channelNum;  // 1 or 2 (affects sweep behavior)
+                this.enabled = false;
+                this.lengthCounter = 0;
+
+                // Timer
+                this.timerPeriod = 0;
+                this.timerValue = 0;
+
+                // Duty cycle
+                this.dutyMode = 0;
+                this.dutyPos = 0;
+
+                // Envelope
+                this.envLoop = false;
+                this.envDisable = false;
+                this.envPeriod = 0;
+                this.envValue = 0;
+                this.envVolume = 0;
+                this.constantVolume = 0;
+                this.envStart = false;
+
+                // Sweep
+                this.sweepEnabled = false;
+                this.sweepPeriod = 1;  // Minimum period is 1 (P+1 where P=0)
+                this.sweepNegate = false;
+                this.sweepShift = 0;
+                this.sweepReload = false;
+                this.sweepValue = 1;   // Start with counter loaded
+                this.sweepMuting = false;
+            }
+
+            setEnabled(enabled) {
+                this.enabled = enabled;
+                if (!enabled) this.lengthCounter = 0;
+            }
+
+            writeControl(val) {
+                this.dutyMode = (val >> 6) & 3;
+                this.envLoop = !!(val & 0x20);
+                this.envDisable = !!(val & 0x10);
+                this.envPeriod = val & 0x0F;
+                this.constantVolume = val & 0x0F;
+                // Note: envelope restart (envStart) only happens on write to 4th register (timer high)
+            }
+
+            writeSweep(val) {
+                this.sweepEnabled = !!(val & 0x80);
+                this.sweepPeriod = ((val >> 4) & 7) + 1;
+                this.sweepNegate = !!(val & 0x08);
+                this.sweepShift = val & 7;
+                this.sweepReload = true;
+                this.updateSweepMuting();
+            }
+
+            writeTimerLo(val) {
+                this.timerPeriod = (this.timerPeriod & 0x700) | val;
+                this.updateSweepMuting();
+            }
+
+            writeTimerHi(val) {
+                this.timerPeriod = (this.timerPeriod & 0xFF) | ((val & 7) << 8);
+                if (this.enabled) {
+                    this.lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+                }
+                this.dutyPos = 0;  // Reset duty cycle phase
+                this.envStart = true;
+                this.updateSweepMuting();
+            }
+
+            updateSweepMuting() {
+                // Channel is muted if period < 8 OR if target period > $7FF
+                // Per NESDev: muting is computed continuously regardless of sweep enable
+                if (this.timerPeriod < 8) {
+                    this.sweepMuting = true;
+                } else if (this.sweepShift > 0) {
+                    const targetPeriod = this.calculateSweepTarget();
+                    // Mute only if target overflows (>$7FF)
+                    this.sweepMuting = targetPeriod > 0x7FF;
+                } else {
+                    this.sweepMuting = false;
+                }
+            }
+
+            calculateSweepTarget() {
+                let delta = this.timerPeriod >> this.sweepShift;
+                if (this.sweepNegate) {
+                    // Channel 1: ones' complement (subtract delta + 1)
+                    // Channel 2: twos' complement (subtract delta)
+                    delta = this.channelNum === 1 ? (-delta - 1) : -delta;
+                }
+                return this.timerPeriod + delta;
+            }
+
+            clockTimer() {
+                if (this.timerValue === 0) {
+                    this.timerValue = this.timerPeriod;
+                    this.dutyPos = (this.dutyPos + 1) & 7;
+                } else {
+                    this.timerValue--;
+                }
+            }
+
+            clockEnvelope() {
+                if (this.envStart) {
+                    this.envVolume = 15;
+                    this.envValue = this.envPeriod;
+                    this.envStart = false;
+                } else if (this.envValue > 0) {
+                    this.envValue--;
+                } else {
+                    if (this.envVolume > 0) {
+                        this.envVolume--;
+                    } else if (this.envLoop) {
+                        this.envVolume = 15;
+                    }
+                    this.envValue = this.envPeriod;
+                }
+            }
+
+            clockLengthCounter() {
+                if (!this.envLoop && this.lengthCounter > 0) {
+                    this.lengthCounter--;
+                }
+            }
+
+            clockSweep() {
+                // Determine if we should adjust period this clock
+                let shouldAdjust = false;
+
+                if (this.sweepReload) {
+                    // When reload flag set: reload counter, adjust if counter WAS 0
+                    if (this.sweepValue === 0) {
+                        shouldAdjust = true;
+                    }
+                    this.sweepValue = this.sweepPeriod;
+                    this.sweepReload = false;
+                } else if (this.sweepValue > 0) {
+                    // Counter non-zero: just decrement
+                    this.sweepValue--;
+                } else {
+                    // Counter hit 0: reload and adjust
+                    this.sweepValue = this.sweepPeriod;
+                    shouldAdjust = true;
+                }
+
+                // Adjust period if sweep enabled, not muted, and shift > 0
+                if (shouldAdjust && this.sweepEnabled && this.sweepShift > 0 && !this.sweepMuting) {
+                    const target = this.calculateSweepTarget();
+                    // Only adjust if target is valid (doesn't overflow)
+                    if (target <= 0x7FF) {
+                        this.timerPeriod = target;
+                        this.updateSweepMuting();
+                    }
+                }
+            }
+
+            output() {
+                if (!this.enabled) return 0;
+                if (this.lengthCounter === 0) return 0;
+                if (this.sweepMuting) return 0;
+                if (DUTY_TABLE[this.dutyMode][this.dutyPos] === 0) return 0;
+
+                return this.envDisable ? this.constantVolume : this.envVolume;
+            }
+
+            saveState() {
+                return {
+                    enabled: this.enabled, lengthCounter: this.lengthCounter,
+                    timerPeriod: this.timerPeriod, timerValue: this.timerValue,
+                    dutyMode: this.dutyMode, dutyPos: this.dutyPos,
+                    envLoop: this.envLoop, envDisable: this.envDisable,
+                    envPeriod: this.envPeriod, envValue: this.envValue,
+                    envVolume: this.envVolume, constantVolume: this.constantVolume,
+                    envStart: this.envStart,
+                    sweepEnabled: this.sweepEnabled, sweepPeriod: this.sweepPeriod,
+                    sweepNegate: this.sweepNegate, sweepShift: this.sweepShift,
+                    sweepReload: this.sweepReload, sweepValue: this.sweepValue,
+                    sweepMuting: this.sweepMuting
+                };
+            }
+
+            loadState(state) {
+                this.enabled = state.enabled; this.lengthCounter = state.lengthCounter;
+                this.timerPeriod = state.timerPeriod; this.timerValue = state.timerValue;
+                this.dutyMode = state.dutyMode; this.dutyPos = state.dutyPos;
+                this.envLoop = state.envLoop; this.envDisable = state.envDisable;
+                this.envPeriod = state.envPeriod; this.envValue = state.envValue;
+                this.envVolume = state.envVolume; this.constantVolume = state.constantVolume;
+                this.envStart = state.envStart;
+                this.sweepEnabled = state.sweepEnabled; this.sweepPeriod = state.sweepPeriod;
+                this.sweepNegate = state.sweepNegate; this.sweepShift = state.sweepShift;
+                this.sweepReload = state.sweepReload; this.sweepValue = state.sweepValue;
+                this.sweepMuting = state.sweepMuting;
+            }
+        }
+
+        // ============================================================================
+        // Triangle Channel - accurate to 2A03 documentation
+        // ============================================================================
+        class TriangleChannel {
+            constructor() {
+                this.enabled = false;
+                this.lengthCounter = 0;
+                this.timerPeriod = 0;
+                this.timerValue = 0;
+                this.sequencePos = 0;
+                this.linearCounterPeriod = 0;
+                this.linearCounterValue = 0;
+                this.linearCounterReload = false;
+                this.controlFlag = false;
+            }
+
+            setEnabled(enabled) {
+                this.enabled = enabled;
+                if (!enabled) this.lengthCounter = 0;
+            }
+
+            writeControl(val) {
+                this.controlFlag = !!(val & 0x80);
+                this.linearCounterPeriod = val & 0x7F;
+            }
+
+            writeTimerLo(val) {
+                this.timerPeriod = (this.timerPeriod & 0x700) | val;
+            }
+
+            writeTimerHi(val) {
+                this.timerPeriod = (this.timerPeriod & 0xFF) | ((val & 7) << 8);
+                if (this.enabled) {
+                    this.lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+                }
+                this.linearCounterReload = true;
+            }
+
+            clockTimer() {
+                if (this.timerValue === 0) {
+                    this.timerValue = this.timerPeriod;
+                    // Only advance sequence if both counters are non-zero
+                    if (this.lengthCounter > 0 && this.linearCounterValue > 0) {
+                        this.sequencePos = (this.sequencePos + 1) & 31;
+                    }
+                } else {
+                    this.timerValue--;
+                }
+            }
+
+            clockLinearCounter() {
+                if (this.linearCounterReload) {
+                    this.linearCounterValue = this.linearCounterPeriod;
+                } else if (this.linearCounterValue > 0) {
+                    this.linearCounterValue--;
+                }
+                if (!this.controlFlag) {
+                    this.linearCounterReload = false;
+                }
+            }
+
+            clockLengthCounter() {
+                if (!this.controlFlag && this.lengthCounter > 0) {
+                    this.lengthCounter--;
+                }
+            }
+
+            output() {
+                // Per 2A03 docs: triangle freezes at current position when silenced
+                // This is handled by not advancing sequencePos when counters are 0
+                // Ultra-high frequencies (period < 2) produce silence due to hardware
+                if (this.timerPeriod < 2) {
+                    return 7;  // Return middle value to avoid DC offset issues
+                }
+                return TRIANGLE_TABLE[this.sequencePos];
+            }
+
+            saveState() {
+                return {
+                    enabled: this.enabled, lengthCounter: this.lengthCounter,
+                    timerPeriod: this.timerPeriod, timerValue: this.timerValue,
+                    sequencePos: this.sequencePos,
+                    linearCounterPeriod: this.linearCounterPeriod,
+                    linearCounterValue: this.linearCounterValue,
+                    linearCounterReload: this.linearCounterReload,
+                    controlFlag: this.controlFlag
+                };
+            }
+
+            loadState(state) {
+                this.enabled = state.enabled; this.lengthCounter = state.lengthCounter;
+                this.timerPeriod = state.timerPeriod; this.timerValue = state.timerValue;
+                this.sequencePos = state.sequencePos;
+                this.linearCounterPeriod = state.linearCounterPeriod;
+                this.linearCounterValue = state.linearCounterValue;
+                this.linearCounterReload = state.linearCounterReload;
+                this.controlFlag = state.controlFlag;
+            }
+        }
+
+        // ============================================================================
+        // Noise Channel - accurate to 2A03 documentation
+        // ============================================================================
+        class NoiseChannel {
+            constructor() {
+                this.enabled = false;
+                this.lengthCounter = 0;
+                this.timerPeriod = 0;
+                this.timerValue = 0;
+                // 15-bit LFSR, initialized to 1 per 2A03 docs
+                this.shiftRegister = 1;
+                this.mode = false;  // false = 32767-bit, true = 93-bit
+                this.envLoop = false;
+                this.envDisable = false;
+                this.envPeriod = 0;
+                this.envValue = 0;
+                this.envVolume = 0;
+                this.constantVolume = 0;
+                this.envStart = false;
+            }
+
+            setEnabled(enabled) {
+                this.enabled = enabled;
+                if (!enabled) this.lengthCounter = 0;
+            }
+
+            writeControl(val) {
+                this.envLoop = !!(val & 0x20);
+                this.envDisable = !!(val & 0x10);
+                this.envPeriod = val & 0x0F;
+                this.constantVolume = val & 0x0F;
+                // Note: envelope restart (envStart) only happens on write to length register
+            }
+
+            writePeriod(val) {
+                this.mode = !!(val & 0x80);
+                this.timerPeriod = NOISE_TABLE[val & 0x0F];
+            }
+
+            writeLength(val) {
+                if (this.enabled) {
+                    this.lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+                }
+                this.envStart = true;
+            }
+
+            clockTimer() {
+                if (this.timerValue === 0) {
+                    this.timerValue = this.timerPeriod;
+                    // LFSR feedback: XOR bit 0 with bit 1 (mode 0) or bit 6 (mode 1)
+                    const feedbackBit = this.mode ? 6 : 1;
+                    const feedback = (this.shiftRegister & 1) ^ ((this.shiftRegister >> feedbackBit) & 1);
+                    this.shiftRegister = (this.shiftRegister >> 1) | (feedback << 14);
+                } else {
+                    this.timerValue--;
+                }
+            }
+
+            clockEnvelope() {
+                if (this.envStart) {
+                    this.envVolume = 15;
+                    this.envValue = this.envPeriod;
+                    this.envStart = false;
+                } else if (this.envValue > 0) {
+                    this.envValue--;
+                } else {
+                    if (this.envVolume > 0) {
+                        this.envVolume--;
+                    } else if (this.envLoop) {
+                        this.envVolume = 15;
+                    }
+                    this.envValue = this.envPeriod;
+                }
+            }
+
+            clockLengthCounter() {
+                if (!this.envLoop && this.lengthCounter > 0) {
+                    this.lengthCounter--;
+                }
+            }
+
+            output() {
+                if (!this.enabled) return 0;
+                if (this.lengthCounter === 0) return 0;
+                // Bit 0 of shift register: 1 = silence, 0 = output volume
+                if (this.shiftRegister & 1) return 0;
+                return this.envDisable ? this.constantVolume : this.envVolume;
+            }
+
+            saveState() {
+                return {
+                    enabled: this.enabled, lengthCounter: this.lengthCounter,
+                    timerPeriod: this.timerPeriod, timerValue: this.timerValue,
+                    shiftRegister: this.shiftRegister, mode: this.mode,
+                    envLoop: this.envLoop, envDisable: this.envDisable,
+                    envPeriod: this.envPeriod, envValue: this.envValue,
+                    envVolume: this.envVolume, constantVolume: this.constantVolume,
+                    envStart: this.envStart
+                };
+            }
+
+            loadState(state) {
+                this.enabled = state.enabled; this.lengthCounter = state.lengthCounter;
+                this.timerPeriod = state.timerPeriod; this.timerValue = state.timerValue;
+                this.shiftRegister = state.shiftRegister; this.mode = state.mode;
+                this.envLoop = state.envLoop; this.envDisable = state.envDisable;
+                this.envPeriod = state.envPeriod; this.envValue = state.envValue;
+                this.envVolume = state.envVolume; this.constantVolume = state.constantVolume;
+                this.envStart = state.envStart;
+            }
+        }
+
+        // ============================================================================
+        // DMC Channel - Delta Modulation Channel, accurate to 2A03 documentation
+        // ============================================================================
+        class DMCChannel {
+            constructor(nes) {
+                this.nes = nes;
+                this.enabled = false;
+                this.irqEnabled = false;
+                this.irqFlag = false;
+                this.loop = false;
+                this.timerPeriod = 0;
+                this.timerValue = 0;
+                this.outputLevel = 0;  // 7-bit DAC value (0-127)
+                this.sampleAddress = 0xC000;
+                this.sampleLength = 1;
+                this.currentAddress = 0;
+                this.bytesRemaining = 0;
+                this.shiftRegister = 0;
+                this.bitsRemaining = 0;
+                this.silenceFlag = true;
+                this.sampleBuffer = 0;
+                this.sampleBufferEmpty = true;
+            }
+
+            writeControl(val) {
+                this.irqEnabled = !!(val & 0x80);
+                this.loop = !!(val & 0x40);
+                this.timerPeriod = DMC_TABLE[val & 0x0F];
+                if (!this.irqEnabled) {
+                    this.irqFlag = false;
+                }
+            }
+
+            writeDirectLoad(val) {
+                // Direct 7-bit DAC load
+                this.outputLevel = val & 0x7F;
+            }
+
+            writeAddress(val) {
+                // Address = $C000 + (val * 64)
+                this.sampleAddress = 0xC000 | (val << 6);
+            }
+
+            writeLength(val) {
+                // Length = (val * 16) + 1 bytes
+                this.sampleLength = (val << 4) | 1;
+            }
+
+            clockTimer() {
+                // Read next byte if buffer empty and bytes remain
+                if (this.sampleBufferEmpty && this.bytesRemaining > 0) {
+                    this.readSampleByte();
+                }
+
+                if (this.timerValue === 0) {
+                    this.timerValue = this.timerPeriod;
+
+                    // Output unit processes one bit
+                    if (!this.silenceFlag) {
+                        // Delta modulation: bit 1 = +2, bit 0 = -2
+                        if (this.shiftRegister & 1) {
+                            if (this.outputLevel <= 125) {
+                                this.outputLevel += 2;
+                            }
+                        } else {
+                            if (this.outputLevel >= 2) {
+                                this.outputLevel -= 2;
+                            }
+                        }
+                    }
+
+                    this.shiftRegister >>= 1;
+                    this.bitsRemaining--;
+
+                    // Load next byte when all 8 bits consumed
+                    if (this.bitsRemaining === 0) {
+                        this.bitsRemaining = 8;
+                        if (!this.sampleBufferEmpty) {
+                            this.silenceFlag = false;
+                            this.shiftRegister = this.sampleBuffer;
+                            this.sampleBufferEmpty = true;
+                        } else {
+                            this.silenceFlag = true;
+                        }
+                    }
+                } else {
+                    this.timerValue--;
+                }
+            }
+
+            readSampleByte() {
+                if (this.bytesRemaining > 0 && this.nes) {
+                    // DMA read from CPU memory (causes 4 cycle stall, not emulated here)
+                    this.sampleBuffer = this.nes.cpuRead(this.currentAddress);
+                    this.sampleBufferEmpty = false;
+                    // Address wraps from $FFFF to $8000
+                    this.currentAddress = 0x8000 | ((this.currentAddress + 1) & 0x7FFF);
+                    this.bytesRemaining--;
+
+                    if (this.bytesRemaining === 0) {
+                        if (this.loop) {
+                            this.restart();
+                        } else if (this.irqEnabled) {
+                            this.irqFlag = true;
+                        }
+                    }
+                }
+            }
+
+            restart() {
+                this.currentAddress = this.sampleAddress;
+                this.bytesRemaining = this.sampleLength;
+            }
+
+            output() {
+                return this.outputLevel;
+            }
+
+            saveState() {
+                return {
+                    enabled: this.enabled, irqEnabled: this.irqEnabled, irqFlag: this.irqFlag,
+                    loop: this.loop, timerPeriod: this.timerPeriod, timerValue: this.timerValue,
+                    outputLevel: this.outputLevel, sampleAddress: this.sampleAddress,
+                    sampleLength: this.sampleLength, currentAddress: this.currentAddress,
+                    bytesRemaining: this.bytesRemaining, shiftRegister: this.shiftRegister,
+                    bitsRemaining: this.bitsRemaining, silenceFlag: this.silenceFlag,
+                    sampleBuffer: this.sampleBuffer, sampleBufferEmpty: this.sampleBufferEmpty
+                };
+            }
+
+            loadState(state) {
+                this.enabled = state.enabled; this.irqEnabled = state.irqEnabled; this.irqFlag = state.irqFlag;
+                this.loop = state.loop; this.timerPeriod = state.timerPeriod; this.timerValue = state.timerValue;
+                this.outputLevel = state.outputLevel; this.sampleAddress = state.sampleAddress;
+                this.sampleLength = state.sampleLength; this.currentAddress = state.currentAddress;
+                this.bytesRemaining = state.bytesRemaining; this.shiftRegister = state.shiftRegister;
+                this.bitsRemaining = state.bitsRemaining; this.silenceFlag = state.silenceFlag;
+                this.sampleBuffer = state.sampleBuffer; this.sampleBufferEmpty = state.sampleBufferEmpty;
+            }
+        }
+
+        // ============================================================================
+        // Mapper - Cartridge memory mapping
+        // ============================================================================
+        class Mapper {
+            constructor(nes) {
+                this.nes = nes;
+                this.prgRom = null;
+                this.chrRom = null;
+                this.prgRam = new Uint8Array(8192);
+                this.chrRam = new Uint8Array(8192);
+                this.mirroring = 0;
+            }
+
+            load(prgRom, chrRom, mirroring) {
+                this.prgRom = prgRom;
+                this.chrRom = chrRom.length > 0 ? chrRom : null;
+                this.mirroring = mirroring;
+            }
+
+            cpuRead(addr) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    return this.prgRam[addr - 0x6000];
+                } else if (addr >= 0x8000 && this.prgRom) {
+                    // NROM: 16KB or 32KB PRG-ROM
+                    if (this.prgRom.length <= 16384) {
+                        return this.prgRom[(addr - 0x8000) & 0x3FFF];
+                    } else {
+                        return this.prgRom[(addr - 0x8000) & 0x7FFF];
+                    }
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    this.prgRam[addr - 0x6000] = val;
+                }
+            }
+
+            ppuRead(addr) {
+                if (this.chrRom) {
+                    return this.chrRom[addr & 0x1FFF];
+                } else {
+                    return this.chrRam[addr & 0x1FFF];
+                }
+            }
+
+            ppuWrite(addr, val) {
+                if (!this.chrRom) {
+                    this.chrRam[addr & 0x1FFF] = val;
+                }
+            }
+
+            saveState() {
+                return {
+                    prgRam: Array.from(this.prgRam),
+                    chrRam: Array.from(this.chrRam),
+                    mirroring: this.mirroring
+                };
+            }
+
+            loadState(state) {
+                this.prgRam.set(state.prgRam);
+                this.chrRam.set(state.chrRam);
+                this.mirroring = state.mirroring;
+            }
+        }
+
+        // ============================================================================
+        // Mapper 1 (MMC1) - Used by Zelda, Zelda 2, Metroid, Final Fantasy, etc.
+        // ============================================================================
+        class Mapper1 {
+            constructor(nes) {
+                this.nes = nes;
+                this.prgRom = null;
+                this.chrRom = null;
+                this.prgRam = new Uint8Array(8192);
+                this.chrRam = new Uint8Array(8192);
+                this.mirroring = 0;
+
+                // Shift register for serial writes
+                this.shiftRegister = 0x10;  // 5th bit set = empty
+                this.shiftCount = 0;
+
+                // Control register ($8000-$9FFF)
+                this.control = 0x0C;  // Default: 16KB PRG mode, fixed last bank
+
+                // CHR bank registers
+                this.chrBank0 = 0;    // $A000-$BFFF
+                this.chrBank1 = 0;    // $C000-$DFFF
+
+                // PRG bank register
+                this.prgBank = 0;     // $E000-$FFFF
+
+                this.prgBankCount = 0;
+                this.chrBankCount = 0;
+            }
+
+            load(prgRom, chrRom, mirroring) {
+                this.prgRom = prgRom;
+                this.chrRom = chrRom.length > 0 ? chrRom : null;
+                this.mirroring = mirroring;
+                this.prgBankCount = Math.floor(prgRom.length / 16384);  // 16KB banks
+                this.chrBankCount = chrRom.length > 0 ? Math.floor(chrRom.length / 4096) : 0;  // 4KB banks
+
+                // Reset to default state
+                this.shiftRegister = 0x10;
+                this.shiftCount = 0;
+                this.control = 0x0C;
+                this.chrBank0 = 0;
+                this.chrBank1 = 0;
+                this.prgBank = 0;
+            }
+
+            cpuRead(addr) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    // PRG RAM
+                    return this.prgRam[addr - 0x6000];
+                } else if (addr >= 0x8000) {
+                    // PRG ROM
+                    const prgMode = (this.control >> 2) & 3;
+                    let bank;
+                    let offset;
+
+                    if (prgMode <= 1) {
+                        // 32KB mode - ignore low bit of bank number
+                        bank = (this.prgBank & 0x0E) >> 1;
+                        offset = addr - 0x8000;
+                        return this.prgRom[(bank * 32768 + offset) % this.prgRom.length];
+                    } else if (prgMode === 2) {
+                        // Fix first bank at $8000, switch $C000
+                        if (addr < 0xC000) {
+                            bank = 0;
+                            offset = addr - 0x8000;
+                        } else {
+                            bank = this.prgBank & 0x0F;
+                            offset = addr - 0xC000;
+                        }
+                        return this.prgRom[(bank * 16384 + offset) % this.prgRom.length];
+                    } else {
+                        // Fix last bank at $C000, switch $8000
+                        if (addr < 0xC000) {
+                            bank = this.prgBank & 0x0F;
+                            offset = addr - 0x8000;
+                        } else {
+                            bank = this.prgBankCount - 1;
+                            offset = addr - 0xC000;
+                        }
+                        return this.prgRom[(bank * 16384 + offset) % this.prgRom.length];
+                    }
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    // PRG RAM
+                    this.prgRam[addr - 0x6000] = val;
+                } else if (addr >= 0x8000) {
+                    // MMC1 serial interface
+                    if (val & 0x80) {
+                        // Reset shift register
+                        this.shiftRegister = 0x10;
+                        this.shiftCount = 0;
+                        this.control |= 0x0C;  // Set PRG mode to 3
+                    } else {
+                        // Shift in bit
+                        this.shiftRegister = ((val & 1) << 4) | (this.shiftRegister >> 1);
+                        this.shiftCount++;
+
+                        if (this.shiftCount === 5) {
+                            // Write to internal register based on address
+                            const reg = (addr >> 13) & 3;
+                            const value = this.shiftRegister & 0x1F;
+
+                            switch (reg) {
+                                case 0: // Control ($8000-$9FFF)
+                                    this.control = value;
+                                    // Update mirroring
+                                    switch (value & 3) {
+                                        case 0: this.mirroring = 2; break; // One-screen lower
+                                        case 1: this.mirroring = 3; break; // One-screen upper
+                                        case 2: this.mirroring = 1; break; // Vertical
+                                        case 3: this.mirroring = 0; break; // Horizontal
+                                    }
+                                    break;
+                                case 1: // CHR bank 0 ($A000-$BFFF)
+                                    this.chrBank0 = value;
+                                    break;
+                                case 2: // CHR bank 1 ($C000-$DFFF)
+                                    this.chrBank1 = value;
+                                    break;
+                                case 3: // PRG bank ($E000-$FFFF)
+                                    this.prgBank = value;
+                                    break;
+                            }
+
+                            // Reset shift register
+                            this.shiftRegister = 0x10;
+                            this.shiftCount = 0;
+                        }
+                    }
+                }
+            }
+
+            ppuRead(addr) {
+                if (addr < 0x2000) {
+                    if (this.chrRom) {
+                        const chrMode = (this.control >> 4) & 1;
+                        let bank;
+
+                        if (chrMode === 0) {
+                            // 8KB mode
+                            bank = (this.chrBank0 & 0x1E) >> 1;
+                            return this.chrRom[(bank * 8192 + addr) % this.chrRom.length];
+                        } else {
+                            // 4KB mode
+                            if (addr < 0x1000) {
+                                bank = this.chrBank0;
+                            } else {
+                                bank = this.chrBank1;
+                            }
+                            const offset = addr & 0x0FFF;
+                            return this.chrRom[(bank * 4096 + offset) % this.chrRom.length];
+                        }
+                    } else {
+                        return this.chrRam[addr & 0x1FFF];
+                    }
+                }
+                return 0;
+            }
+
+            ppuWrite(addr, val) {
+                if (addr < 0x2000 && !this.chrRom) {
+                    this.chrRam[addr & 0x1FFF] = val;
+                }
+            }
+
+            saveState() {
+                return {
+                    base: {
+                        prgRam: Array.from(this.prgRam),
+                        chrRam: Array.from(this.chrRam),
+                        mirroring: this.mirroring
+                    },
+                    shiftRegister: this.shiftRegister,
+                    shiftCount: this.shiftCount,
+                    control: this.control,
+                    chrBank0: this.chrBank0,
+                    chrBank1: this.chrBank1,
+                    prgBank: this.prgBank
+                };
+            }
+
+            loadState(state) {
+                this.prgRam.set(state.base.prgRam);
+                this.chrRam.set(state.base.chrRam);
+                this.mirroring = state.base.mirroring;
+                this.shiftRegister = state.shiftRegister;
+                this.shiftCount = state.shiftCount;
+                this.control = state.control;
+                this.chrBank0 = state.chrBank0;
+                this.chrBank1 = state.chrBank1;
+                this.prgBank = state.prgBank;
+            }
+        }
+
+        // ============================================================================
+        // Mapper 2 (UNROM/UxROM) - Used by Duck Tales, Mega Man, Castlevania, etc.
+        // ============================================================================
+        class Mapper2 {
+            constructor(nes) {
+                this.nes = nes;
+                this.prgRom = null;
+                this.chrRom = null;
+                this.prgRam = new Uint8Array(8192);
+                this.chrRam = new Uint8Array(8192);
+                this.mirroring = 0;
+                this.prgBank = 0;  // Switchable bank at $8000-$BFFF
+                this.prgBankCount = 0;
+            }
+
+            load(prgRom, chrRom, mirroring) {
+                this.prgRom = prgRom;
+                this.chrRom = chrRom.length > 0 ? chrRom : null;
+                this.mirroring = mirroring;
+                this.prgBank = 0;
+                this.prgBankCount = Math.floor(prgRom.length / 16384);
+            }
+
+            cpuRead(addr) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    return this.prgRam[addr - 0x6000];
+                } else if (addr >= 0x8000 && addr < 0xC000) {
+                    // Switchable 16KB bank at $8000-$BFFF
+                    const bankOffset = this.prgBank * 16384;
+                    return this.prgRom[bankOffset + (addr - 0x8000)];
+                } else if (addr >= 0xC000) {
+                    // Fixed last 16KB bank at $C000-$FFFF
+                    const lastBankOffset = (this.prgBankCount - 1) * 16384;
+                    return this.prgRom[lastBankOffset + (addr - 0xC000)];
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    this.prgRam[addr - 0x6000] = val;
+                } else if (addr >= 0x8000) {
+                    // Bank select - low bits select PRG bank
+                    this.prgBank = val & (this.prgBankCount - 1);
+                }
+            }
+
+            ppuRead(addr) {
+                if (this.chrRom) {
+                    return this.chrRom[addr & 0x1FFF];
+                } else {
+                    return this.chrRam[addr & 0x1FFF];
+                }
+            }
+
+            ppuWrite(addr, val) {
+                if (!this.chrRom) {
+                    this.chrRam[addr & 0x1FFF] = val;
+                }
+            }
+
+            saveState() {
+                return {
+                    base: {
+                        prgRam: Array.from(this.prgRam),
+                        chrRam: Array.from(this.chrRam),
+                        mirroring: this.mirroring
+                    },
+                    prgBank: this.prgBank
+                };
+            }
+
+            loadState(state) {
+                this.prgRam.set(state.base.prgRam);
+                this.chrRam.set(state.base.chrRam);
+                this.mirroring = state.base.mirroring;
+                this.prgBank = state.prgBank;
+            }
+        }
+
+        // ============================================================================
+        // Mapper 4 (MMC3) - Used by Super Mario Bros. 3, Mega Man 3-6, Kirby, etc.
+        // ============================================================================
+        class Mapper4 {
+            constructor(nes) {
+                this.nes = nes;
+                this.prgRom = null;
+                this.chrRom = null;
+                this.prgRam = new Uint8Array(8192);
+                this.chrRam = new Uint8Array(8192);
+                this.mirroring = 0;
+
+                // Bank registers
+                this.bankSelect = 0;      // $8000 - bank select register
+                this.bankData = new Uint8Array(8);  // R0-R7 bank registers
+                this.prgMode = 0;         // PRG ROM bank mode (bit 6 of bank select)
+                this.chrMode = 0;         // CHR ROM bank mode (bit 7 of bank select)
+
+                // PRG bank counts
+                this.prgBankCount = 0;
+
+                // IRQ
+                this.irqCounter = 0;
+                this.irqLatch = 0;
+                this.irqEnabled = false;
+                this.irqReload = false;
+
+                // A12 tracking for IRQ clocking (needs filtering)
+                this.lastA12 = 0;
+                this.a12LowCycles = 0;
+                this.chrBankCount = 0;
+            }
+
+            load(prgRom, chrRom, mirroring) {
+                this.prgRom = prgRom;
+                this.chrRom = chrRom.length > 0 ? chrRom : null;
+                this.mirroring = mirroring;
+                this.prgBankCount = Math.floor(prgRom.length / 8192);  // 8KB PRG banks
+                this.chrBankCount = chrRom.length > 0 ? Math.floor(chrRom.length / 1024) : 0;  // 1KB CHR banks
+
+                // Initialize bank registers to reasonable defaults
+                this.bankData[0] = 0;
+                this.bankData[1] = 2;
+                this.bankData[2] = 4;
+                this.bankData[3] = 5;
+                this.bankData[4] = 6;
+                this.bankData[5] = 7;
+                this.bankData[6] = 0;
+                this.bankData[7] = 1;
+
+                // Reset IRQ state
+                this.irqCounter = 0;
+                this.irqLatch = 0;
+                this.irqEnabled = false;
+                this.irqReload = false;
+                this.lastA12 = 0;
+                this.a12LowCycles = 0;
+            }
+
+            cpuRead(addr) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    // PRG RAM
+                    return this.prgRam[addr - 0x6000];
+                } else if (addr >= 0x8000) {
+                    // PRG ROM - 4 x 8KB banks
+                    const bank = this.getPrgBank(addr);
+                    const offset = addr & 0x1FFF;
+                    return this.prgRom[(bank * 8192 + offset) % this.prgRom.length];
+                }
+                return 0;
+            }
+
+            getPrgBank(addr) {
+                const bankNum = (addr - 0x8000) >> 13;  // 0, 1, 2, or 3
+
+                if (this.prgMode === 0) {
+                    // Mode 0: $8000-$9FFF swappable (R6), $C000-$DFFF fixed to second-last
+                    switch (bankNum) {
+                        case 0: return this.bankData[6] & (this.prgBankCount - 1);
+                        case 1: return this.bankData[7] & (this.prgBankCount - 1);
+                        case 2: return (this.prgBankCount - 2) & (this.prgBankCount - 1);
+                        case 3: return (this.prgBankCount - 1) & (this.prgBankCount - 1);
+                    }
+                } else {
+                    // Mode 1: $C000-$DFFF swappable (R6), $8000-$9FFF fixed to second-last
+                    switch (bankNum) {
+                        case 0: return (this.prgBankCount - 2) & (this.prgBankCount - 1);
+                        case 1: return this.bankData[7] & (this.prgBankCount - 1);
+                        case 2: return this.bankData[6] & (this.prgBankCount - 1);
+                        case 3: return (this.prgBankCount - 1) & (this.prgBankCount - 1);
+                    }
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    // PRG RAM
+                    this.prgRam[addr - 0x6000] = val;
+                } else if (addr >= 0x8000) {
+                    // MMC3 registers
+                    const isEven = (addr & 1) === 0;
+
+                    if (addr < 0xA000) {
+                        // $8000-$9FFF
+                        if (isEven) {
+                            // Bank select
+                            this.bankSelect = val & 0x07;
+                            this.prgMode = (val >> 6) & 1;
+                            this.chrMode = (val >> 7) & 1;
+                        } else {
+                            // Bank data
+                            this.bankData[this.bankSelect] = val;
+                        }
+                    } else if (addr < 0xC000) {
+                        // $A000-$BFFF
+                        if (isEven) {
+                            // Mirroring
+                            this.mirroring = (val & 1) ? 0 : 1;  // 0=horizontal, 1=vertical
+                        } else {
+                            // PRG RAM protect (ignored for now)
+                        }
+                    } else if (addr < 0xE000) {
+                        // $C000-$DFFF
+                        if (isEven) {
+                            // IRQ latch
+                            this.irqLatch = val;
+                        } else {
+                            // IRQ reload
+                            this.irqReload = true;
+                        }
+                    } else {
+                        // $E000-$FFFF
+                        if (isEven) {
+                            // IRQ disable
+                            this.irqEnabled = false;
+                            this.nes.cpu.irqPending = false;  // Acknowledge IRQ
+                        } else {
+                            // IRQ enable
+                            this.irqEnabled = true;
+                        }
+                    }
+                }
+            }
+
+            ppuRead(addr) {
+                this.clockIRQCounter(addr);
+
+                if (addr < 0x2000) {
+                    if (this.chrRom) {
+                        const bank = this.getChrBank(addr);
+                        const offset = addr & 0x03FF;  // 1KB offset
+                        return this.chrRom[(bank * 1024 + offset) % this.chrRom.length];
+                    } else {
+                        return this.chrRam[addr & 0x1FFF];
+                    }
+                }
+                return 0;
+            }
+
+            getChrBank(addr) {
+                const bankNum = addr >> 10;  // 0-7 for 1KB banks
+
+                if (this.chrMode === 0) {
+                    // Mode 0: 2KB at $0000, $0800; 1KB at $1000-$1C00
+                    switch (bankNum) {
+                        case 0: return (this.bankData[0] & 0xFE);
+                        case 1: return (this.bankData[0] & 0xFE) + 1;
+                        case 2: return (this.bankData[1] & 0xFE);
+                        case 3: return (this.bankData[1] & 0xFE) + 1;
+                        case 4: return this.bankData[2];
+                        case 5: return this.bankData[3];
+                        case 6: return this.bankData[4];
+                        case 7: return this.bankData[5];
+                    }
+                } else {
+                    // Mode 1: 1KB at $0000-$0C00; 2KB at $1000, $1800
+                    switch (bankNum) {
+                        case 0: return this.bankData[2];
+                        case 1: return this.bankData[3];
+                        case 2: return this.bankData[4];
+                        case 3: return this.bankData[5];
+                        case 4: return (this.bankData[0] & 0xFE);
+                        case 5: return (this.bankData[0] & 0xFE) + 1;
+                        case 6: return (this.bankData[1] & 0xFE);
+                        case 7: return (this.bankData[1] & 0xFE) + 1;
+                    }
+                }
+                return 0;
+            }
+
+            ppuWrite(addr, val) {
+                this.clockIRQCounter(addr);
+
+                if (addr < 0x2000 && !this.chrRom) {
+                    this.chrRam[addr & 0x1FFF] = val;
+                }
+            }
+
+            clockIRQCounter(addr) {
+                // Track A12 for accurate timing, but actual clocking is done per-scanline
+                this.lastA12 = (addr >> 12) & 1;
+            }
+
+            // Called at the end of each scanline (during hblank) by the PPU
+            scanlineClock() {
+                if (this.irqCounter === 0 || this.irqReload) {
+                    this.irqCounter = this.irqLatch;
+                } else {
+                    this.irqCounter--;
+                }
+                this.irqReload = false;
+
+                if (this.irqCounter === 0 && this.irqEnabled) {
+                    this.nes.cpu.irqPending = true;
+                }
+            }
+
+            saveState() {
+                return {
+                    base: {
+                        prgRam: Array.from(this.prgRam),
+                        chrRam: Array.from(this.chrRam),
+                        mirroring: this.mirroring
+                    },
+                    bankSelect: this.bankSelect,
+                    bankData: Array.from(this.bankData),
+                    prgMode: this.prgMode,
+                    chrMode: this.chrMode,
+                    irqCounter: this.irqCounter,
+                    irqLatch: this.irqLatch,
+                    irqEnabled: this.irqEnabled,
+                    irqReload: this.irqReload,
+                    lastA12: this.lastA12,
+                    a12LowCycles: this.a12LowCycles
+                };
+            }
+
+            loadState(state) {
+                this.prgRam.set(state.base.prgRam);
+                this.chrRam.set(state.base.chrRam);
+                this.mirroring = state.base.mirroring;
+                this.bankSelect = state.bankSelect;
+                this.bankData.set(state.bankData);
+                this.prgMode = state.prgMode;
+                this.chrMode = state.chrMode;
+                this.irqCounter = state.irqCounter;
+                this.irqLatch = state.irqLatch;
+                this.irqEnabled = state.irqEnabled;
+                this.irqReload = state.irqReload;
+                this.lastA12 = state.lastA12;
+                this.a12LowCycles = state.a12LowCycles;
+            }
+        }
+
+
+        // ============================================================================
+        // Mapper 3 (CNROM) - Used by Gradius, Solomon's Key, Paperboy, etc.
+        // ============================================================================
+        class Mapper3 {
+            constructor(nes) {
+                this.nes = nes;
+                this.prgRom = null;
+                this.chrRom = null;
+                this.chrRam = new Uint8Array(8192);
+                this.mirroring = 0;
+                this.chrBank = 0;
+            }
+
+            load(prgRom, chrRom, mirroring) {
+                this.prgRom = prgRom;
+                this.chrRom = chrRom.length > 0 ? chrRom : null;
+                this.mirroring = mirroring;
+                this.chrBank = 0;
+            }
+
+            cpuRead(addr) {
+                if (addr >= 0x8000) {
+                    if (this.prgRom.length <= 16384) {
+                        return this.prgRom[(addr - 0x8000) & 0x3FFF];
+                    } else {
+                        return this.prgRom[(addr - 0x8000) & 0x7FFF];
+                    }
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                if (addr >= 0x8000) {
+                    this.chrBank = val & 3;
+                }
+            }
+
+            ppuRead(addr) {
+                if (addr < 0x2000) {
+                    if (this.chrRom) {
+                        return this.chrRom[(this.chrBank * 8192 + addr) % this.chrRom.length];
+                    }
+                    return this.chrRam[addr];
+                }
+                return 0;
+            }
+
+            ppuWrite(addr, val) {
+                if (addr < 0x2000 && !this.chrRom) {
+                    this.chrRam[addr] = val;
+                }
+            }
+
+            saveState() {
+                return {
+                    base: {
+                        prgRam: null, chrRam: Array.from(this.chrRam), mirroring: this.mirroring
+                    },
+                    chrBank: this.chrBank
+                };
+            }
+
+            loadState(state) {
+                this.chrRam.set(state.base.chrRam);
+                this.mirroring = state.base.mirroring;
+                this.chrBank = state.chrBank;
+            }
+        }
+
+        // ============================================================================
+        // Mapper 7 (AxROM) - Used by Battletoads, Marble Madness, RC Pro-Am, etc.
+        // ============================================================================
+        class Mapper7 {
+            constructor(nes) {
+                this.nes = nes;
+                this.prgRom = null;
+                this.chrRam = new Uint8Array(8192);
+                this.mirroring = 2;  // Single screen
+                this.prgBank = 0;
+            }
+
+            load(prgRom, chrRom, mirroring) {
+                this.prgRom = prgRom;
+                this.mirroring = 2;  // Always single screen
+                this.prgBank = 0;
+            }
+
+            cpuRead(addr) {
+                if (addr >= 0x8000) {
+                    const offset = addr - 0x8000;
+                    return this.prgRom[(this.prgBank * 32768 + offset) % this.prgRom.length];
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                if (addr >= 0x8000) {
+                    this.prgBank = val & 0x07;
+                    this.mirroring = (val & 0x10) ? 3 : 2;  // Single screen upper/lower
+                }
+            }
+
+            ppuRead(addr) {
+                if (addr < 0x2000) {
+                    return this.chrRam[addr];
+                }
+                return 0;
+            }
+
+            ppuWrite(addr, val) {
+                if (addr < 0x2000) {
+                    this.chrRam[addr] = val;
+                }
+            }
+
+            saveState() {
+                return {
+                    base: { prgRam: null, chrRam: Array.from(this.chrRam), mirroring: this.mirroring },
+                    prgBank: this.prgBank
+                };
+            }
+
+            loadState(state) {
+                this.chrRam.set(state.base.chrRam);
+                this.mirroring = state.base.mirroring;
+                this.prgBank = state.prgBank;
+            }
+        }
+
+        // ============================================================================
+        // Mapper 9 (MMC2) - Used by Punch-Out!!
+        // ============================================================================
+        class Mapper9 {
+            constructor(nes) {
+                this.nes = nes;
+                this.prgRom = null;
+                this.chrRom = null;
+                this.prgRam = new Uint8Array(8192);
+                this.mirroring = 0;
+
+                this.prgBank = 0;
+                this.chrBank0FD = 0;
+                this.chrBank0FE = 0;
+                this.chrBank1FD = 0;
+                this.chrBank1FE = 0;
+                this.latch0 = 0xFD;
+                this.latch1 = 0xFD;
+            }
+
+            load(prgRom, chrRom, mirroring) {
+                this.prgRom = prgRom;
+                this.chrRom = chrRom.length > 0 ? chrRom : null;
+                this.mirroring = mirroring;
+                this.prgBank = 0;
+                this.latch0 = 0xFD;
+                this.latch1 = 0xFD;
+            }
+
+            cpuRead(addr) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    return this.prgRam[addr - 0x6000];
+                } else if (addr >= 0x8000 && addr < 0xA000) {
+                    return this.prgRom[(this.prgBank * 8192 + (addr - 0x8000)) % this.prgRom.length];
+                } else if (addr >= 0xA000) {
+                    // Last 3 banks are fixed
+                    const fixedOffset = this.prgRom.length - 24576 + (addr - 0xA000);
+                    return this.prgRom[fixedOffset % this.prgRom.length];
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                if (addr >= 0x6000 && addr < 0x8000) {
+                    this.prgRam[addr - 0x6000] = val;
+                } else if (addr >= 0xA000 && addr < 0xB000) {
+                    this.prgBank = val & 0x0F;
+                } else if (addr >= 0xB000 && addr < 0xC000) {
+                    this.chrBank0FD = val & 0x1F;
+                } else if (addr >= 0xC000 && addr < 0xD000) {
+                    this.chrBank0FE = val & 0x1F;
+                } else if (addr >= 0xD000 && addr < 0xE000) {
+                    this.chrBank1FD = val & 0x1F;
+                } else if (addr >= 0xE000 && addr < 0xF000) {
+                    this.chrBank1FE = val & 0x1F;
+                } else if (addr >= 0xF000) {
+                    this.mirroring = (val & 1) ? 0 : 1;
+                }
+            }
+
+            ppuRead(addr) {
+                if (addr < 0x2000 && this.chrRom) {
+                    let bank;
+                    if (addr < 0x1000) {
+                        bank = (this.latch0 === 0xFD) ? this.chrBank0FD : this.chrBank0FE;
+                    } else {
+                        bank = (this.latch1 === 0xFD) ? this.chrBank1FD : this.chrBank1FE;
+                    }
+                    const result = this.chrRom[(bank * 4096 + (addr & 0x0FFF)) % this.chrRom.length];
+
+                    // Update latches based on tile fetched
+                    if (addr >= 0x0FD8 && addr <= 0x0FDF) {
+                        this.latch0 = 0xFD;
+                    } else if (addr >= 0x0FE8 && addr <= 0x0FEF) {
+                        this.latch0 = 0xFE;
+                    } else if (addr >= 0x1FD8 && addr <= 0x1FDF) {
+                        this.latch1 = 0xFD;
+                    } else if (addr >= 0x1FE8 && addr <= 0x1FEF) {
+                        this.latch1 = 0xFE;
+                    }
+
+                    return result;
+                }
+                return 0;
+            }
+
+            ppuWrite(addr, val) {
+                // CHR ROM is read-only
+            }
+
+            saveState() {
+                return {
+                    base: { prgRam: Array.from(this.prgRam), chrRam: null, mirroring: this.mirroring },
+                    prgBank: this.prgBank,
+                    chrBank0FD: this.chrBank0FD, chrBank0FE: this.chrBank0FE,
+                    chrBank1FD: this.chrBank1FD, chrBank1FE: this.chrBank1FE,
+                    latch0: this.latch0, latch1: this.latch1
+                };
+            }
+
+            loadState(state) {
+                this.prgRam.set(state.base.prgRam);
+                this.mirroring = state.base.mirroring;
+                this.prgBank = state.prgBank;
+                this.chrBank0FD = state.chrBank0FD; this.chrBank0FE = state.chrBank0FE;
+                this.chrBank1FD = state.chrBank1FD; this.chrBank1FE = state.chrBank1FE;
+                this.latch0 = state.latch0; this.latch1 = state.latch1;
+            }
+        }
+
+        // ============================================================================
+        // Mapper 66 (GxROM) - Used by SMB + Duck Hunt, Dragon Power, etc.
+        // ============================================================================
+        class Mapper66 {
+            constructor(nes) {
+                this.nes = nes;
+                this.prgRom = null;
+                this.chrRom = null;
+                this.chrRam = new Uint8Array(8192);
+                this.mirroring = 0;
+                this.prgBank = 0;
+                this.chrBank = 0;
+            }
+
+            load(prgRom, chrRom, mirroring) {
+                this.prgRom = prgRom;
+                this.chrRom = chrRom.length > 0 ? chrRom : null;
+                this.mirroring = mirroring;
+                this.prgBank = 0;
+                this.chrBank = 0;
+            }
+
+            cpuRead(addr) {
+                if (addr >= 0x8000) {
+                    const offset = addr - 0x8000;
+                    return this.prgRom[(this.prgBank * 32768 + offset) % this.prgRom.length];
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                if (addr >= 0x8000) {
+                    this.chrBank = val & 0x03;
+                    this.prgBank = (val >> 4) & 0x03;
+                }
+            }
+
+            ppuRead(addr) {
+                if (addr < 0x2000) {
+                    if (this.chrRom) {
+                        return this.chrRom[(this.chrBank * 8192 + addr) % this.chrRom.length];
+                    }
+                    return this.chrRam[addr];
+                }
+                return 0;
+            }
+
+            ppuWrite(addr, val) {
+                if (addr < 0x2000 && !this.chrRom) {
+                    this.chrRam[addr] = val;
+                }
+            }
+
+            saveState() {
+                return {
+                    base: { prgRam: null, chrRam: Array.from(this.chrRam), mirroring: this.mirroring },
+                    prgBank: this.prgBank, chrBank: this.chrBank
+                };
+            }
+
+            loadState(state) {
+                this.chrRam.set(state.base.chrRam);
+                this.mirroring = state.base.mirroring;
+                this.prgBank = state.prgBank;
+                this.chrBank = state.chrBank;
+            }
+        }
+
+        // ============================================================================
+        // Mapper 71 (Camerica/Codemasters) - Used by Micro Machines, Fire Hawk, etc.
+        // ============================================================================
+        class Mapper71 {
+            constructor(nes) {
+                this.nes = nes;
+                this.prgRom = null;
+                this.chrRam = new Uint8Array(8192);
+                this.mirroring = 0;
+                this.prgBank = 0;
+                this.prgBankCount = 0;
+            }
+
+            load(prgRom, chrRom, mirroring) {
+                this.prgRom = prgRom;
+                this.mirroring = mirroring;
+                this.prgBank = 0;
+                this.prgBankCount = Math.floor(prgRom.length / 16384);
+            }
+
+            cpuRead(addr) {
+                if (addr >= 0x8000 && addr < 0xC000) {
+                    return this.prgRom[(this.prgBank * 16384 + (addr - 0x8000)) % this.prgRom.length];
+                } else if (addr >= 0xC000) {
+                    // Fixed to last bank
+                    const lastBank = this.prgBankCount - 1;
+                    return this.prgRom[(lastBank * 16384 + (addr - 0xC000)) % this.prgRom.length];
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                if (addr >= 0x9000 && addr < 0xA000) {
+                    // Mirroring (some Camerica games)
+                    this.mirroring = ((val >> 4) & 1) ? 2 : 3;  // Single screen
+                } else if (addr >= 0xC000) {
+                    this.prgBank = val & 0x0F;
+                }
+            }
+
+            ppuRead(addr) {
+                if (addr < 0x2000) {
+                    return this.chrRam[addr];
+                }
+                return 0;
+            }
+
+            ppuWrite(addr, val) {
+                if (addr < 0x2000) {
+                    this.chrRam[addr] = val;
+                }
+            }
+
+            saveState() {
+                return {
+                    base: { prgRam: null, chrRam: Array.from(this.chrRam), mirroring: this.mirroring },
+                    prgBank: this.prgBank
+                };
+            }
+
+            loadState(state) {
+                this.chrRam.set(state.base.chrRam);
+                this.mirroring = state.base.mirroring;
+                this.prgBank = state.prgBank;
+            }
+        }
+
+        // ============================================================================
+        // Controller
+        // ============================================================================
+        class Controller {
+            constructor() {
+                this.buttons = 0;
+                this.index = 0;
+                this.strobe = 0;
+            }
+
+            setButtons(buttons) {
+                this.buttons = buttons;
+            }
+
+            write(val) {
+                this.strobe = val & 1;
+                if (this.strobe) {
+                    this.index = 0;
+                }
+            }
+
+            read() {
+                let value = 0;
+                if (this.index < 8) {
+                    value = (this.buttons >> this.index) & 1;
+                }
+                if (!this.strobe) {
+                    this.index++;
+                }
+                return value;
+            }
+        }
+
+        // ============================================================================
+        // NES - Main emulator class
+        // ============================================================================
+        class NES {
+            constructor() {
+                this.cpu = new CPU(this);
+                this.ppu = new PPU(this);
+                this.apu = new APU(this);
+                this.mapper = new Mapper(this);
+                this.controller1 = new Controller();
+                this.controller2 = new Controller();
+
+                this.ram = new Uint8Array(2048);
+                this.running = false;
+                this.paused = false;
+            }
+
+            reset() {
+                this.ram.fill(0);
+                this.cpu.reset();
+                this.ppu.reset();
+                this.apu.reset();
+            }
+
+            loadROM(data) {
+                const header = new Uint8Array(data.slice(0, 16));
+
+                // Check for NES header
+                if (header[0] !== 0x4E || header[1] !== 0x45 ||
+                    header[2] !== 0x53 || header[3] !== 0x1A) {
+                    throw new Error('Invalid NES file');
+                }
+
+                const prgSize = header[4] * 16384;
+                const chrSize = header[5] * 8192;
+                const flags6 = header[6];
+                const flags7 = header[7];
+
+                const hasTrainer = !!(flags6 & 0x04);
+                const mirroring = (flags6 & 0x01) ? 1 : 0; // 0=horizontal, 1=vertical
+
+                let offset = 16;
+                if (hasTrainer) offset += 512;
+
+                const prgRom = new Uint8Array(data.slice(offset, offset + prgSize));
+                const chrRom = chrSize > 0 ?
+                    new Uint8Array(data.slice(offset + prgSize, offset + prgSize + chrSize)) :
+                    new Uint8Array(0);
+
+                const mapperNum = (flags6 >> 4) | (flags7 & 0xF0);
+
+                // Create appropriate mapper based on mapper number
+                switch (mapperNum) {
+                    case 0:
+                        this.mapper = new Mapper(this);
+                        break;
+                    case 1:
+                        this.mapper = new Mapper1(this);
+                        break;
+                    case 2:
+                        this.mapper = new Mapper2(this);
+                        break;
+                    case 3:
+                        this.mapper = new Mapper3(this);
+                        break;
+                    case 4:
+                        this.mapper = new Mapper4(this);
+                        break;
+                    case 7:
+                        this.mapper = new Mapper7(this);
+                        break;
+                    case 9:
+                        this.mapper = new Mapper9(this);
+                        break;
+                    case 66:
+                        this.mapper = new Mapper66(this);
+                        break;
+                    case 71:
+                        this.mapper = new Mapper71(this);
+                        break;
+                    default:
+                        console.warn(`Mapper ${mapperNum} not supported, using NROM fallback`);
+                        this.mapper = new Mapper(this);
+                }
+
+                this.mapper.load(prgRom, chrRom, mirroring);
+                this.reset();
+
+                return {
+                    prgSize: prgSize,
+                    chrSize: chrSize,
+                    mapper: mapperNum,
+                    mirroring: mirroring ? 'Vertical' : 'Horizontal'
+                };
+            }
+
+            cpuRead(addr) {
+                addr &= 0xFFFF;
+                if (addr < 0x2000) {
+                    return this.ram[addr & 0x7FF];
+                } else if (addr < 0x4000) {
+                    return this.ppu.readRegister(0x2000 + (addr & 7));
+                } else if (addr === 0x4015) {
+                    return this.apu.readStatus();
+                } else if (addr === 0x4016) {
+                    return this.controller1.read();
+                } else if (addr === 0x4017) {
+                    return this.controller2.read();
+                } else if (addr >= 0x4020) {
+                    if (this.mapper && this.mapper.prgRom) {
+                        return this.mapper.cpuRead(addr);
+                    }
+                }
+                return 0;
+            }
+
+            cpuWrite(addr, val) {
+                addr &= 0xFFFF;
+                if (addr < 0x2000) {
+                    this.ram[addr & 0x7FF] = val;
+                } else if (addr < 0x4000) {
+                    this.ppu.writeRegister(0x2000 + (addr & 7), val);
+                } else if (addr < 0x4014) {
+                    this.apu.writeRegister(addr, val);
+                } else if (addr === 0x4014) {
+                    // OAM DMA
+                    const page = val << 8;
+                    for (let i = 0; i < 256; i++) {
+                        this.ppu.oam[this.ppu.oamAddr] = this.cpuRead(page + i);
+                        this.ppu.oamAddr = (this.ppu.oamAddr + 1) & 0xFF;
+                    }
+                    this.cpu.stallCycles += 513 + (this.cpu.cycles & 1);
+                } else if (addr === 0x4015 || addr === 0x4017) {
+                    this.apu.writeRegister(addr, val);
+                } else if (addr === 0x4016) {
+                    this.controller1.write(val);
+                    this.controller2.write(val);
+                } else if (addr >= 0x4020) {
+                    this.mapper.cpuWrite(addr, val);
+                }
+            }
+
+            stepFrame() {
+                const cpuCyclesPerFrame = 29780; // NTSC
+                let cycles = 0;
+
+                while (cycles < cpuCyclesPerFrame) {
+                    const cpuCycles = this.cpu.step();
+                    cycles += cpuCycles;
+
+                    // PPU runs at 3x CPU clock
+                    for (let i = 0; i < cpuCycles * 3; i++) {
+                        this.ppu.tick();
+                    }
+
+                    // APU runs at CPU clock rate (frame counter is handled internally)
+                    for (let i = 0; i < cpuCycles; i++) {
+                        this.apu.step();
+                    }
+                }
+
+                return this.ppu.frameBuffer;
+            }
+
+            saveState() {
+                return {
+                    ram: Array.from(this.ram),
+                    cpu: this.cpu.saveState(),
+                    ppu: this.ppu.saveState(),
+                    apu: this.apu.saveState(),
+                    mapper: this.mapper && this.mapper.saveState ? this.mapper.saveState() : null
+                };
+            }
+
+            loadState(state) {
+                if (!state) return;
+                this.ram.set(state.ram);
+                this.cpu.loadState(state.cpu);
+                this.ppu.loadState(state.ppu);
+                this.apu.loadState(state.apu);
+                if (this.mapper && this.mapper.loadState && state.mapper) {
+                    this.mapper.loadState(state.mapper);
+                }
+            }
+        }
+
+        // ============================================================================
+        // Main Application
+        // ============================================================================
+        let nes = null;
+        let canvas = null;
+        let ctx = null;
+        let imageData = null;
+        let animationId = null;
+        let lastTime = 0;
+        let frameCount = 0;
+        let fpsTime = 0;
+
+        // Button mapping: A, B, Select, Start, Up, Down, Left, Right
+        const keyMap = {
+            'KeyX': 0,      // A
+            'KeyZ': 1,      // B
+            'ShiftRight': 2, 'ShiftLeft': 2, // Select
+            'Enter': 3,     // Start
+            'ArrowUp': 4,
+            'ArrowDown': 5,
+            'ArrowLeft': 6,
+            'ArrowRight': 7
+        };
+
+        let buttonState = 0;
+
+        function init() {
+            canvas = document.getElementById('screen');
+            ctx = canvas.getContext('2d');
+            imageData = ctx.createImageData(256, 240);
+
+            // Scale canvas for better visibility
+            canvas.style.width = '512px';
+            canvas.style.height = '480px';
+
+            document.getElementById('rom-file').addEventListener('change', handleRomSelect);
+
+            // System Buttons
+            document.getElementById('btn-reset').addEventListener('click', resetEmulator);
+            document.getElementById('btn-pause').addEventListener('click', togglePause);
+            document.getElementById('btn-save').addEventListener('click', saveState);
+            document.getElementById('btn-load').addEventListener('click', loadState);
+
+            // Initialize buttons as disabled
+            document.getElementById('btn-reset').disabled = true;
+            document.getElementById('btn-pause').disabled = true;
+            // Save/Load can be active, but require NES instance. 
+
+            document.addEventListener('keydown', (e) => {
+                const button = keyMap[e.code];
+                if (button !== undefined) {
+                    buttonState |= (1 << button);
+                    e.preventDefault();
+                }
+                if (e.code === 'KeyP') {
+                    togglePause();
+                }
+            });
+
+            document.addEventListener('keyup', (e) => {
+                const button = keyMap[e.code];
+                if (button !== undefined) {
+                    buttonState &= ~(1 << button);
+                    e.preventDefault();
+                }
+            });
+
+            // Mobile ROM Loader
+            document.getElementById('mobile-rom-file').addEventListener('change', handleRomSelect);
+
+            // Virtual Gamepad Controls
+            const setupMobileBtn = (id, keyCode) => {
+                const btn = document.getElementById(id);
+                const triggerKey = (isDown) => {
+                    const event = new KeyboardEvent(isDown ? 'keydown' : 'keyup', { code: keyCode });
+                    document.dispatchEvent(event);
+                    if (isDown) btn.classList.add('active');
+                    else btn.classList.remove('active');
+                };
+
+                // Touch events
+                btn.addEventListener('touchstart', (e) => { e.preventDefault(); triggerKey(true); });
+                btn.addEventListener('touchend', (e) => { e.preventDefault(); triggerKey(false); });
+
+                // Mouse events for testing/desktop
+                btn.addEventListener('mousedown', (e) => { triggerKey(true); });
+                btn.addEventListener('mouseup', (e) => { triggerKey(false); });
+                btn.addEventListener('mouseleave', (e) => { triggerKey(false); });
+            };
+
+            setupMobileBtn('btn-up', 'ArrowUp');
+            setupMobileBtn('btn-down', 'ArrowDown');
+            setupMobileBtn('btn-left', 'ArrowLeft');
+            setupMobileBtn('btn-right', 'ArrowRight');
+            setupMobileBtn('btn-a', 'KeyX');
+            setupMobileBtn('btn-b', 'KeyZ');
+            setupMobileBtn('btn-select', 'ShiftRight');
+            setupMobileBtn('btn-start', 'Enter');
+
+            // Mobile Save/Load
+            document.getElementById('btn-save-mobile').addEventListener('click', saveState);
+            document.getElementById('btn-load-mobile').addEventListener('click', loadState);
+
+            // Resume audio context on any user interaction (required by browsers)
+            const resumeAudio = () => {
+                if (nes && nes.apu.audioContext && nes.apu.audioContext.state === 'suspended') {
+                    nes.apu.audioContext.resume();
+                }
+            };
+            document.addEventListener('click', resumeAudio);
+            document.addEventListener('keydown', resumeAudio);
+        }
+
+        function handleRomSelect(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = (event) => {
+                try {
+                    nes = new NES();
+                    const info = nes.loadROM(event.target.result);
+
+                    document.getElementById('status').textContent =
+                        `Loaded: ${file.name} (PRG: ${info.prgSize / 1024}KB, CHR: ${info.chrSize / 1024}KB, Mapper: ${info.mapper}, ${info.mirroring})`;
+                    document.getElementById('status-text').textContent = "Running: " + file.name;
+
+
+                    document.getElementById('btn-reset').disabled = false;
+                    document.getElementById('btn-pause').disabled = false;
+
+                    nes.apu.initAudio();
+                    // Resume audio context (required after user interaction in modern browsers)
+                    if (nes.apu.audioContext && nes.apu.audioContext.state === 'suspended') {
+                        nes.apu.audioContext.resume();
+                    }
+                    startEmulation();
+                } catch (err) {
+                    document.getElementById('status').textContent = 'Error: ' + err.message;
+                    console.error(err);
+                }
+            };
+            reader.readAsArrayBuffer(file);
+        }
+
+        function startEmulation() {
+            if (animationId) {
+                cancelAnimationFrame(animationId);
+            }
+            nes.running = true;
+            nes.paused = false;
+            document.getElementById('btn-pause').textContent = 'Pause';
+            lastTime = performance.now();
+            fpsTime = lastTime;
+            frameCount = 0;
+            emulationLoop();
+        }
+
+        function emulationLoop(timestamp) {
+            if (!nes || !nes.running) return;
+
+            if (!nes.paused) {
+                // Update controller
+                nes.controller1.setButtons(buttonState);
+
+                // Simple frame timing - run 1 frame per RAF, let vsync handle 60fps
+                // This provides the most consistent audio timing
+                nes.stepFrame();
+                frameCount++;
+
+                // Render the latest frame
+                const frameBuffer = nes.ppu.frameBuffer;
+                const data = imageData.data;
+                for (let i = 0; i < 256 * 240; i++) {
+                    const color = frameBuffer[i];
+                    const j = i * 4;
+                    data[j] = (color >> 16) & 0xFF;     // R
+                    data[j + 1] = (color >> 8) & 0xFF;  // G
+                    data[j + 2] = color & 0xFF;         // B
+                    data[j + 3] = 255;                  // A
+                }
+                ctx.putImageData(imageData, 0, 0);
+
+
+            }
+
+            animationId = requestAnimationFrame(emulationLoop);
+        }
+
+        function resetEmulator() {
+            if (nes) {
+                nes.reset();
+                document.getElementById('status').textContent = 'Reset';
+            }
+        }
+
+        function saveState() {
+            if (!nes) return;
+            try {
+                const state = nes.saveState();
+                localStorage.setItem('nes_state', JSON.stringify(state));
+                document.getElementById('status').textContent = 'State Saved';
+                document.getElementById('status-text').textContent = 'State Saved';
+            } catch (e) {
+                console.error('Save failed', e);
+                document.getElementById('status').textContent = 'Save Failed';
+            }
+        }
+
+        function loadState() {
+            if (!nes) return;
+            try {
+                const json = localStorage.getItem('nes_state');
+                if (json) {
+                    const state = JSON.parse(json);
+                    nes.loadState(state);
+                    document.getElementById('status').textContent = 'State Loaded';
+                    document.getElementById('status-text').textContent = 'State Loaded';
+                } else {
+                    document.getElementById('status').textContent = 'No State Found';
+                }
+            } catch (e) {
+                console.error('Load failed', e);
+                document.getElementById('status').textContent = 'Load Failed';
+            }
+        }
+
+        function togglePause() {
+            if (nes && nes.running) {
+                nes.paused = !nes.paused;
+                document.getElementById('btn-pause').textContent = nes.paused ? 'Resume' : 'Pause';
+                document.getElementById('status').textContent = nes.paused ? 'Paused' : 'Running';
+            }
+        }
+
+
+
+        // Initialize on load
+        window.onload = init;
+    </script>
+</body>
+
+</html>

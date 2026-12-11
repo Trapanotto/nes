@@ -1,0 +1,97 @@
+# NES Emulator (JavaScript)
+
+Ein NES-Emulator, der komplett im Browser läuft. Kein Build-Schritt, keine
+Abhängigkeiten, kein Server: die Seite funktioniert direkt per Doppelklick.
+
+## Starten
+
+1. Den Ordner herunterladen bzw. das Repository klonen.
+2. `index.html` im Browser öffnen (Doppelklick genügt).
+3. Über **Load ROM** (oder per Drag & Drop einer `.nes`-Datei auf die Seite) ein Spiel laden.
+
+Die ROM-Dateien sind **nicht** enthalten. Du musst deine eigenen, legal erworbenen
+`.nes`-Dateien mitbringen.
+
+## Steuerung
+
+### Tastatur
+
+| Taste        | Funktion              |
+|--------------|-----------------------|
+| Pfeiltasten  | D-Pad                 |
+| `Z` / `X`    | B / A                 |
+| `Enter`      | Start                 |
+| `Shift`      | Select                |
+| `P`          | Pause / Weiter        |
+| `R`          | Reset                 |
+| `M`          | Stummschalten         |
+| `F`          | Vollbild              |
+| `F2`         | Spielstand speichern  |
+| `F4`         | Spielstand laden      |
+
+Doppelklick auf das Bild schaltet ebenfalls in den Vollbildmodus um.
+
+### Gamepad (Standard-Mapping, z. B. Xbox-Controller)
+
+| Eingabe                 | NES         |
+|-------------------------|-------------|
+| Button 0 (A)            | A           |
+| Button 2 (X)            | B           |
+| Button 8 / 9 (Back / Start) | Select / Start |
+| D-Pad oder linker Stick | D-Pad       |
+
+Links und rechts bzw. oben und unten gleichzeitig werden nie gemeldet.
+
+### Touch
+
+Auf dem Smartphone erscheinen die Bedienelemente unter dem Bild. Mehrere Finger
+funktionieren gleichzeitig (z. B. D-Pad und A).
+
+## Funktionen
+
+- **Speed unabhängig von der Bildwiederholrate:** Das Spiel läuft mit 60,1 Bilder/s,
+  auch auf 120-Hz- oder 144-Hz-Monitoren. Die aktuelle Geschwindigkeit wird im Statusbereich angezeigt.
+- **Spielstände pro Spiel:** Jedes ROM bekommt seinen eigenen Speicherplatz (Hash der
+  ROM-Datei). Ein Spielstand eines anderen Spiels wird nicht geladen.
+- **Batteriegespeicherte Spielstände (Battery Saves):** Bei Modulen mit Batterie
+  (z. B. The Legend of Zelda) wird der Spielstand im Browser gesichert und beim nächsten Laden wiederhergestellt.
+- **Automatische Pause:** Wechselst du den Tab, pausiert das Spiel und läuft beim Zurückkehren weiter.
+- **Vollbild**, **Stummschalten** und Anzeige von Fehlermeldungen im Statusbereich.
+
+Unterstützte Mapper: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 7 (AxROM),
+9 (MMC2), 66 (GxROM), 71 (Camerica).
+
+Hinweis: Spielstände und Battery Saves liegen im `localStorage` des Browsers. Sie
+bleiben nur im selben Browser und Profil erhalten. Browser-Speicher ist begrenzt. Ist er voll, erscheint eine Meldung.
+
+## Projektstruktur
+
+```
+index.html          Oberfläche (Layout, Bedienelemente, Skript-Einbindung)
+css/style.css       Styling, Responsive Layout, Vollbild- und Touch-Regeln
+js/palette.js       NES-Farbpalette
+js/cpu.js           6502-CPU
+js/ppu.js           Grafikeinheit (PPU), erzeugt den Bildpuffer
+js/apu.js           Audioeinheit (APU), Web-Audio-Ausgabe
+js/mappers.js       Speicher-Mapper (Cartridge-Bankschaltung, PRG-RAM)
+js/controller.js    Controller-Register ($4016/$4017)
+js/nes.js           Emulator-Klasse: ROM laden, Speicherbus, Frame-Schritt, Spielstände
+js/main.js          Browser-Oberfläche: ROM-Laden, Frame-Takt, Eingaben,
+                    Spielstände, Battery Saves, Statusmeldungen
+tools/headless.js   Testharness ohne Browser (Regression, Benchmark, Frame-Dump)
+tools/ui-selftest.js Selbsttest der Oberflächenlogik (Frame-Takt, Speicherung, Tastatur)
+tools/README.md     Beschreibung des Testharness
+```
+
+## Tests
+
+Voraussetzung: Node.js. Alle Befehle werden im Projektwurzelverzeichnis ausgeführt.
+
+- Oberflächen-Selbsttest (ohne ROM nötig):
+  `node tools/ui-selftest.js`
+- Regressionstest gegen gespeicherte Hashes (ROMs liegen im Projektwurzelverzeichnis):
+  `node tools/headless.js --check tools/golden-original.json`
+- Benchmark:
+  `node tools/headless.js --bench`
+
+Weitere Optionen des Harness stehen in `tools/README.md`.

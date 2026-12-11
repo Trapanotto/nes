@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NES Emulator</title>
+    <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="css/style.css">
+</head>
+
+<body>
+    <div class="main-layout">
+        <!-- Mobile ROM Selection Header -->
+        <div class="mobile-header">
+            <label for="mobile-rom-file" class="file-btn mobile">📂 LOAD NES ROM</label>
+            <input type="file" id="mobile-rom-file" accept=".nes" style="display:none;">
+        </div>
+
+        <div class="screen-column">
+            <div class="screen-wrapper">
+                <canvas id="screen" width="256" height="240"></canvas>
+
+            </div>
+        </div>
+
+        <div class="sidebar-column">
+            <div class="header-section">
+                <h1 class="logo">NES Emulator</h1>
+            </div>
+
+            <div class="load-wrapper">
+                <label for="rom-file" class="file-btn">📂 Load ROM</label>
+                <input type="file" id="rom-file" accept=".nes">
+            </div>
+
+            <div class="controls-text">
+                <div class="control-row">
+                    <span class="key">ARROWS</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">Z / X</span> <span class="arrow">→</span> <span class="action">B / A</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">ENTER</span> <span class="arrow">→</span> <span class="action">START</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">SHIFT</span> <span class="arrow">→</span> <span class="action">SELECT</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">P</span> <span class="arrow">→</span> <span class="action">PAUSE</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">R</span> <span class="arrow">→</span> <span class="action">RESET</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">M</span> <span class="arrow">→</span> <span class="action">MUTE</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">F</span> <span class="arrow">→</span> <span class="action">FULL</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">F2</span> <span class="arrow">→</span> <span class="action">SAVE</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">F4</span> <span class="arrow">→</span> <span class="action">LOAD</span>
+                </div>
+            </div>
+
+            <div class="system-controls">
+                <label class="section-label">SYSTEM</label>
+                <div class="sys-btn-row">
+                    <button id="btn-pause" class="sys-btn" disabled>PAUSE</button>
+                    <button id="btn-reset" class="sys-btn" disabled>RESET</button>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-save" class="sys-btn" disabled>SAVE STATE</button>
+                    <button id="btn-load" class="sys-btn" disabled>LOAD STATE</button>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-mute" class="sys-btn">MUTE</button>
+                    <button id="btn-fullscreen" class="sys-btn">FULLSCREEN</button>
+                </div>
+            </div>
+
+            <div class="status-area">
+                <p>Status: <span id="status-text">Load a ROM to start</span></p>
+                <p>Speed: <span id="fps-text">-</span></p>
+                <div id="status" style="display:none;"></div> <!-- Legacy element, no longer written -->
+            </div>
+        </div>
+
+        <div class="mobile-controls" id="mobile-gamepad">
+            <div class="mobile-savestate-controls">
+                <button id="btn-save-mobile" class="sys-btn-mobile-state" disabled>SAVE</button>
+                <button id="btn-load-mobile" class="sys-btn-mobile-state" disabled>LOAD</button>
+            </div>
+            <div class="controls-upper">
+                <div class="dpad">
+                    <button id="btn-up" class="dpad-btn up">▲</button>
+                    <button id="btn-left" class="dpad-btn left">◀</button>
+                    <div class="dpad-center"></div>
+                    <button id="btn-right" class="dpad-btn right">▶</button>
+                    <button id="btn-down" class="dpad-btn down">▼</button>
+                </div>
+
+                <div class="action-buttons">
+                    <button id="btn-b" class="action-btn b">B</button>
+                    <button id="btn-a" class="action-btn a">A</button>
+                </div>
+            </div>
+
+            <div class="system-buttons">
+                <button id="btn-select" class="sys-btn-mobile">SELECT</button>
+                <button id="btn-start" class="sys-btn-mobile">START</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="js/palette.js"></script>
+    <script src="js/cpu.js"></script>
+    <script src="js/ppu.js"></script>
+    <script src="js/apu.js"></script>
+    <script src="js/mappers.js"></script>
+    <script src="js/controller.js"></script>
+    <script src="js/nes.js"></script>
+    <script src="js/main.js"></script>
+</body>
+
+</html>

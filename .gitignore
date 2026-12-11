@@ -1,0 +1,10 @@
+# ROM-Dateien (urheberrechtlich geschuetzt, nicht ins Repository)
+*.nes
+
+# Fremddokumentation
+everynes.txt
+
+# Lokale Werkzeug-Ausgaben
+tools/frames/
+*.wav
+.claude/
