@@ -57,7 +57,7 @@ class NES {
         this.running = false;
         this.paused = false;
         this.mapperClock = false;
-        this.mapperReadLow = false;
+        this.mapperReadLow = false; // mapper has readLow() for $4020-$5FFF
         this.region = 'ntsc';       // 'ntsc' | 'pal'
         this.frameRate = 60.0988;   // video frames per second for the current region
     }
@@ -164,6 +164,8 @@ class NES {
             console.warn(`Mapper ${mapperNum} not supported, using NROM fallback`);
         }
         this.mapper = new (MapperClass || Mapper)(this);
+        // NES 2.0 submapper (0 for iNES 1.0); read by mappers that have variants (19, 85)
+        this.mapper.submapper = (flags7 & 0x0C) === 0x08 ? header[8] >> 4 : 0;
 
         this.mapper.load(prgRom, chrRom, mirroring, fourScreen);
         // Cartridge has battery-backed PRG RAM ($6000-$7FFF) that should persist
@@ -179,6 +181,8 @@ class NES {
         this.ppu.setExtHook(typeof this.mapper.ntFetch === 'function' ? this.mapper : null);
         // Optional readable registers in $4020-$5FFF (MMC5): readLow(addr) returns the value or -1 (open bus)
         this.mapperReadLow = typeof this.mapper.readLow === 'function';
+        // Optional mapper nametable memory (N163 CHR-ROM nametables, see PPU.setNametableMemory)
+        this.ppu.setNametableMemory(this.mapper.ntMem || null);
         const name = opts && opts.name;
         this.setRegion(opts && opts.region && opts.region !== 'auto' ? opts.region : this.detectRegion(header, name));
         this.powerOn();
