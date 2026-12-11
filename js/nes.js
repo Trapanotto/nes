@@ -20,6 +20,22 @@ class NES {
         this.ppuDeadline = 0;
         this.running = false;
         this.paused = false;
+        this.mapperClock = false;
+        this.region = 'ntsc';       // 'ntsc' | 'pal'
+        this.frameRate = 60.0988;   // video frames per second for the current region
+    }
+
+    // Region skeleton: PPU/APU pick up the timing through their own setRegion().
+    setRegion(region) {
+        this.region = region === 'pal' ? 'pal' : 'ntsc';
+        this.frameRate = this.region === 'pal' ? 50.007 : 60.0988;
+        if (this.ppu.setRegion) this.ppu.setRegion(this.region);
+        if (this.apu.setRegion) this.apu.setRegion(this.region);
+    }
+
+    // Returns 'ntsc' or 'pal' for an iNES header (Uint8Array of 16 bytes).
+    detectRegion(header) {
+        return 'ntsc';
     }
 
     reset() {
@@ -31,7 +47,7 @@ class NES {
         this.apu.reset();
     }
 
-    loadROM(data) {
+    loadROM(data, opts) {
         const header = new Uint8Array(data.slice(0, 16));
 
         // Check for NES header
@@ -61,60 +77,26 @@ class NES {
         const mapperNum = (flags6 >> 4) | (flags7 & 0xF0);
 
         // Create appropriate mapper based on mapper number
-        switch (mapperNum) {
-            case 0:
-                this.mapper = new Mapper(this);
-                break;
-            case 1:
-                this.mapper = new Mapper1(this);
-                break;
-            case 2:
-                this.mapper = new Mapper2(this);
-                break;
-            case 3:
-                this.mapper = new Mapper3(this);
-                break;
-            case 4:
-                this.mapper = new Mapper4(this);
-                break;
-            case 7:
-                this.mapper = new Mapper7(this);
-                break;
-            case 9:
-                this.mapper = new Mapper9(this);
-                break;
-            case 66:
-                this.mapper = new Mapper66(this);
-                break;
-            case 71:
-                this.mapper = new Mapper71(this);
-                break;
-            case 11:
-                this.mapper = new Mapper11(this);
-                break;
-            case 34:
-                this.mapper = new Mapper34(this);
-                break;
-            case 87:
-                this.mapper = new Mapper87(this);
-                break;
-            case 206:
-                this.mapper = new Mapper206(this);
-                break;
-            default:
-                console.warn(`Mapper ${mapperNum} not supported, using NROM fallback`);
-                this.mapper = new Mapper(this);
+        // MAPPER_CLASSES (iNES mapper number -> class) is defined at the end of mappers.js
+        const MapperClass = MAPPER_CLASSES[mapperNum];
+        if (!MapperClass) {
+            console.warn(`Mapper ${mapperNum} not supported, using NROM fallback`);
         }
+        this.mapper = new (MapperClass || Mapper)(this);
 
         this.mapper.load(prgRom, chrRom, mirroring, fourScreen);
         // Cartridge has battery-backed PRG RAM ($6000-$7FFF) that should persist
         this.mapper.battery = !!(flags6 & 0x02);
+        // Optional per-instruction hook for mappers with CPU-cycle IRQ counters
+        this.mapperClock = typeof this.mapper.cpuClock === 'function';
+        this.setRegion(opts && opts.region && opts.region !== 'auto' ? opts.region : this.detectRegion(header));
         this.reset();
 
         return {
             prgSize: prgSize,
             chrSize: chrSize,
             mapper: mapperNum,
+            region: this.region,
             mirroring: mirroring === 4 ? 'Four-screen' : mirroring ? 'Vertical' : 'Horizontal'
         };
     }
@@ -214,6 +196,8 @@ class NES {
             for (let i = 0; i < cpuCycles; i++) {
                 apu.step();
             }
+
+            if (this.mapperClock) this.mapper.cpuClock(cpuCycles);
         }
         ppu.frameReady = false;
 

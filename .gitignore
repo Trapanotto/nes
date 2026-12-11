@@ -8,3 +8,6 @@ everynes.txt
 tools/frames/
 *.wav
 .claude/
+
+# Heruntergeladene Test-ROMs (github.com/christopherpow/nes-test-roms)
+test-roms/

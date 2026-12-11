@@ -738,3 +738,22 @@ class Mapper206 extends Mapper4 {
     scanlineClock() {}
     loadRegs(r) { super.loadRegs(r); this.prgRamEnabled = false; this.prgMode = 0; this.chrMode = 0; }
 }
+
+// ============================================================================
+// Mapper registry: iNES mapper number -> class (used by NES.loadROM)
+// ============================================================================
+const MAPPER_CLASSES = {
+    0: Mapper,
+    1: Mapper1,
+    2: Mapper2,
+    3: Mapper3,
+    4: Mapper4,
+    7: Mapper7,
+    9: Mapper9,
+    11: Mapper11,
+    34: Mapper34,
+    66: Mapper66,
+    71: Mapper71,
+    87: Mapper87,
+    206: Mapper206
+};
