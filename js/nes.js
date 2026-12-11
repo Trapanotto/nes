@@ -249,6 +249,13 @@ class NES {
     // Written disk data as a compact JSON-able diff against the loaded image (null: unchanged)
     getDiskChanges() { return this.isFDS() ? this.mapper.getDiskChanges() : null; }
     setDiskChanges(diff) { return this.isFDS() ? this.mapper.setDiskChanges(diff) : false; }
+    // Replaces the disk contents with an .fds image of the same disk (e.g. an exported one); false if it does
+    // not fit (other side count, or more data than the loaded image has room for)
+    setDiskData(data) {
+        if (!this.isFDS()) return false;
+        const sides = MapperFDS.parseImage(data instanceof Uint8Array ? data : new Uint8Array(data));
+        return !!sides && this.mapper.setDiskImage(sides);
+    }
 
     // ---------------------------------------------------------------- PPU / APU catch-up
     // PPU dot count that corresponds to the start of CPU cycle c
@@ -423,7 +430,7 @@ class NES {
     // ---------------------------------------------------------------- save states
     saveState() {
         return {
-            ram: Array.from(this.ram),
+            ram: stateArray(this.ram),
             cpu: this.cpu.saveState(),
             ppu: this.ppu.saveState(),
             apu: this.apu.saveState(),
@@ -433,6 +440,18 @@ class NES {
                 ppuBaseCycle: this.ppuBaseCycle, ppuBaseDot: this.ppuBaseDot
             }
         };
+    }
+
+    // The same state as saveState(), but with typed-array copies instead of plain arrays (see STATE_SNAPSHOT
+    // in mappers.js): several times faster, meant for frequent in-memory snapshots (rewind), not for JSON.
+    // loadState() takes both forms. A mapper that still returns plain arrays simply stays on the slow path.
+    saveSnapshot() {
+        STATE_SNAPSHOT.raw = true;
+        try {
+            return this.saveState();
+        } finally {
+            STATE_SNAPSHOT.raw = false;
+        }
     }
 
     loadState(state) {

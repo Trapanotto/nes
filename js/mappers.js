@@ -13,6 +13,16 @@
 // Mirroring values: 0=horizontal 1=vertical 2=single-screen lower
 // 3=single-screen upper 4=four-screen.
 // ============================================================================
+
+// Savestate arrays (used by mappers.js, ppu.js and nes.js). saveState() returns
+// plain arrays (JSON, files, localStorage). NES.saveSnapshot() sets
+// STATE_SNAPSHOT.raw for the duration of one saveState() call: the same state
+// then carries typed-array copies (no per-element conversion), which is what
+// makes frequent rewind snapshots cheap. loadState() accepts both forms.
+var STATE_SNAPSHOT = { raw: false };
+function stateArray(a) { return STATE_SNAPSHOT.raw ? a.slice() : Array.from(a); }
+function isStateArray(a) { return Array.isArray(a) || ArrayBuffer.isView(a); }
+
 class Mapper {
     constructor(nes) {
         this.nes = nes;
@@ -137,17 +147,17 @@ class Mapper {
     saveBase() {
         return {
             mapper: this.id,
-            prgRam: Array.from(this.prgRam),
-            chrRam: this.chrWritable ? Array.from(this.chrRam) : null,
+            prgRam: stateArray(this.prgRam),
+            chrRam: this.chrWritable ? stateArray(this.chrRam) : null,
             mirroring: this.mirroring
         };
     }
 
     // Returns false (and changes nothing) if the state is not ours.
     loadBase(s) {
-        if (!s || s.mapper !== this.id || !Array.isArray(s.prgRam) || s.prgRam.length !== this.prgRam.length) return false;
+        if (!s || s.mapper !== this.id || !isStateArray(s.prgRam) || s.prgRam.length !== this.prgRam.length) return false;
         if (s.chrRam !== null && s.chrRam !== undefined &&
-            (!Array.isArray(s.chrRam) || s.chrRam.length !== this.chrRam.length)) return false;
+            (!isStateArray(s.chrRam) || s.chrRam.length !== this.chrRam.length)) return false;
         this.prgRam.set(s.prgRam);
         if (s.chrRam && this.chrWritable) this.chrRam.set(s.chrRam);
         const m = s.mirroring | 0;
@@ -501,7 +511,7 @@ class Mapper4 extends Mapper {
 
     saveRegs() {
         return {
-            bankSelect: this.bankSelect, bankData: Array.from(this.bankData),
+            bankSelect: this.bankSelect, bankData: stateArray(this.bankData),
             prgMode: this.prgMode, chrMode: this.chrMode,
             irqCounter: this.irqCounter, irqLatch: this.irqLatch,
             irqEnabled: this.irqEnabled, irqReload: this.irqReload,
@@ -1088,7 +1098,7 @@ class MapperVRC24 extends Mapper {
     }
 
     saveRegs() {
-        return { prgReg: this.prgReg.slice(), chrReg: Array.from(this.chrReg), swapMode: this.swapMode,
+        return { prgReg: this.prgReg.slice(), chrReg: stateArray(this.chrReg), swapMode: this.swapMode,
             prgRamEnabled: this.prgRamEnabled, irq: this.irq.save() };
     }
 
@@ -1578,7 +1588,7 @@ class Mapper5 extends Mapper {
         return {
             prgMode: this.prgMode, chrMode: this.chrMode, prot1: this.prot1, prot2: this.prot2,
             exMode: this.exMode, ntMap: this.ntMap, fillTile: this.fillTile, fillAttr: this.fillAttr,
-            prgReg: Array.from(this.prgReg), chrRegs: Array.from(this.chrRegs), chrHi: this.chrHi, lastB: this.lastB,
+            prgReg: stateArray(this.prgReg), chrRegs: stateArray(this.chrRegs), chrHi: this.chrHi, lastB: this.lastB,
             mulA: this.mulA, mulB: this.mulB,
             tileMode: this.tileMode, tileOff: this.tileOff, tilePal: this.tilePal, tileFy: this.tileFy,
             splitCtl: this.splitCtl, splitScroll: this.splitScroll, splitBank: this.splitBank,
@@ -1586,7 +1596,7 @@ class Mapper5 extends Mapper {
             inFrame: this.inFrame, irqCounter: this.irqCounter, lastDetect: this.lastDetect,
             audio: { p1: this.pulse1.save(), p2: this.pulse2.save(), pcm: this.pcm, pcmIrqEn: this.pcmIrqEn,
                 pcmTrip: this.pcmTrip, pcmMode: this.pcmMode, apuPar: this.apuPar, frameCnt: this.frameCnt },
-            exram: Array.from(this.exram), ramHi: Array.from(this.ramAll.subarray(8192))
+            exram: stateArray(this.exram), ramHi: stateArray(this.ramAll.subarray(8192))
         };
     }
 
@@ -1615,9 +1625,9 @@ class Mapper5 extends Mapper {
         this.frameCnt = (fc >= 1 && fc <= MMC5_FRAME_CYCLES) ? fc : MMC5_FRAME_CYCLES;
         this.mixAudio();
         this.exram.fill(0);
-        if (Array.isArray(r.exram) && r.exram.length === 1024) this.exram.set(r.exram);
+        if (isStateArray(r.exram) && r.exram.length === 1024) this.exram.set(r.exram);
         this.ramAll.fill(0, 8192);
-        if (Array.isArray(r.ramHi) && r.ramHi.length === 65536 - 8192) this.ramAll.set(r.ramHi, 8192);
+        if (isStateArray(r.ramHi) && r.ramHi.length === 65536 - 8192) this.ramAll.set(r.ramHi, 8192);
     }
 }
 
@@ -1810,7 +1820,7 @@ class MapperVRC6 extends Mapper {
     cpuClock(cycles) { this.irq.clock(cycles); this.audioClock(cycles); }
 
     saveRegs() {
-        return { prg16: this.prg16, prg8: this.prg8, chrReg: Array.from(this.chrReg),
+        return { prg16: this.prg16, prg8: this.prg8, chrReg: stateArray(this.chrReg),
             b003: this.b003, irq: this.irq.save(),
             audio: { halt: this.audioHalt, shift: this.audioShift,
                 p1: this.pulse1.save(), p2: this.pulse2.save(), saw: this.saw.save() } };
@@ -1940,7 +1950,7 @@ class Sunsoft5BAudio {
         this.mix();
     }
     save() {
-        return { sel: this.sel, regs: Array.from(this.regs), div: this.div, cnt: this.cnt.slice(),
+        return { sel: this.sel, regs: stateArray(this.regs), div: this.div, cnt: this.cnt.slice(),
             phase: this.phase.slice(), noiseCnt: this.noiseCnt, lfsr: this.lfsr,
             env: { cnt: this.envCnt, step: this.envStep, attack: this.envAttack, hold: this.envHold, alt: this.envAlt, holding: this.envHolding } };
     }
@@ -2037,7 +2047,7 @@ class Mapper69 extends Mapper {
     }
 
     saveRegs() {
-        return { command: this.command, chrReg: Array.from(this.chrReg), prgReg: Array.from(this.prgReg),
+        return { command: this.command, chrReg: stateArray(this.chrReg), prgReg: stateArray(this.prgReg),
             lowReg: this.lowReg, irqCtl: this.irqCtl, irqCounter: this.irqCounter, audio: this.audio.save() };
     }
 
@@ -2174,7 +2184,7 @@ class Namco163Audio {
     }
 
     save() {
-        return { addr: this.addr, autoInc: this.autoInc, cur: this.cur, div: this.div, out: Array.from(this.out) };
+        return { addr: this.addr, autoInc: this.autoInc, cur: this.cur, div: this.div, out: stateArray(this.out) };
     }
 
     load(s) {
@@ -2299,9 +2309,9 @@ class Mapper19 extends Mapper {
     audioOutput() { return this.audio.level; }
 
     saveRegs() {
-        return { prgReg: Array.from(this.prgReg), chrReg: Array.from(this.chrReg), ntReg: Array.from(this.ntReg),
+        return { prgReg: stateArray(this.prgReg), chrReg: stateArray(this.chrReg), ntReg: stateArray(this.ntReg),
             e800: this.e800, wp: this.wp, irqCounter: this.irqCounter, irqEnabled: this.irqEnabled,
-            soundOff: this.audio.disabled, soundRam: Array.from(this.audio.ram), audio: this.audio.save() };
+            soundOff: this.audio.disabled, soundRam: stateArray(this.audio.ram), audio: this.audio.save() };
     }
 
     loadRegs(r) {
@@ -2310,7 +2320,7 @@ class Mapper19 extends Mapper {
         for (let i = 0; i < 4; i++) this.ntReg[i] = (r.ntReg && r.ntReg[i]) & 0xFF;
         this.e800 = r.e800 & 0xC0; this.wp = r.wp & 0xFF;
         this.irqCounter = r.irqCounter & 0x7FFF; this.irqEnabled = !!r.irqEnabled;
-        if (Array.isArray(r.soundRam) && r.soundRam.length === 128) this.audio.ram.set(r.soundRam);
+        if (isStateArray(r.soundRam) && r.soundRam.length === 128) this.audio.ram.set(r.soundRam);
         this.audio.load(r.audio);
         this.audio.disabled = !!r.soundOff;
         this.audio.mix();
@@ -2553,8 +2563,8 @@ class Vrc7Audio {
     }
 
     save() {
-        return { regs: Array.from(this.regs), sel: this.sel, phase: Array.from(this.phase), env: Array.from(this.env),
-            stage: Array.from(this.stage), fb1: Array.from(this.fb1), fb2: Array.from(this.fb2),
+        return { regs: stateArray(this.regs), sel: this.sel, phase: stateArray(this.phase), env: stateArray(this.env),
+            stage: stateArray(this.stage), fb1: stateArray(this.fb1), fb2: stateArray(this.fb2),
             amCnt: this.amCnt, pmCnt: this.pmCnt, div: this.div, level: this.level };
     }
 
@@ -2656,7 +2666,7 @@ class Mapper85 extends Mapper {
     cpuClock(cycles) { this.irq.clock(cycles); this.audioClock(cycles); }
 
     saveRegs() {
-        return { prgReg: Array.from(this.prgReg), chrReg: Array.from(this.chrReg), ctrl: this.ctrl, irq: this.irq.save(),
+        return { prgReg: stateArray(this.prgReg), chrReg: stateArray(this.chrReg), ctrl: this.ctrl, irq: this.irq.save(),
             audio: this.audio.save() };
     }
 
@@ -2950,7 +2960,7 @@ class FdsAudio {
     save() {
         const s = {};
         for (const k of FdsAudio.KEYS) s[k] = this[k];
-        s.wave = fdsToB64(this.wave); s.modTable = Array.from(this.modTable);
+        s.wave = fdsToB64(this.wave); s.modTable = stateArray(this.modTable);
         return s;
     }
 
@@ -2960,7 +2970,7 @@ class FdsAudio {
         for (const k of FdsAudio.KEYS) if (typeof s[k] === 'number') this[k] = s[k];
         const w = fdsFromB64(s.wave);
         if (w && w.length === 64) this.wave.set(w);
-        if (Array.isArray(s.modTable)) for (let i = 0; i < 32; i++) this.modTable[i] = s.modTable[i] & 7;
+        if (isStateArray(s.modTable)) for (let i = 0; i < 32; i++) this.modTable[i] = s.modTable[i] & 7;
     }
 }
 FdsAudio.KEYS = ['volCtl', 'volGain', 'volTimer', 'modCtl', 'modGain', 'modTimer', 'freq', 'r4083', 'modFreq', 'r4087',
@@ -2978,6 +2988,8 @@ class MapperFDS extends Mapper {
         this.streams = [];         // per side: current stream (written to by the game)
         this.writeProtect = false;
         this.diskWrites = 0;       // bytes written to any disk side so far (front end: "dirty" check)
+        this.diskVersion = 0;      // bumped whenever a stream byte changes (getDiskChanges cache)
+        this.diffCache = null;
         this.reset();
     }
 
@@ -3077,6 +3089,7 @@ class MapperFDS extends Mapper {
         this.orig = sides.map(s => MapperFDS.buildStream(s));
         this.streams = this.orig.map(s => s.slice());
         this.diskWrites = 0;
+        this.diskVersion++;
         this.reset();
         this.updateBanks();
         this.side = 0;                                 // disk 1 side A inserted at power-on
@@ -3315,7 +3328,7 @@ class MapperFDS extends Mapper {
                 this.crcCount++;
             }
             if (inside && !this.writeProtect) {
-                if (s[this.pos] !== out) { s[this.pos] = out; }
+                if (s[this.pos] !== out) { s[this.pos] = out; this.diskVersion++; }
                 this.diskWrites++;
             }
         }
@@ -3341,6 +3354,16 @@ class MapperFDS extends Mapper {
 
     // Changed byte runs of the streams against the loaded image (null: nothing changed).
     // {v: 1, sides: [{side, len, runs: [[offset, base64], ...]}]}; runs closer than 16 bytes are merged.
+    // Same, cached: the diff only changes when the game changes a stream byte (diskVersion). Used by the
+    // rewind snapshots (every few frames), which must not scan both disk sides each time.
+    getDiskChangesCached() {
+        const c = this.diffCache;
+        if (c && c.version === this.diskVersion && c.streams === this.streams) return c.diff;
+        const diff = this.getDiskChanges();
+        this.diffCache = { version: this.diskVersion, streams: this.streams, diff };
+        return diff;
+    }
+
     getDiskChanges() {
         const sides = [];
         this.streams.forEach((s, i) => {
@@ -3374,6 +3397,26 @@ class MapperFDS extends Mapper {
             }
         }
         this.streams = next;
+        this.diskVersion++;
+        return true;
+    }
+
+    // Replaces the disk contents with the sides of an .fds image of the same game (front end: import of an
+    // exported disk). Every side must exist in the loaded image and fit into its stream; false (and no change)
+    // otherwise. The streams keep the length of the loaded image, so getDiskChanges() stays compatible.
+    setDiskImage(sides) {
+        if (!Array.isArray(sides) || sides.length !== this.orig.length) return false;
+        const next = [];
+        for (let i = 0; i < sides.length; i++) {
+            const built = MapperFDS.buildStream(sides[i]);
+            const len = this.orig[i].length;
+            for (let p = len; p < built.length; p++) if (built[p] !== 0) return false;   // does not fit
+            const s = new Uint8Array(len);
+            s.set(built.subarray(0, len));
+            next.push(s);
+        }
+        this.streams = next;
+        this.diskVersion++;
         return true;
     }
 
@@ -3386,13 +3429,16 @@ class MapperFDS extends Mapper {
     }
 
     saveState() {
-        return { mapper: this.id, ram: fdsToB64(this.prgRam), chr: fdsToB64(this.chrRam), mirroring: this.mirroring,
-            sides: this.streams.length, regs: this.saveRegs(), disk: this.getDiskChanges() };
+        const raw = STATE_SNAPSHOT.raw;
+        return { mapper: this.id, ram: raw ? this.prgRam.slice() : fdsToB64(this.prgRam),
+            chr: raw ? this.chrRam.slice() : fdsToB64(this.chrRam), mirroring: this.mirroring,
+            sides: this.streams.length, regs: this.saveRegs(), disk: raw ? this.getDiskChangesCached() : this.getDiskChanges() };
     }
 
     loadState(s) {
         if (!s || s.mapper !== this.id || s.sides !== this.streams.length) return false;
-        const ram = fdsFromB64(s.ram), chr = fdsFromB64(s.chr);
+        const ram = ArrayBuffer.isView(s.ram) ? s.ram : fdsFromB64(s.ram);
+        const chr = ArrayBuffer.isView(s.chr) ? s.chr : fdsFromB64(s.chr);
         if (!ram || ram.length !== this.prgRam.length || !chr || chr.length !== this.chrRam.length) return false;
         if (!this.setDiskChanges(s.disk || null)) return false;
         this.prgRam.set(ram);
