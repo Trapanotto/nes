@@ -26,10 +26,15 @@ Die ROM-Dateien sind **nicht** enthalten. Du musst deine eigenen, legal erworben
 | `R`          | Reset                 |
 | `M`          | Stummschalten         |
 | `F`          | Vollbild              |
-| `F2`         | Spielstand speichern  |
-| `F4`         | Spielstand laden      |
+| `F2`         | Spielstand im gewählten Slot speichern |
+| `F4`         | Spielstand aus dem gewählten Slot laden |
+| `,` / `.`    | Spielstand-Slot wechseln |
+| `Tab` (halten) | Schnellvorlauf      |
+| `V`          | Schnellvorlauf an / aus |
+| Rücktaste (halten) | Zurückspulen    |
 
-Doppelklick auf das Bild schaltet ebenfalls in den Vollbildmodus um.
+Doppelklick auf das Bild schaltet ebenfalls in den Vollbildmodus um. Alle Tasten sind
+Standardbelegungen und lassen sich unter **OPTIONEN → Steuerung** ändern.
 
 Für **Spieler 2** (Controller 2) gibt es eigene Tasten, die sich nicht mit Spieler 1 überschneiden:
 
@@ -48,6 +53,7 @@ Für **Spieler 2** (Controller 2) gibt es eigene Tasten, die sich nicht mit Spie
 | Button 2 (X)            | B           |
 | Button 8 / 9 (Back / Start) | Select / Start |
 | D-Pad oder linker Stick | D-Pad       |
+| RB / LB                 | Schnellvorlauf / Zurückspulen |
 
 Links und rechts bzw. oben und unten gleichzeitig werden nie gemeldet.
 
@@ -71,7 +77,19 @@ funktionieren gleichzeitig (z. B. D-Pad und A).
   Laden des Spiels wieder verwendet. Wird die Region während eines laufenden Spiels geändert,
   wirkt sie sofort; das Spiel startet dabei neu bzw. wird zurückgesetzt.
 - **Spielstände pro Spiel:** Jedes ROM bekommt seinen eigenen Speicherplatz (Hash der
-  ROM-Datei). Ein Spielstand eines anderen Spiels wird nicht geladen.
+  ROM-Datei) mit acht Slots. Ein Spielstand eines anderen Spiels wird nicht geladen. Der frühere
+  einzelne Spielstand wird zu Slot 1.
+- **Export und Import:** Spielstände lassen sich als `.nesstate`-Datei exportieren und wieder
+  importieren (auch per Drag & Drop); der Import prüft, ob die Datei zum geladenen Spiel gehört.
+  Battery Saves gibt es als `.sav` (Rohdaten, mit anderen Emulatoren austauschbar), beschriebene
+  FDS-Disketten als `.fds`.
+- **Frei belegbare Steuerung:** Tasten und Gamepad-Knöpfe werden unter **OPTIONEN → Steuerung**
+  belegt (Feld anklicken, Taste drücken; `Entf` löscht, `Esc` bricht ab). Die Belegung wird im
+  Browser gespeichert. Der linke Stick wirkt immer als D-Pad.
+- **Schnellvorlauf und Zurückspulen:** Schnellvorlauf mit 2x bis MAX, Zurückspulen bis 120 s
+  (Standard 30 s, abschaltbar), einstellbar unter **OPTIONEN → Ton & Tempo**. Beides läuft ohne Ton.
+- **Anzeigeoptionen:** quadratische oder TV-Pixel (8:7), ganzzahlige Skalierung, Glättung,
+  Scanlines, Overscan ausblenden. Dazu ein Lautstärkeregler.
 - **Batteriegespeicherte Spielstände (Battery Saves):** Bei Modulen mit Batterie
   (z. B. The Legend of Zelda) wird der Spielstand im Browser gesichert und beim nächsten Laden wiederhergestellt.
 - **Automatische Pause:** Wechselst du den Tab, pausiert das Spiel und läuft beim Zurückkehren weiter.
@@ -90,7 +108,8 @@ inklusive Rauschen und Hüllkurve), MMC5 (Mapper 5, Pulskanäle und PCM), Namco 
 VRC7 (Mapper 85) und das Famicom Disk System. Der FM-Klang des VRC7 ist eine Näherung und nicht die
 exakte Nachbildung des Chips. Bei MMC5 werden Battery Saves nur für die ersten 8 KB des PRG-RAM gesichert.
 
-Hinweis: Spielstände und Battery Saves liegen im `localStorage` des Browsers. Sie
+Hinweis: Spielstände liegen in der IndexedDB des Browsers (ersatzweise im `localStorage`),
+Battery Saves, FDS-Disketten und Einstellungen im `localStorage`. Sie
 bleiben nur im selben Browser und Profil erhalten. Browser-Speicher ist begrenzt. Ist er voll, erscheint eine Meldung.
 
 ## Famicom Disk System
@@ -113,10 +132,15 @@ js/apu.js           Audioeinheit (APU), Web-Audio-Ausgabe
 js/mappers.js       Speicher-Mapper (Cartridge-Bankschaltung, PRG-RAM)
 js/controller.js    Controller-Register ($4016/$4017)
 js/nes.js           Emulator-Klasse: ROM laden, Speicherbus, Frame-Schritt, Spielstände
+js/input.js         Tasten- und Gamepad-Belegung
+js/storage.js       Spielstand-Slots (IndexedDB / localStorage), Export und Import
+js/rewind.js        Rückspulpuffer (komprimierte Snapshots)
+js/dialogs.js       Dialoge für Spielstände und Optionen
 js/main.js          Browser-Oberfläche: ROM-Laden, Frame-Takt, Eingaben,
                     Spielstände, Battery Saves, Statusmeldungen
 tools/headless.js            Testharness ohne Browser (Regression, Benchmark, Frame-Dump)
-tools/ui-selftest.js         Selbsttest der Oberflächenlogik (Frame-Takt, Speicherung, Tastatur)
+tools/ui-selftest.js         Selbsttest der Oberflächenlogik (Frame-Takt, Slots, Import, Belegung, Vor-/Rücklauf, Anzeige)
+tools/snapshot-selftest.js   Prüft für alle Mapper, dass der schnelle Snapshot-Pfad denselben Zustand liefert wie saveState
 tools/mapper-selftest.js     Selbsttest der Mapper (Spezifikationstests, Vergleich mit mappers.orig.js)
 tools/expaudio-selftest.js   Selbsttest der Erweiterungs-Audiokanäle (VRC6, Sunsoft 5B) über den echten Audio-Pfad
 tools/mmc5-selftest.js       Selbsttest für MMC5 (Bankschaltung, Rendering, Scanline-IRQ, Audio)
@@ -147,6 +171,8 @@ Voraussetzung: Node.js. Alle Befehle werden im Projektwurzelverzeichnis ausgefü
   `node tools/n163-vrc7-selftest.js`
 - FDS-Selbsttest (ohne ROM nötig; mit `--fds-bios <Datei>` zusätzlich ein End-to-End-Test mit deinem BIOS):
   `node tools/fds-selftest.js`
+- Snapshot-Selbsttest für das Zurückspulen (ohne ROM nötig):
+  `node tools/snapshot-selftest.js`
 - Regressionstest gegen gespeicherte Hashes (ROMs liegen im Projektwurzelverzeichnis):
   `node tools/headless.js --check tools/golden.json`
 - Test-ROM-Runner (benötigt die Test-ROM-Sammlung, siehe unten):

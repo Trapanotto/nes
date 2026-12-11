@@ -136,3 +136,5 @@ Note: `power_up_palette`, `oam_stress` and `oam_read` are PASS in `testroms-base
 CPU/PPU alignments. The four `dmc_tests` ROMs are audible-only and stay UNKNOWN. `mmc5test/mmc5test.nes` has no
 documentation and stays UNKNOWN; `mmc5test_v2` (4 button states) and `exram/mmc5exram.nes` are judged by eye-checked
 frame hashes (`known`). The `5/6` MMC3 pairs are revision-exclusive (at most one can pass).
+
+`node tools/snapshot-selftest.js` checks for every mapper and the FDS that the fast snapshot path (`nes.saveSnapshot` plus the rewind buffer in `js/rewind.js`) restores the same state as `saveState`/JSON. `tools/ui-selftest.js` also covers save slots and migration of the old single save, state import validation, key/gamepad binding, fast-forward/rewind pacing and display settings.
