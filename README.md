@@ -78,7 +78,10 @@ funktionieren gleichzeitig (z. B. D-Pad und A).
 - **Vollbild**, **Stummschalten** und Anzeige von Fehlermeldungen im Statusbereich.
 
 Unterstützte Mapper: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 7 (AxROM),
-9 (MMC2), 66 (GxROM), 71 (Camerica).
+9 (MMC2), 10 (MMC4), 11 (Color Dreams), 21, 22, 23, 25 (VRC2/VRC4), 24, 26 (VRC6),
+34 (BNROM / NINA-001), 66 (GxROM), 69 (Sunsoft FME-7), 71 (Camerica), 87, 206 (DxROM / Namco 108).
+
+Nicht implementiert sind die Erweiterungs-Audiokanäle von VRC6 und Sunsoft 5B sowie MMC5.
 
 Hinweis: Spielstände und Battery Saves liegen im `localStorage` des Browsers. Sie
 bleiben nur im selben Browser und Profil erhalten. Browser-Speicher ist begrenzt. Ist er voll, erscheint eine Meldung.
@@ -97,9 +100,16 @@ js/controller.js    Controller-Register ($4016/$4017)
 js/nes.js           Emulator-Klasse: ROM laden, Speicherbus, Frame-Schritt, Spielstände
 js/main.js          Browser-Oberfläche: ROM-Laden, Frame-Takt, Eingaben,
                     Spielstände, Battery Saves, Statusmeldungen
-tools/headless.js   Testharness ohne Browser (Regression, Benchmark, Frame-Dump)
-tools/ui-selftest.js Selbsttest der Oberflächenlogik (Frame-Takt, Speicherung, Tastatur)
-tools/README.md     Beschreibung des Testharness
+tools/headless.js            Testharness ohne Browser (Regression, Benchmark, Frame-Dump)
+tools/ui-selftest.js         Selbsttest der Oberflächenlogik (Frame-Takt, Speicherung, Tastatur)
+tools/mapper-selftest.js     Selbsttest der Mapper (Spezifikationstests, Vergleich mit mappers.orig.js)
+tools/testroms.js            Runner für die öffentliche Test-ROM-Sammlung (PASS / FAIL / ...)
+tools/testroms.json          Manifest der Test-ROMs (Erkennungsmethode, Frame-Limits, Ausnahmen)
+tools/testroms-baseline.json Gespeicherter Status pro Test-ROM (für `--compare`)
+tools/golden.json            Referenz-Hashes für die Regression (`headless.js --check`)
+tools/audio-dump.js          Schreibt die Audioausgabe eines ROMs als WAV-Datei und analysiert sie
+tools/lib-load.js            Lädt den Kern aus `js/` in einen vm-Kontext mit Fake-DOM (von headless.js und testroms.js genutzt)
+tools/README.md              Beschreibung des Testharness
 ```
 
 ## Tests
@@ -108,9 +118,19 @@ Voraussetzung: Node.js. Alle Befehle werden im Projektwurzelverzeichnis ausgefü
 
 - Oberflächen-Selbsttest (ohne ROM nötig):
   `node tools/ui-selftest.js`
+- Mapper-Selbsttest (ohne ROM nötig):
+  `node tools/mapper-selftest.js`
 - Regressionstest gegen gespeicherte Hashes (ROMs liegen im Projektwurzelverzeichnis):
-  `node tools/headless.js --check tools/golden-original.json`
+  `node tools/headless.js --check tools/golden.json`
+- Test-ROM-Runner (benötigt die Test-ROM-Sammlung, siehe unten):
+  `node tools/testroms.js --compare tools/testroms-baseline.json`
 - Benchmark:
   `node tools/headless.js --bench`
 
-Weitere Optionen des Harness stehen in `tools/README.md`.
+Die Test-ROM-Sammlung wird einmalig in `test-roms/suite` geklont. Der Ordner ist nicht Teil des Repositorys:
+
+```
+git clone --depth 1 https://github.com/christopherpow/nes-test-roms test-roms/suite
+```
+
+Weitere Optionen der Werkzeuge stehen in `tools/README.md`.
