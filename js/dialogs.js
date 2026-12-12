@@ -83,6 +83,9 @@ function initDialogs() {
         renderOptions();
     });
 
+    $('opt-alignment').addEventListener('change', (e) => setCpuPpuAlignment(e.target.value));
+    $('opt-oamcorrupt').addEventListener('change', (e) => setOamCorruption(!!e.target.checked));
+
     // Save states dialog
     buildSlotRows();
     $('btn-state-import').addEventListener('click', () => $('state-file').click());
@@ -372,6 +375,8 @@ function renderOptions() {
     $('opt-volume').value = String(Math.round(volume * 100));
     $('opt-ff').value = ffSpeed;
     $('opt-rewind').value = String(rewindSeconds);
+    $('opt-alignment').value = String(cpuPpuAlignment);
+    $('opt-oamcorrupt').checked = oamCorruption;
     const s = rewindStats();
     $('rewind-info').textContent = rewindSeconds ?
         `Puffer: ${s.seconds.toFixed(1).replace('.', ',')} s, ${(s.bytes / 1048576).toFixed(1).replace('.', ',')} MB` :

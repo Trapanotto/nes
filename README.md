@@ -118,8 +118,13 @@ APU und die Mapper-Hardware (IRQ-Zähler, Zusatz-Audio, FDS-Laufwerk) werden vor
 Interrupt-Abfrage genau bis zu diesem Zyklus geführt. Die PPU wird Dot für Dot getaktet: Hintergrund- und
 Sprite-Fetches an ihren echten Dots, ein Pixel pro Dot, die Sprite-Auswertung als Zustandsautomat mit
 `OAMADDR` als Zähler. Die Adressleitung A12 folgt jedem Fetch (MMC3-Zähler), und der MMC5 erkennt Zeilen aus
-dem Lesemuster der PPU. Nicht nachgebildet sind die OAM-Korruption beim Abschalten des Renderns mitten in
-der Auswertung und eine CPU/PPU-Ausrichtung feiner als ein Dot.
+dem Lesemuster der PPU.
+
+Zwei Eigenheiten echter Konsolen sind unter *Einstellungen → Optionen* wählbar: die **CPU/PPU-Ausrichtung**
+(Phase der beiden Taktteiler am gemeinsamen Mastertakt; A ist der Standard und an den Test-ROMs geeicht, bei B
+wirken Schreibzugriffe einen Dot später als Lesezugriffe desselben Zyklus) und die **OAM-Korruption** (Rendern
+abschalten, während die Sprite-Logik das sekundäre OAM adressiert, überschreibt beim Wiedereinschalten eine
+OAM-Zeile mit Zeile 0). Beides ist für Tests und Homebrew gedacht und standardmäßig aus bzw. auf A.
 
 Hinweis: Spielstände liegen in der IndexedDB des Browsers (ersatzweise im `localStorage`),
 Battery Saves, FDS-Disketten und Einstellungen im `localStorage`. Sie

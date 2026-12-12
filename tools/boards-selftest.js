@@ -11,6 +11,7 @@
 //    shows the OAM bus of the current dot while rendering
 //  - per-dot PPU: sprite evaluation as a state machine (OAMADDR as its counter, overflow),
 //    and run()'s loops against clocking every dot through dot()
+//  - CPU/PPU clock alignment (NES.setAlignment) and the optional OAM corruption
 // Run from the project root:   node tools/boards-selftest.js
 // Synthetic ROMs only; expectations are written out from the NESdev wiki / emu2413,
 // not taken from the implementation.  Exit code != 0 on failure.
@@ -531,8 +532,76 @@ function dotLoopEquivalence() {
     }
 }
 
+// CPU/PPU alignment: a write of a CPU cycle lands 2 master clocks after a read of the same
+// cycle - the same dot with alignment 0/1, one dot later with 2/3 (NTSC, 4 master clocks per dot)
+function cpuPpuAlignment() {
+    for (const a of [0, 1, 2, 3]) {
+        const nes = spriteCore();
+        nes.setAlignment(a);
+        seek(nes, 50, 100);
+        nes.cpu.cycles++; nes.cpuRead(0x2002);
+        const readDot = nes.ppu.cycle;
+        nes.cpuWrite(0x2005, 0);                         // the same CPU cycle
+        eq(nes.ppu.cycle - readDot, a >= 2 ? 1 : 0, `alignment ${a}: write ${a >= 2 ? 'one dot after' : 'on the same dot as'} a read of its cycle`);
+        nes.cpu.cycles++; nes.cpuRead(0x2002);
+        eq(nes.ppu.cycle - readDot, 3, `alignment ${a}: the next cycle's read is 3 dots on`);
+        const st = JSON.parse(JSON.stringify(nes.saveState()));
+        const n2 = spriteCore(); n2.loadState(st);
+        eq(n2.alignment, a, `alignment ${a} kept in the savestate`);
+    }
+    // PAL: 16 master clocks per CPU cycle, 5 per dot - the phase moves the cycles with 4 dots
+    const pal = spriteCore();
+    pal.setRegion('pal');
+    let d0 = 0, dots = [];
+    for (const a of [0, 3]) {
+        pal.setAlignment(a);
+        const c0 = pal.cpu.cycles, p0 = pal.dotFor(c0);
+        const steps = [];
+        for (let i = 1; i <= 5; i++) steps.push(pal.dotFor(c0 + i) - pal.dotFor(c0 + i - 1));
+        eq(pal.dotFor(c0 + 5) - p0, 16, `PAL alignment ${a}: 16 dots per 5 CPU cycles`);
+        dots.push(steps.join(''));
+    }
+    eq(dots[0], '33334', 'PAL alignment 0: the 4-dot cycle is the fifth');
+    eq(dots[1], '34333', 'PAL alignment 3: the 4-dot cycle comes earlier');
+}
+
+// OAM corruption (optional): rendering switched off while the sprite logic addresses secondary
+// OAM row r, then on again: the first 8 bytes of OAM overwrite the 8 bytes of row r
+function oamCorruptionOption() {
+    const run = (on, dot) => {
+        const nes = spriteCore();
+        nes.ppu.oamCorruption = on;
+        seek(nes, 60, dot);
+        const c = nes.ppu.cycle - 1;                     // last dot clocked before the write
+        nes.cpuWrite(0x2001, 0x00);
+        const mid = Array.from(nes.ppu.oam);
+        nes.cpu.cycles += 20; nes.cpuWrite(0x2001, 0x1E);
+        return { oam: nes.ppu.oam, mid, c };
+    };
+    const ref = run(false, 30);
+    const off = Array.from(ref.oam);
+    eq(ref.mid.join(), off.join(), 'option off: OAM untouched');
+    const a = run(true, 30);                             // secondary OAM clear: row = (dot - 1) >> 1
+    const row = (a.c - 1) >> 1;
+    eq(a.mid.join(), off.join(), 'OAM is still intact while rendering is off');
+    let good = true, others = true;
+    for (let i = 0; i < 256; i++) {
+        if ((i >> 3) === row) { if (a.oam[i] !== off[i & 7]) good = false; }
+        else if (a.oam[i] !== off[i]) others = false;
+    }
+    ok(row > 0 && good, `rendering off at dot ${a.c} and on again: OAM row ${row} holds the bytes of row 0`);
+    ok(others, 'all other rows unchanged');
+    const b = run(true, 290);                            // sprite fetches: slot * 4 + byte
+    const rowB = (((b.c - 257) >> 3) << 2) | Math.min((b.c - 257) & 7, 3);
+    let goodB = true;
+    for (let i = 0; i < 8; i++) if (b.oam[rowB * 8 + i] !== off[i]) goodB = false;
+    ok(rowB > 0 && goodB, `rendering off at dot ${b.c} (sprite fetches): OAM row ${rowB} corrupted`);
+    const c = run(true, 150);                            // during evaluation: no corruption
+    eq(Array.from(c.oam).join(), off.join(), 'rendering off during evaluation (dots 65-256): no corruption');
+}
+
 // ============================ run ===========================================
-for (const f of [vrc6Nametables, vrc2Latch, mmc5BatteryAndPcm, vrc7Core, mapperIrqCycle, mapperCounterRead, spriteFetchDots, oamBusRead, oamAddrEvaluation, dotLoopEquivalence]) {
+for (const f of [vrc6Nametables, vrc2Latch, mmc5BatteryAndPcm, vrc7Core, mapperIrqCycle, mapperCounterRead, spriteFetchDots, oamBusRead, oamAddrEvaluation, dotLoopEquivalence, cpuPpuAlignment, oamCorruptionOption]) {
     try { f(); } catch (e) { failures++; console.log(`FAIL ${f.name} threw: ${e.stack}`); }
 }
 console.log(`${checks} checks, ${failures} failures`);

@@ -238,6 +238,15 @@
                     </select>
                 </label>
                 <p class="dlg-note">Halten (⌫ / ◀◀) spult mit doppelter Geschwindigkeit zurück. <span id="rewind-info"></span></p>
+                <label class="opt-row">
+                    <span>CPU/PPU-AUSRICHTUNG</span>
+                    <select id="opt-alignment" class="sys-btn opt-select">
+                        <option value="0">A (STANDARD)</option>
+                        <option value="2">B (SCHREIBEN 1 DOT SPÄTER)</option>
+                    </select>
+                </label>
+                <label class="opt-row"><input type="checkbox" id="opt-oamcorrupt"> <span>OAM-KORRUPTION NACHBILDEN</span></label>
+                <p class="dlg-note">Eigenheiten echter Konsolen, für Tests und Homebrew. Für Spiele die Standardwerte lassen.</p>
             </div>
             <p id="settings-msg" class="dlg-msg" aria-live="polite"></p>
         </div>

@@ -16,7 +16,7 @@ const SRAM_SIZE = 8192;
 const FDS_BIOS_SIZE = 8192;              // Famicom Disk System BIOS, supplied by the user
 const FDS_BIOS_KEY = 'nes_fds_bios';     // localStorage key of the BIOS (base64)
 const FDS_SIDE_BYTES = 65500;
-const OPTIONS_KEY = 'nes_options';       // {ffSpeed, rewindSeconds, volume}
+const OPTIONS_KEY = 'nes_options';       // {ffSpeed, rewindSeconds, volume, alignment, oamCorruption}
 const SLOT_KEY = 'nes_slot';             // current save-state slot
 
 // Rewind: a snapshot every REWIND_INTERVAL emulated frames; rewinding steps back one snapshot per frame
@@ -92,6 +92,8 @@ let lastSavedSram = '';      // base64 of battery RAM as last written to localSt
 
 // Fast-forward and rewind
 let ffSpeed = '4';           // one of FF_SPEEDS
+let cpuPpuAlignment = 0;     // NES.alignment: 0 (default) or 2
+let oamCorruption = false;   // PPU.oamCorruption
 let ffToggled = false;
 let ffActive = false;
 let rewindSeconds = 30;      // 0 = rewind off
@@ -428,6 +430,8 @@ function loadOptions() {
             if (FF_SPEEDS.includes(String(o.ffSpeed))) ffSpeed = String(o.ffSpeed);
             if (REWIND_CHOICES.includes(String(o.rewindSeconds))) rewindSeconds = Number(o.rewindSeconds);
             if (typeof o.volume === 'number' && o.volume >= 0 && o.volume <= 1) volume = o.volume;
+            if (o.alignment === 2) cpuPpuAlignment = 2;
+            oamCorruption = o.oamCorruption === true;
         }
     } catch (err) {
         // defaults
@@ -437,10 +441,29 @@ function loadOptions() {
 
 function saveOptions() {
     try {
-        localStorage.setItem(OPTIONS_KEY, JSON.stringify({ ffSpeed, rewindSeconds, volume }));
+        localStorage.setItem(OPTIONS_KEY, JSON.stringify({ ffSpeed, rewindSeconds, volume, alignment: cpuPpuAlignment, oamCorruption }));
     } catch (err) {
         console.warn('Options not stored', err);
     }
+}
+
+// Accuracy options of the core (CPU/PPU clock alignment, OAM corruption)
+function applyAccuracyOptions() {
+    if (!nes) return;
+    if (nes.setAlignment && nes.alignment !== cpuPpuAlignment) nes.setAlignment(cpuPpuAlignment);
+    if (nes.ppu) nes.ppu.oamCorruption = oamCorruption;
+}
+
+function setCpuPpuAlignment(a) {
+    cpuPpuAlignment = Number(a) === 2 ? 2 : 0;
+    applyAccuracyOptions();
+    saveOptions();
+}
+
+function setOamCorruption(on) {
+    oamCorruption = !!on;
+    applyAccuracyOptions();
+    saveOptions();
 }
 
 function setVolume(v) {
@@ -703,6 +726,7 @@ function loadRomData(name, buffer) {
     }
     saveSram();                  // keep the previous game's battery RAM / disk data before switching
     if (!nes) nes = new NES();
+    applyAccuracyOptions();
     if (fdsBios && nes.setFdsBios) nes.setFdsBios(fdsBios);
 
     const hash = fnv1a32(new Uint8Array(buffer));

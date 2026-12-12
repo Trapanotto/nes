@@ -24,8 +24,8 @@
 // CPU cycle of a register access or interrupt poll, so register side effects
 // take place between two dots. dotsToNextEvent() tells the CPU by when it
 // has to look (NMI, frame end, mapper IRQ).
-// Not modelled: OAM corruption when rendering is switched off during
-// evaluation, and CPU/PPU alignment finer than one dot.
+// Optional: OAM corruption (oamCorruption, see the constructor). The phase
+// between the CPU's and the PPU's clock divider is NES.alignment.
 // PAL (setRegion('pal')): 312 lines (pre-render line 311), no odd-frame skip,
 // red/green emphasis bits swapped; the 16/5 dot ratio lives in NES.dotFor().
 const NMI_DELAY_DOTS = 2;       // NMI edge -> latched by the CPU (a $2002 read or NMI disable within this window suppresses it)
@@ -85,6 +85,15 @@ class PPU {
         this.a12High = false;    // level of PPU A12
         this.a12LowSince = -1e15; // dotClock at which it went low
         this.a12Delay = 0;       // dots until a filtered rise reaches the mapper (0: none pending)
+
+        // OAM corruption (off by default, like the consoles' other analogue
+        // effects): switching rendering off while the sprite logic addresses
+        // secondary OAM (its clear at dots 1-64, the sprite fetches at 257-320)
+        // leaves that row address on the OAM bus; when rendering comes back,
+        // the 8 bytes of OAM row 0 overwrite the row with that number.
+        this.oamCorruption = false;
+        this.corruptRows = new Uint8Array(32);
+        this.corruptPending = false;
 
         // MMC5-style fetch hook (mapper with ntFetch(), or null)
         this.extMapper = null;
@@ -391,6 +400,7 @@ class PPU {
                     this.mask = val;
                     if ((old ^ val) & 0xE1) this.updatePaletteColors();
                     if (this.a12Mapper !== null && wasRendering && (val & 0x18) === 0) this.a12Cpu(this.v);
+                    if (this.oamCorruption) this.oamCorruptionCheck(old, val);
                 }
                 break;
 
@@ -524,18 +534,25 @@ class PPU {
     }
 
     // Advance the PPU by n dots. Every dot is clocked in order; dot() is the
-    // reference for what one dot does. Two stretches have a loop of their own,
-    // because nothing the loop depends on (registers, mapper state) can change
-    // inside one run() call: the visible dots 1-256 (visibleRun, the same work
-    // per dot as dot()), and the vblank lines, whose dots are empty.
+    // reference for what one dot does. Three stretches have a loop of their
+    // own, because nothing the loop depends on (registers, mapper state) can
+    // change inside one run() call: the visible dots 1-256 (visibleRun) and
+    // the dots 258-340 of visible lines (hblankRun) - the same work per dot as
+    // dot() - and the vblank lines, whose dots are empty.
     run(n) {
         while (n > 0) {
             if (n > 1 && this.nmiDelay === 0 && this.a12Delay === 0) {
                 const c = this.cycle, sl = this.scanline;
                 if (sl < 240) {
-                    if (c >= 1 && c <= 256 && this.extMapper === null && (this.mask & 0x18) !== 0) {
-                        n -= this.visibleRun(c, c + n > 257 ? 257 : c + n, sl);
-                        continue;
+                    if ((this.mask & 0x18) !== 0) {
+                        if (c >= 258) {
+                            n -= this.hblankRun(c, c + n > 341 ? 341 : c + n, sl);
+                            continue;
+                        }
+                        if (c >= 1 && c <= 256 && this.extMapper === null) {
+                            n -= this.visibleRun(c, c + n > 257 ? 257 : c + n, sl);
+                            continue;
+                        }
                     }
                 } else if (sl < this.preLine && (sl !== 241 || c > 1)) {
                     // Post-render line and vblank: empty dots up to the end of the line
@@ -552,6 +569,33 @@ class PPU {
         }
     }
 
+    // Dots [c0, c1) within 258-340 of visible line sl, rendering enabled:
+    // sprite fetches, the next line's first two tiles, the two unused
+    // nametable fetches - as renderDot() does them. Stops early after a dot
+    // that raised A12. Returns the number of dots clocked.
+    hblankRun(c0, c1, sl) {
+        const ext = this.extMapper;
+        const a12 = this.a12Mapper !== null;
+        const clock0 = this.dotClock - c0;
+        let d = c0;
+        for (; d < c1; d++) {
+            this.dotClock = clock0 + d;
+            if (d <= 320) {
+                this.oamAddr = 0;
+                if ((d & 1) !== 0) this.spriteDot(d, sl);
+            } else if (d <= 336) {
+                if (ext === null) this.bgDot(d); else this.bgDotExt(d, sl);
+            } else if (d === 337 || d === 339) {
+                if (a12) this.a12Set(false);
+                if (ext !== null) ext.busRead(0x2000 | (this.v & 0x0FFF));
+            }
+            if (this.a12Delay !== 0) { d++; break; }
+        }
+        this.dotClock = clock0 + d;
+        if (d === 341) { this.cycle = 0; this.scanline = sl + 1; } else this.cycle = d;
+        return d - c0;
+    }
+
     // Dots [c0, c1) within 1-256 of visible line sl, rendering enabled, no
     // fetch-hook mapper: per dot the background fetch, the pixel and the sprite
     // evaluation step, exactly as dot() / renderDot() do them. Stops early
@@ -565,9 +609,13 @@ class PPU {
         const fb = this.frameBuffer, pc = this.paletteColors, oam = this.oam, sec = this.secondaryOam;
         const mask = this.mask, fx = this.x;
         const bgTable = (this.ctrl & 0x10) << 8;
+        const evalH = (this.ctrl & 0x20) ? 16 : 8;      // sprite height
         const bgStart = (mask & 0x08) ? ((mask & 0x02) ? 0 : 8) : 256;
         let spStart = (mask & 0x10) ? ((mask & 0x04) ? 0 : 8) : 256;
-        if (spStart < 256 && this.spriteLineDirty) this.buildSpriteLine();
+        if (spStart < 256) {
+            if (this.spriteLineDirty) this.buildSpriteLine();
+            if (this.spriteLineEmpty) spStart = 256;    // no sprite pixel on this line
+        }
         const spLine = this.spriteLine;
         const base = sl * 256 - 1;
         const clock0 = this.dotClock - c0;
@@ -622,8 +670,27 @@ class PPU {
 
             // sprite evaluation
             if (d > 65) {
-                if (d & 1) this.oamLatch = oam[this.oamAddr];
-                else this.evalDot(d, sl);
+                if (d & 1) {
+                    this.oamLatch = oam[this.oamAddr];
+                } else if (this.evalDone) {
+                    // all sprites seen: the counter runs on
+                    const H = (this.evalH + 1) & 0x3F;
+                    this.evalH = H;
+                    if (this.secAddr >= 0x20) this.oamLatch = sec[this.secAddr & 0x1F];
+                    this.oamAddr = (H << 2) | (this.evalL & 3);
+                } else {
+                    const row = sl - this.oamLatch;
+                    if (!this.evalInRange && (row < 0 || row >= evalH) && this.secAddr < 0x20) {
+                        // Y not in range: next sprite
+                        sec[this.secAddr] = this.oamLatch;
+                        const H = (this.evalH + 1) & 0x3F;
+                        if (H === 0) this.evalDone = true;
+                        this.evalH = H;
+                        this.oamAddr = (H << 2) | (this.evalL & 3);
+                    } else {
+                        this.evalDot(d, sl);
+                    }
+                }
             } else if (d === 65) {
                 this.evalDot(d, sl);
             } else if ((d & 1) === 0) {
@@ -924,6 +991,7 @@ class PPU {
     buildSpriteLine() {
         const line = this.spriteLine;
         line.fill(0);
+        let any = 0;
         for (let i = this.spriteCount - 1; i >= 0; i--) {
             const pattern = this.spritePatterns[i];
             const pos = this.spritePositions[i];
@@ -934,9 +1002,10 @@ class PPU {
                 if (x > 255) break;
                 const o = 7 - k;
                 const p = ((pattern >> o) & 1) | (((pattern >> (o + 8)) & 1) << 1);
-                if (p !== 0) line[x] = p | attr;
+                if (p !== 0) { line[x] = p | attr; any = 1; }
             }
         }
+        this.spriteLineEmpty = any === 0;
         this.spriteLineDirty = false;
     }
 
@@ -1048,6 +1117,26 @@ class PPU {
         }
     }
 
+    // OAM corruption, see the constructor. old / val: PPUMASK before and after.
+    oamCorruptionCheck(old, val) {
+        const was = (old & 0x18) !== 0, now = (val & 0x18) !== 0;
+        if (was && !now) {
+            if (this.scanline >= 240 && this.scanline !== this.preLine) return;
+            const c = this.cycle - 1;       // the last dot clocked
+            let row = -1;
+            if (c >= 1 && c <= 64) row = (c - 1) >> 1;
+            else if (c >= 257 && c <= 320) row = (((c - 257) >> 3) << 2) | Math.min((c - 257) & 7, 3);
+            if (row >= 0) { this.corruptRows[row] = 1; this.corruptPending = true; }
+        } else if (!was && now && this.corruptPending) {
+            const oam = this.oam;
+            for (let r = 1; r < 32; r++) {
+                if (this.corruptRows[r]) oam.copyWithin(r * 8, 0, 8);
+            }
+            this.corruptRows.fill(0);
+            this.corruptPending = false;
+        }
+    }
+
     // Value on the OAM data bus after the last dot of a rendering line, as a
     // $2004 read sees it: $FF while secondary OAM is cleared (1-64), the
     // evaluation's latch (65-256), the secondary OAM byte the sprite fetches
@@ -1093,6 +1182,7 @@ class PPU {
             oamLatch: this.oamLatch, secAddr: this.secAddr, evalH: this.evalH, evalL: this.evalL,
             evalInRange: this.evalInRange, evalDone: this.evalDone, ovfCount: this.ovfCount,
             sprite0Next: this.sprite0Next, oddSkip: this.oddSkip,
+            corruptRows: this.corruptPending ? stateArray(this.corruptRows) : null,
             a12High: this.a12High, a12LowFor: Math.min(this.dotClock - this.a12LowSince, 1e6), a12Delay: this.a12Delay
         };
     }
@@ -1126,6 +1216,9 @@ class PPU {
         this.nmiPrevious = state.nmiPrevious; this.nmiDelay = state.nmiDelay;
         this.sprite0Hit = state.sprite0Hit; this.sprite0Present = state.sprite0Present;
         this.vblSuppress = !!state.vblSuppress;
+        this.corruptRows.fill(0);
+        this.corruptPending = !!state.corruptRows;
+        if (state.corruptRows) this.corruptRows.set(state.corruptRows);
         if (state.evalDots) {
             this.oamLatch = state.oamLatch; this.secAddr = state.secAddr; this.evalH = state.evalH; this.evalL = state.evalL;
             this.evalInRange = state.evalInRange; this.evalDone = state.evalDone; this.ovfCount = state.ovfCount;

@@ -15,6 +15,15 @@
 //       is the first CPU cycle at which a PPU event the CPU must see without
 //       touching a register can happen (vblank/NMI, frame end, mapper IRQ);
 //       the CPU syncs to its interrupt poll point once that cycle is reached.
+//       Both chips divide one master clock (NTSC: CPU /12, PPU /4; PAL: /16
+//       and /5), and a console powers up with the two dividers in one of
+//       several phases. `alignment` (0-3, master clocks) is that phase: a
+//       read or interrupt poll of CPU cycle k sees the PPU at master clock
+//       k * 12 + alignment, a write 2 master clocks later (the CPU drives a
+//       write later in the cycle than it samples a read). On NTSC this gives
+//       two distinguishable cases: alignment 0/1 - reads and writes see the
+//       same dot (the default, calibrated against the test ROMs) - and 2/3 -
+//       a write lands one dot later than a read of the same cycle.
 //
 //  APU  APU contract (for js/apu.js):
 //       * apu.step() is called exactly once per CPU cycle, in order. `apuCycle`
@@ -63,6 +72,7 @@ class NES {
         this.apuCycle = 0;          // CPU cycles the APU has been stepped
         this.ppuBaseCycle = 0;      // dotFor(c) = ppuBaseDot + (c - ppuBaseCycle) * ratio
         this.ppuBaseDot = 0;
+        this.alignment = 0;         // CPU/PPU clock phase in master clocks (0-3), see above
         this.pal = false;
         this.running = false;
         this.paused = false;
@@ -84,6 +94,18 @@ class NES {
         this.pal = this.region === 'pal';
         if (this.ppu.setRegion) this.ppu.setRegion(this.region);
         if (this.apu.setRegion) this.apu.setRegion(this.region);
+        this.updateEventCycle();
+    }
+
+    // CPU/PPU clock alignment (0-3 master clocks, see the timing model above).
+    // Takes effect from the current cycle on.
+    setAlignment(a) {
+        a |= 0;
+        if (a < 0 || a > 3) a = 0;
+        this.syncPPUTo(this.cpu.cycles);
+        this.ppuBaseCycle = this.cpu.cycles;
+        this.ppuBaseDot = this.ppu.dotClock;
+        this.alignment = a;
         this.updateEventCycle();
     }
 
@@ -281,13 +303,19 @@ class NES {
         // PAL: floor(d * 16 / 5) = 3d + floor(d / 5); integer math keeps the
         // PPU's dot counters small-integer typed (Math.floor made them doubles
         // and cost ~25 % speed). d stays < 2^31: stepFrame() rebases.
-        return this.ppuBaseDot + (this.pal ? d * 3 + ((d / 5) | 0) : d * 3);
+        return this.ppuBaseDot + (this.pal ? d * 3 + (((d + this.alignment) / 5) | 0) : d * 3);
+    }
+
+    // The same for a write in CPU cycle c: 2 master clocks later
+    dotForWrite(c) {
+        const d = c - this.ppuBaseCycle;
+        return this.ppuBaseDot + (this.pal ? d * 3 + (((d + this.alignment + 2) / 5) | 0) : d * 3 + ((this.alignment + 2) >> 2));
     }
 
     // First CPU cycle c with dotFor(c) >= dot, or a little earlier
     cycleForDot(dot) {
         const d = dot - this.ppuBaseDot;
-        return this.ppuBaseCycle + (this.pal ? ((d * 5 / 16) | 0) : ((d / 3) | 0));   // d >= 0, < 2^31 (see stepFrame)
+        return this.ppuBaseCycle + (this.pal ? (((d * 5 - this.alignment) / 16) | 0) : ((d / 3) | 0));   // d >= 0, < 2^31 (see stepFrame)
     }
 
     updateEventCycle() {
@@ -305,6 +333,12 @@ class NES {
     // Run the PPU up to the CPU cycle of the current bus access.
     syncPPU() {
         const n = this.dotFor(this.cpu.cycles) - this.ppu.dotClock;
+        if (n > 0) this.ppu.run(n);
+    }
+
+    // Run the PPU up to the point at which a write of the current CPU cycle takes effect.
+    syncPPUWrite() {
+        const n = this.dotForWrite(this.cpu.cycles) - this.ppu.dotClock;
         if (n > 0) this.ppu.run(n);
     }
 
@@ -399,20 +433,20 @@ class NES {
             // Bank switches / mirroring changes / IRQ registers act at the write cycle
             if (addr >= 0x8000 || addr < 0x6000) {
                 if (this.mapperClock) this.syncAPU(this.cpu.cycles + 1);
-                this.syncPPU();
+                this.syncPPUWrite();
                 this.mapper.cpuWrite(addr, val);
                 this.updateEventCycle();
             } else {
                 this.mapper.cpuWrite(addr, val);
             }
         } else if (addr < 0x4000) {
-            this.syncPPU();
+            this.syncPPUWrite();
             this.ppu.writeRegister(0x2000 + (addr & 7), val);
             this.updateEventCycle();
         } else if (addr === 0x4014) {
             // OAM DMA: runs before the next CPU read cycle (cpu.oamDma)
             this.cpu.oamDmaPage = val;
-            this.syncPPU();
+            this.syncPPUWrite();
         } else if (addr === 0x4016) {
             this.syncAPU(this.cpu.cycles + 1);
             this.controller1.write(val);
@@ -456,7 +490,7 @@ class NES {
             mapper: this.mapper && this.mapper.saveState ? this.mapper.saveState() : null,
             timing: {
                 region: this.region, apuCycle: this.apuCycle,
-                ppuBaseCycle: this.ppuBaseCycle, ppuBaseDot: this.ppuBaseDot
+                ppuBaseCycle: this.ppuBaseCycle, ppuBaseDot: this.ppuBaseDot, alignment: this.alignment
             }
         };
     }
@@ -489,6 +523,7 @@ class NES {
             this.apuCycle = t.apuCycle;
             this.ppuBaseCycle = t.ppuBaseCycle;
             this.ppuBaseDot = t.ppuBaseDot;
+            if (typeof t.alignment === 'number' && t.alignment >= 0 && t.alignment <= 3) this.alignment = t.alignment | 0;
         } else {
             // Old state without timing: restart the lazy clocks at the CPU's position
             this.apuCycle = this.cpu.cycles;

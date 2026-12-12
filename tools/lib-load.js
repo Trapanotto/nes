@@ -33,7 +33,11 @@ function makeContext() {
 function newNES(code) {
     const ctx = makeContext();
     vm.runInContext(code, ctx, { filename: 'nes-bundle.js' });
-    return new ctx.__NES();
+    const nes = new ctx.__NES();
+    // Accuracy options for whole test runs: NES_ALIGNMENT=0..3 (CPU/PPU clock phase), NES_OAM_CORRUPTION=1
+    if (process.env.NES_ALIGNMENT) nes.setAlignment(Number(process.env.NES_ALIGNMENT));
+    if (process.env.NES_OAM_CORRUPTION === '1') nes.ppu.oamCorruption = true;
+    return nes;
 }
 
 module.exports = { ROOT, JS_FILES, loadJsSource, makeContext, newNES };

@@ -84,7 +84,8 @@ class FakeNES {
         this.loadCalls = [];          // opts of every loadROM call
         this.setRegionCalls = [];     // region of every setRegion call
         this.loadedFrames = [];       // `frames` of every loaded state (rewind order)
-        this.ppu = { frameBuffer: new Uint32Array(256 * 240) };
+        this.ppu = { frameBuffer: new Uint32Array(256 * 240), oamCorruption: false };
+        this.alignment = 0;
         this.apu = {
             audioContext: null,
             holdCalls: [],
@@ -99,6 +100,8 @@ class FakeNES {
         this.writeSram = null;
         this.firstPrgByte = undefined;
     }
+    setAlignment(a) { this.alignment = a; }
+
 
     // ---- Famicom Disk System (same API as js/nes.js) ----
     setFdsBios(bytes) {
@@ -1415,6 +1418,24 @@ test('fast-forward: holding Tab runs 4x, MAX runs a time budget per frame, relea
     env.run(60, 1000);
     assert.ok(Math.abs(env.get('nes').frames - before - 60.1) <= 1.5);
     assert.strictEqual(JSON.parse(env.localStorage.getItem('nes_options')).ffSpeed, 'max');
+});
+
+test('accuracy options: alignment and OAM corruption reach the core and are stored', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(54, false));
+    assert.strictEqual(env.get('nes').alignment, 0);
+    assert.strictEqual(env.get('nes').ppu.oamCorruption, false);
+    env.click('btn-settings');
+    env.change('opt-alignment', { value: '2' });
+    env.change('opt-oamcorrupt', { checked: true });
+    assert.strictEqual(env.get('nes').alignment, 2);
+    assert.strictEqual(env.get('nes').ppu.oamCorruption, true);
+    const o = JSON.parse(env.localStorage.getItem('nes_options'));
+    assert.strictEqual(o.alignment, 2);
+    assert.strictEqual(o.oamCorruption, true);
+    env.change('opt-alignment', { value: '0' });
+    assert.strictEqual(env.get('nes').alignment, 0);
 });
 
 test('fast-forward: speed setting 2x, stall clamp scales with the factor', () => {
