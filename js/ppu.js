@@ -8,6 +8,12 @@
 //    each fetched tile row is decoded into bgLine, and pixels are produced
 //    from bgLine (+ fine X), the per-line sprite buffer and a palette table
 //    of final colours;
+//  - sprite pattern fetches happen at their real dots (slot k: 261+8k and
+//    263+8k, see fetchSprites); sprite evaluation (dots 65-256 on hardware)
+//    is computed in one step at dot 257 - its inputs cannot change in
+//    between without a register access, and the two things visible earlier
+//    are derived on demand: the overflow flag's dot (overflowDot) and the
+//    OAM bus value read through $2004 (oamBus);
 //  - dots with side effects (vblank set/clear, copyX + sprite evaluation at
 //    257, the A12 rises of the line (computed at 257, see computeA12), copyY
 //    on the pre-render line, the odd-frame skip decision, the NMI delay
@@ -329,8 +335,8 @@ class PPU {
 
             case 0x2004: { // OAMDATA
                 let val;
-                if ((this.mask & 0x18) !== 0 && this.scanline < 240 && this.cycle >= 1 && this.cycle <= 64) {
-                    val = 0xFF; // secondary OAM clear in progress
+                if ((this.mask & 0x18) !== 0 && (this.scanline < 240 || this.scanline === this.preLine)) {
+                    val = this.oamBus();    // rendering: the sprite logic drives the OAM bus
                 } else {
                     val = this.oam[this.oamAddr];
                     if ((this.oamAddr & 3) === 2) val &= 0xE3; // unimplemented attribute bits
@@ -626,6 +632,8 @@ class PPU {
             if (this.oddSkip && next > 340) next = 340;
             let skip = next - c;
             if (skip > n) skip = n;
+            // Sprite pattern fetches of the dots passed (257-320 of a visible line, rendering on)
+            if (c <= 320 && c + skip > 258 && sl < 240 && (this.mask & 0x18) !== 0) this.fetchSprites(c, c + skip);
             n -= skip;
             this.cycle = c + skip;
             if (this.cycle > 340 || (this.cycle === 340 && this.oddSkip)) this.nextLine(end - n);
@@ -720,6 +728,8 @@ class PPU {
                 } else if (c === 257) {
                     this.v = (this.v & 0xFBE0) | (this.t & 0x041F); // copyX
                     this.oamAddr = 0;
+                } else if (c > 257 && c <= 320 && visibleLine) {
+                    this.fetchSprites(c, c + 1);
                 }
             }
 
@@ -787,7 +797,6 @@ class PPU {
         if (this.extMapper !== null) { this.renderRangeExt(c0, c1); return; }
         const sl = this.scanline;
         const mapper = this.nes.mapper;
-        if (c0 === 321 && sl < 240) this.fetchSprites();
         if (mapper.mirroring !== this.mirrorMode) this.updateMirroring();
 
         const vram = this.ntMem, nt = this.ntBase, bgLine = this.bgLine;
@@ -892,7 +901,6 @@ class PPU {
         const sl = this.scanline;
         const m = this.extMapper;
         if (c0 <= 4 && c1 > 4 && sl < 240) m.ppuScanline(sl);
-        if (c0 === 321 && sl < 240) this.fetchSprites();
 
         const bgLine = this.bgLine;
         const bgTable = (this.ctrl & 0x10) << 8;
@@ -1032,6 +1040,9 @@ class PPU {
         }
         this.spriteCount = count;
         this.spriteLineDirty = true;
+        // The patterns arrive with the fetches at dots 261-320; a slot whose fetch never
+        // happens (rendering switched off in between) stays empty
+        for (let k = 0; k < count; k++) this.spritePatterns[k] = 0;
 
         // Sprite overflow, including the hardware's buggy diagonal OAM scan
         if (count === 8) {
@@ -1070,17 +1081,29 @@ class PPU {
         return -1;
     }
 
-    fetchSprites() {
+    // Sprite pattern fetches of the dots [c0, c1) within 257-320: slot k
+    // (dots 257+8k .. 264+8k) reads its low pattern byte at dot 261+8k and
+    // the high byte at 263+8k, with PPUCTRL and the CHR banks as they are at
+    // that dot (the same positions within the 8-dot group as the background
+    // fetches).  Empty slots fetch tile $FF on hardware; those reads have no
+    // effect here apart from A12, which computeA12 accounts for.
+    fetchSprites(c0, c1) {
         const mapper = this.nes.mapper;
         const h = this.ctrl & 0x20 ? 16 : 8;
         const sec = this.secondaryOam;
-        for (let i = 0; i < this.spriteCount; i++) {
+        let i = (c0 - 264) >> 3;
+        if (i < 0) i = 0;
+        for (; i < this.spriteCount; i++) {
+            const loDot = 261 + 8 * i, hiDot = loDot + 2;
+            if (loDot >= c1) break;
+            const doLo = loDot >= c0, doHi = hiDot >= c0 && hiDot < c1;
+            if (!doLo && !doHi) continue;
             const y = sec[i * 4];
             const tile = sec[i * 4 + 1];
             const attr = sec[i * 4 + 2];
             const x = sec[i * 4 + 3];
 
-            let row = this.scanline - y;
+            let row = (this.scanline - y) & (h - 1);
             if (attr & 0x80) row = h - 1 - row;
 
             let addr;
@@ -1096,25 +1119,77 @@ class PPU {
                 addr = table + (tileNum << 4) + row;
             }
 
-            let lo, hi;
-            if (this.extMapper === null) {
-                lo = mapper.ppuRead(addr & 0x1FFF);
-                hi = mapper.ppuRead((addr + 8) & 0x1FFF);
-            } else {
-                lo = mapper.sprRead(addr & 0x1FFF);
-                hi = mapper.sprRead((addr + 8) & 0x1FFF);
+            const ext = this.extMapper !== null;
+            if (doLo) {
+                let lo = ext ? mapper.sprRead(addr & 0x1FFF) : mapper.ppuRead(addr & 0x1FFF);
+                if (attr & 0x40) lo = REVERSE_BYTE[lo];
+                this.spritePatterns[i] = lo | ((attr & 3) << 24);
+                this.spritePositions[i] = x;
+                this.spritePriorities[i] = (attr >> 5) & 1;
             }
-
-            if (attr & 0x40) {
-                lo = REVERSE_BYTE[lo];
-                hi = REVERSE_BYTE[hi];
+            if (doHi) {
+                let hi = ext ? mapper.sprRead((addr + 8) & 0x1FFF) : mapper.ppuRead((addr + 8) & 0x1FFF);
+                if (attr & 0x40) hi = REVERSE_BYTE[hi];
+                this.spritePatterns[i] = (this.spritePatterns[i] & 0xFF0000FF) | (hi << 8);
             }
-
-            this.spritePatterns[i] = lo | (hi << 8) | ((attr & 3) << 24);
-            this.spritePositions[i] = x;
-            this.spritePriorities[i] = (attr >> 5) & 1;
         }
         this.spriteLineDirty = true;
+    }
+
+    // Value on the OAM data bus at the current dot of a rendering line, as a
+    // $2004 read sees it (NESdev "PPU sprite evaluation"):
+    //  dots 1-64    secondary OAM is being cleared: $FF
+    //  dots 65-256  evaluation: the byte last read from primary OAM (odd dots
+    //               read, even dots write to secondary OAM); the state machine
+    //               is replayed up to the current dot
+    //  dots 257-320 secondary OAM of slot k = (dot - 257) / 8: Y, tile,
+    //               attribute, X, then X again for the rest of the slot
+    //  dots 321-340, 0  first byte of secondary OAM
+    // Evaluation does not run on the pre-render line (its bus shows what the
+    // secondary OAM holds).
+    oamBus() {
+        const c = this.cycle, sl = this.scanline;
+        if (c >= 1 && c <= 64) return 0xFF;
+        if (c === 0 || c > 320) return this.secByte(0);
+        if (c >= 257) {
+            const j = (c - 257) & 7;
+            return this.secByte((((c - 257) >> 3) << 2) | (j < 3 ? j : 3));
+        }
+        if (sl >= 240) return this.secByte(0);
+        const oam = this.oam, h = this.ctrl & 0x20 ? 16 : 8;
+        let n = 0, m = 0, found = 0, latch = 0xFF, left = 0;
+        let mode = 0;       // 0 check Y, 1 copy bytes 1-3, 3 overflow search, 5 overflow found, 4 done
+        for (let d = 65; d <= c; d++) {
+            if (d & 1) { latch = oam[(n << 2) | (mode === 0 || mode === 4 ? 0 : m)]; continue; }
+            const row = sl - latch, hit = row >= 0 && row < h;
+            if (mode === 0) {
+                if (hit) { mode = 1; m = 1; }
+                else if (++n === 64) { n = 0; mode = 4; }
+            } else if (mode === 1) {
+                if (++m === 4) {
+                    m = 0; found++;
+                    if (++n === 64) { n = 0; mode = 4; }
+                    else mode = found === 8 ? 3 : 0;
+                }
+            } else if (mode === 3) {
+                if (hit) { mode = 5; left = 3; m = (m + 1) & 3; if (m === 0) n = (n + 1) & 63; }
+                else { m = (m + 1) & 3; if (++n === 64) { n = 0; mode = 4; } }
+            } else if (mode === 5) {
+                m = (m + 1) & 3; if (m === 0) n = (n + 1) & 63;
+                if (--left === 0) mode = 4;
+            } else {
+                n = (n + 1) & 63;
+            }
+        }
+        return latch;
+    }
+
+    // Byte i of secondary OAM as the sprite fetches see it: found sprites,
+    // then sprite 63's Y in the first empty slot, $FF everywhere else.
+    secByte(i) {
+        const k = i >> 2;
+        if (k < this.spriteCount) return this.secondaryOam[i];
+        return (k === this.spriteCount && (i & 3) === 0) ? this.oam[252] : 0xFF;
     }
 
     reverseByte(b) {
@@ -1141,7 +1216,8 @@ class PPU {
             spriteIndexes: stateArray(this.spriteIndexes),
             nmiOccurred: this.nmiOccurred, nmiOutput: this.nmiOutput,
             nmiPrevious: this.nmiPrevious, nmiDelay: this.nmiDelay,
-            sprite0Hit: this.sprite0Hit, sprite0Present: this.sprite0Present
+            sprite0Hit: this.sprite0Hit, sprite0Present: this.sprite0Present,
+            spriteDots: 1          // sprite patterns are fetched at dots 261-320 (older states: all at 321)
         };
     }
 
@@ -1174,6 +1250,10 @@ class PPU {
         this.nmiPrevious = state.nmiPrevious; this.nmiDelay = state.nmiDelay;
         this.sprite0Hit = state.sprite0Hit; this.sprite0Present = state.sprite0Present;
         this.vblSuppress = !!state.vblSuppress;
+        // A state from before the per-dot sprite fetches, saved inside the fetch window: catch up
+        if (!state.spriteDots && this.cycle > 257 && this.cycle <= 321 && this.scanline < 240 && (this.mask & 0x18) !== 0) {
+            this.fetchSprites(258, this.cycle);
+        }
         this.frameReady = false;
         this.spriteLineDirty = true;
         this.mirrorMode = -1;

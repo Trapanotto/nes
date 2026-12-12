@@ -113,6 +113,12 @@ VRC6 unterstützt alle Nametable-Modi aus `$B003` einschließlich Nametables aus
 ohne PRG-RAM (Mapper 22 sowie 23 mit Submapper 3) haben statt RAM den 1-Bit-Latch bei `$6000`; bei
 den Mappern 21, 23 und 25 wählt ein NES-2.0-Submapper die genaue Platine.
 
+**Zeitverhalten:** Der Kern ist zyklusgenau. Jeder Buszugriff der CPU ist ein Zyklus; PPU (auf den Dot),
+APU und die Mapper-Hardware (IRQ-Zähler, Zusatz-Audio, FDS-Laufwerk) werden vor jedem Zugriff und vor jeder
+Interrupt-Abfrage genau bis zu diesem Zyklus geführt. Sprite-Muster werden an ihren echten Dots gelesen, und
+`$2004` liefert während des Renderns den Wert des OAM-Busses. Bausteine, die gerade niemand beobachtet,
+werden dabei nachgeholt statt einzeln getaktet – das Ergebnis ist dasselbe, nur schneller.
+
 Hinweis: Spielstände liegen in der IndexedDB des Browsers (ersatzweise im `localStorage`),
 Battery Saves, FDS-Disketten und Einstellungen im `localStorage`. Sie
 bleiben nur im selben Browser und Profil erhalten. Browser-Speicher ist begrenzt. Ist er voll, erscheint eine Meldung.

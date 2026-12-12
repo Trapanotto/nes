@@ -5,6 +5,10 @@
 //  - MMC5 battery RAM size (iNES 1.0 superset, NES 2.0 sizes) and PCM read mode
 //  - VRC7 (OPLL) tables and envelope timing, checked against the rules and table
 //    values of emu2413 (the reference this core follows)
+//  - cycle timing: a mapper IRQ is taken at the instruction boundary its assertion
+//    cycle demands, a mapper counter read sees the count of the read cycle, sprite
+//    patterns are fetched at their own dots (mid-hblank CHR switch), and $2004
+//    shows the OAM bus of the current dot while rendering
 // Run from the project root:   node tools/boards-selftest.js
 // Synthetic ROMs only; expectations are written out from the NESdev wiki / emu2413,
 // not taken from the implementation.  Exit code != 0 on failure.
@@ -49,6 +53,11 @@ function buildRom(mapper, prgKB, chrKB, opts) {
     if (opts.fillPrg) opts.fillPrg(prg);
     prg[last] = 0x4C; prg[last + 1] = 0x00; prg[last + 2] = 0xE0;
     prg[prg.length - 4] = 0x00; prg[prg.length - 3] = 0xE0;
+    if (opts.code) {                                   // program at $E000, IRQ handler (JMP self) at $E800
+        prg.set(opts.code, last);
+        prg.set([0x4C, 0x00, 0xE8], last + 0x800);
+        prg[prg.length - 2] = 0x00; prg[prg.length - 1] = 0xE8;
+    }
     if (opts.fillChr) opts.fillChr(chr);
     const rom = new Uint8Array(16 + prg.length + chr.length);
     rom.set(h); rom.set(prg, 16); rom.set(chr, 16 + prg.length);
@@ -308,8 +317,135 @@ function vrc7Core() {
     keyOn(0x16B, 4); run(100); ok(m.audioOutput() !== 0 || a.egOut[CAR] === 0, 'old state: next key-on plays');
 }
 
+// ============================ cycle timing ==================================
+// Mapper IRQ counter (VRC4, cycle mode) against the CPU's interrupt poll: the counter is
+// enabled by the write in cycle w and asserts in cycle f = w + (256 - latch); the IRQ
+// sequence must follow the first instruction whose poll (end of its second-to-last
+// cycle) comes at or after f - for every alignment of f within an instruction.
+function mapperIrqCycle() {
+    for (let L = 0xE8; L <= 0xF7; L++) {
+        const code = [0xA9, L & 15, 0x8D, 0x00, 0xF0, 0xA9, L >> 4, 0x8D, 0x02, 0xF0, 0x58, 0xA9, 0x06, 0x8D, 0x04, 0xF0];
+        // a mix of 2-, 3-, 4- and 5-cycle instructions: NOP, LDA zp, LDA abs, INC zp
+        for (let i = 0; i < 40; i++) code.push(0xEA, 0xA5, 0x10, 0xAD, 0x00, 0x02, 0xE6, 0x10);
+        const { nes } = newCore();
+        nes.loadROM(buildRom(21, 128, 128, { nes2: false, code }).buffer, { name: 'vrc4irq.nes' });
+        const cpu = nes.cpu;
+        let wCycle = -1, taken = -1;
+        const ends = [];
+        for (let i = 0; i < 300 && taken < 0; i++) {
+            if (cpu.PC === 0xE00D) wCycle = cpu.cycles + 3;          // STA $F004: the write is its 4th cycle
+            cpu.step();
+            ends.push(cpu.cycles);
+            if (cpu.PC === 0xE800) taken = i;
+        }
+        const fire = wCycle + (256 - L);
+        const firstEnd = ends.find(e => e - 2 >= fire && e > wCycle);
+        eq(taken >= 0 ? ends[taken] - firstEnd : -1, 7, `VRC4 IRQ latch $${L.toString(16)}: taken right after the instruction polling at/after cycle w+${256 - L}`);
+    }
+}
+
+// A mapper counter read through the bus sees the count of the read cycle itself (N163: +1 per CPU cycle)
+function mapperCounterRead() {
+    const { nes } = newCore();
+    nes.loadROM(buildRom(19, 128, 128, {}).buffer, { name: 'n163.nes' });
+    const b = bus(nes);
+    b.w(0x5000, 0x00); b.w(0x5800, 0x80);              // counter = 0, enabled from the next cycle on
+    const r1 = b.r(0x5000);                             // 4 cycles after the enabling write
+    eq(r1, 4, 'N163 counter read 4 cycles after the enable: 4');
+    nes.cpu.cycles += 9;
+    eq(b.r(0x5000), r1 + 13, 'N163 counter read 13 cycles later: +13');
+    nes.cpu.cycles += 1; eq(nes.cpuRead(0x5000), r1 + 14, 'N163 counter: one cycle, one count');
+}
+
+// CPU time passes (no instructions) until the PPU is on scanline sl at dot >= dot
+function seek(nes, sl, dot) {
+    for (let i = 0; i < 200000; i++) {
+        nes.cpu.cycles++; nes.syncPPU();
+        if (nes.ppu.scanline === sl && nes.ppu.cycle >= dot) return true;
+    }
+    return false;
+}
+// CNROM with tile 1 = colour 1 in CHR bank 0 and colour 2 in bank 1; sprites 0 and 1 on line 101
+// (OAM y = 100) at x = 40 / 80, all other sprites further down
+const spriteY = n => n < 2 ? 100 : 200 + (n & 31);
+function spriteCore() {
+    const { nes } = newCore();
+    nes.loadROM(buildRom(3, 32, 16, { nes2: false, fillPrg: prg => prg.fill(0xFF), fillChr: chr => {
+        for (let y = 0; y < 8; y++) { chr[16 + y] = 0xFF; chr[8192 + 24 + y] = 0xFF; }
+    } }).buffer, { name: 'cnrom.nes' });
+    nes.stepFrame(); nes.stepFrame();
+    const b = bus(nes);
+    b.wr(0x3F00, 0x0F); b.wr(0x3F11, 0x16); b.w(0x2007, 0x2A);
+    b.w(0x2003, 0);
+    for (let n = 0; n < 64; n++) { b.w(0x2004, spriteY(n)); b.w(0x2004, 1); b.w(0x2004, 0); b.w(0x2004, n === 0 ? 40 : n === 1 ? 80 : 0); }
+    b.w(0x2000, 0x00); b.w(0x2005, 0); b.w(0x2005, 0); b.w(0x2006, 0); b.w(0x2006, 0); b.w(0x2001, 0x1E);
+    return nes;
+}
+
+function spriteFetchDots() {
+    const nes = spriteCore();
+    const ppu = nes.ppu;
+    // line 100 fetches the sprites of line 101: slot 0 at dots 261/263, slot 1 at 269/271
+    ok(seek(nes, 100, 265), 'reached line 100'); ok(ppu.cycle >= 265 && ppu.cycle <= 268, `between the two sprite slots (dot ${ppu.cycle})`);
+    nes.cpuWrite(0x8000, 0x01);                         // CHR bank 1 from here on
+    seek(nes, 112, 0);
+    const fb = ppu.frameBuffer, pc = ppu.paletteColors;
+    eq(fb[101 * 256 + 43], pc[0x11], 'sprite slot 0 was fetched before the bank switch (colour 1)');
+    eq(fb[101 * 256 + 83], pc[0x12], 'sprite slot 1 was fetched after the bank switch (colour 2)');
+    eq(fb[102 * 256 + 43], pc[0x12], 'next line: both sprites from the new bank');
+    eq(fb[102 * 256 + 83], pc[0x12], 'next line: slot 1 too');
+    eq(fb[101 * 256 + 60], pc[0], 'backdrop between the sprites');
+    // a switch after the last sprite fetch (dot 323) leaves the whole line on the old bank
+    const n2 = spriteCore();
+    seek(n2, 100, 323); n2.cpuWrite(0x8000, 0x01); seek(n2, 112, 0);
+    eq(n2.ppu.frameBuffer[101 * 256 + 83], n2.ppu.paletteColors[0x11], 'switch after dot 320: line 101 still from the old bank');
+    eq(n2.ppu.frameBuffer[102 * 256 + 83], n2.ppu.paletteColors[0x12], 'switch after dot 320: line 102 from the new bank');
+    // savestate between the two slot fetches
+    const n3 = spriteCore();
+    seek(n3, 100, 265);
+    const st = JSON.parse(JSON.stringify(n3.saveState()));
+    const n4 = spriteCore(); n4.loadState(st); n4.cpuWrite(0x8000, 0x01); seek(n4, 112, 0);
+    eq(n4.ppu.frameBuffer[101 * 256 + 43], n4.ppu.paletteColors[0x11], 'savestate inside the fetch window keeps slot 0');
+    eq(n4.ppu.frameBuffer[101 * 256 + 83], n4.ppu.paletteColors[0x12], 'savestate inside the fetch window: slot 1 fetched after loading');
+}
+
+// $2004 while rendering: the OAM bus of the dot (NESdev "PPU sprite evaluation")
+function oamBusRead() {
+    const nes = spriteCore();
+    const ppu = nes.ppu;
+    const S0 = [100, 1, 0, 40], S1 = [100, 1, 0, 80];
+    const expected = d => {
+        if (d === 0) return spriteY(63);                              // line 99 found nothing: sprite 63's Y
+        if (d <= 64) return 0xFF;                                     // secondary OAM clear
+        if (d <= 72) return S0[(d - 65) >> 1];                        // sprite 0 in range: 4 bytes, 2 dots each
+        if (d <= 80) return S1[(d - 73) >> 1];
+        if (d <= 204) return spriteY(2 + ((d - 81) >> 1));            // sprites 2-63: Y only
+        if (d <= 256) return spriteY(((d - 205) >> 1) & 63);          // all done: Y of sprite 0, 1, ...
+        if (d <= 320) {
+            const k = (d - 257) >> 3, j = Math.min((d - 257) & 7, 3);
+            return k === 0 ? S0[j] : k === 1 ? S1[j] : (k === 2 && j === 0) ? spriteY(63) : 0xFF;
+        }
+        return 100;                                                   // first byte of secondary OAM
+    };
+    seek(nes, 99, 335);
+    let bad = 0, seen = 0, first = '';
+    const dots = new Set();
+    for (let i = 0; i < 400 && ppu.scanline < 103; i++) {
+        nes.cpu.cycles++;
+        const v = nes.cpuRead(0x2004);
+        if (ppu.scanline !== 100) continue;
+        const d = ppu.cycle; seen++; dots.add(d < 65 ? 'clear' : d < 257 ? 'eval' : d < 321 ? 'fetch' : 'idle');
+        if (v !== expected(d)) { bad++; if (!first) first = `dot ${d}: got ${v}, expected ${expected(d)}`; }
+    }
+    ok(seen > 100 && dots.size === 4, `$2004 sampled across line 100 (${seen} reads)`);
+    eq(bad, 0, `$2004 during rendering returns the OAM bus of the dot${first ? ' - ' + first : ''}`);
+    // rendering off: plain OAM[OAMADDR]
+    const b = bus(nes);
+    b.w(0x2001, 0x00); b.w(0x2003, 4); eq(b.r(0x2004), 100, '$2004 with rendering off reads OAM[OAMADDR]');
+}
+
 // ============================ run ===========================================
-for (const f of [vrc6Nametables, vrc2Latch, mmc5BatteryAndPcm, vrc7Core]) {
+for (const f of [vrc6Nametables, vrc2Latch, mmc5BatteryAndPcm, vrc7Core, mapperIrqCycle, mapperCounterRead, spriteFetchDots, oamBusRead]) {
     try { f(); } catch (e) { failures++; console.log(`FAIL ${f.name} threw: ${e.stack}`); }
 }
 console.log(`${checks} checks, ${failures} failures`);

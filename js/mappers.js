@@ -1312,6 +1312,7 @@ class Mapper5 extends Mapper {
     constructor(nes) {
         super(nes);
         this.id = 5;
+        this.readSideEffects = true;            // $FFFA/$FFFB (frame end) and PCM read mode: see cpuRead
         this.ramAll = new Uint8Array(65536);
         this.prgRam = this.ramAll.subarray(0, 8192);
         this.exram = new Uint8Array(1024);
@@ -1505,6 +1506,8 @@ class Mapper5 extends Mapper {
             const s = (addr >> 13) - 3;
             const v = this.slotMem[s][this.slotOff[s] + (addr & 0x1FFF)];
             if (this.pcmMode && addr >= 0x8000 && addr < 0xC000) {     // PCM read mode: the byte read drives the DAC
+                const nes = this.nes;
+                if (nes.syncAPU) nes.syncAPU(nes.cpu.cycles + 1);      // the DAC changes in this very cycle
                 if (v === 0) this.pcmTrip = true;
                 else { this.pcmTrip = false; this.pcm = v; }
                 this.updateIrq();
@@ -1735,7 +1738,7 @@ class Mapper5 extends Mapper {
 // ----------------------------------------------------------------------------
 // Expansion audio interface (optional, any mapper):
 //   audioClock(cpuCycles)  advance the audio unit (called from the mapper's own
-//                          cpuClock hook, i.e. after every CPU instruction)
+//                          cpuClock hook, i.e. once per CPU cycle, see nes.js)
 //   audioOutput()          current expansion level in the APU mixer's unit
 //                          (0..1, one APU pulse at volume 15 = ~0.149); cheap,
 //                          called once per CPU cycle by APU.step()
@@ -2233,9 +2236,8 @@ class Mapper69 extends Mapper {
 // page (value & 1), pattern values $E0-$FF per $E800.  CHR-ROM nametables are
 // read-only.  IRQ: 15-bit up-counter, +1 per CPU cycle while enabled; on
 // reaching $7FFF the IRQ asserts and the counter stops (writing $7FFF does not
-// assert).  The counter is advanced by the cpuClock hook (after each CPU
-// instruction), so a read of $5000/$5800 sees the count at the start of the
-// instruction, like the other CPU-cycle IRQ mappers here.
+// assert).  The counter is advanced by the cpuClock hook once per CPU cycle,
+// so a read of $5000/$5800 sees the count of the read cycle itself.
 // Battery: the 128-byte internal RAM is exposed as `batteryExtra` (saved after
 // the 8 KB PRG RAM by the front end); 8 KB PRG RAM is always present.
 // ----------------------------------------------------------------------------
@@ -3342,7 +3344,6 @@ class MapperFDS extends Mapper {
 
     reset() {
         this.clock = 0;            // CPU cycle up to which timer / drive / audio have run
-        this.newIrqAt = Infinity;  // earliest IRQ assertion cycle since the last cpuClock
         this.timerReload = 0; this.timerCounter = 0; this.timerCtl = 0; this.timerOn = false;
         this.timerIrq = false; this.diskIrq = false;
         this.r4023 = 0; this.ctrl = 0x06; this.ext = 0x7F; this.writeData = 0; this.readData = 0;
@@ -3459,17 +3460,10 @@ class MapperFDS extends Mapper {
     // Run everything up to and including the tick of the current access cycle.
     sync() { this.advance(this.nes.cpu.cycles + 1); }
 
-    // After every CPU instruction (nes.js stepFrame).  An IRQ that this mapper asserted at a
-    // cycle before the instruction's interrupt poll (end of the second-to-last cycle) is
-    // taken after this instruction, as on hardware (cpu.js polls before cpuClock runs).
-    cpuClock() {
-        const cpu = this.nes.cpu, end = cpu.cycles;
-        this.advance(end);
-        if (this.newIrqAt !== Infinity) {
-            if (this.newIrqAt <= end - 2 && cpu.irqLine !== 0 && cpu.intPending === 0 && !cpu.irqInhibit) cpu.intPending = 1;
-            this.newIrqAt = Infinity;
-        }
-    }
+    // Once per CPU cycle (NES.syncAPU, which has already counted the cycle in apuCycle):
+    // timer, drive and audio run up to and including that cycle, so an IRQ is on the line
+    // at the interrupt poll of exactly the cycle it was asserted in.
+    cpuClock() { const t = this.nes.apuCycle; if (t > this.clock) this.advance(t); }
 
     // Ticks of the CPU cycles clock .. to-1
     advance(to) {
@@ -3500,10 +3494,7 @@ class MapperFDS extends Mapper {
         }
     }
 
-    raiseIrq(at) {
-        if (at < this.newIrqAt) this.newIrqAt = at;
-        this.updateIrq();
-    }
+    raiseIrq() { this.updateIrq(); }
 
     updateIrq() {
         const cpu = this.nes && this.nes.cpu;
@@ -3695,7 +3686,6 @@ class MapperFDS extends Mapper {
         }
         if (this.side >= this.streams.length) this.side = -1;
         if (this.pendingSide >= this.streams.length) this.pendingSide = -1;
-        this.newIrqAt = Infinity;
         this.mirroring = (this.ctrl & 0x08) ? 0 : 1;
         this.audio.load(r.audio);
         this.updateIrq();

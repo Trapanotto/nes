@@ -54,7 +54,8 @@ Known gaps:
 
 The core probes the mapper object for these members (`nes.js` `loadROM`, `ppu.js`). A mapper implements only what it needs.
 
-- `cpuClock(cycles)`: after every CPU instruction, with the cycles it took (IRQ counters, expansion audio).
+- `cpuClock(1)`: once per CPU cycle, in order, directly before `apu.step()` of the same cycle (`NES.syncAPU`; IRQ counters, expansion audio, FDS drive). The mapper is caught up like the APU: before a mapper register access (all cycles <= the access cycle) and at every interrupt poll. `readSideEffects = true` makes the CPU perform dummy reads of ROM for real (MMC5).
+- Timing model in short: CPU cycle = bus access; PPU, APU and mapper are caught up to the exact cycle/dot before anything can observe them (`NES.syncPPU` / `syncAPU`). Inside the PPU, sprite evaluation is computed at dot 257 (overflow dot and `$2004` bus value are derived on demand), sprite pattern fetches run at dots 261+8k / 263+8k, MMC3 A12 rises are computed per line. Not modelled: evaluation starting at a non-zero OAMADDR, OAM corruption, sub-dot CPU/PPU alignment, MMC5 scanline detection from the raw fetch pattern (it is clocked at dot 4 of each rendered line instead).
 - `audioClock(cycles)` / `audioOutput()`: expansion audio. `apu.expAudio` is the mapper; `audioOutput()` (0..1, one APU pulse at volume 15 ~ 0.149) is mixed as its own band-limited step.
 - `a12Rise()`: MMC3-style IRQ, once per filtered rising PPU A12 edge (`PPU.setA12Hook`).
 - `setExtHook` (`PPU.setExtHook`, MMC5-style): `ntFetch(v, slot, line)`, `atFetch(v)`, `bgRead(addr)`, `sprRead(addr)`, `ntRead(addr)` / `ntWrite(addr, val)` for $2007 nametable access, `ppuScanline(sl)` (dot 4 of rendered lines 0-239), and `lineIrq` (true while the CPU is synced at every dot 4).

@@ -38,6 +38,16 @@
 //       * apu.setRegion('ntsc'|'pal') is called by setRegion() if it exists.
 //       * DMC DMA: see scheduleDmcDma() / dmcDmaDone() below (used by the
 //         APU's DMC reader; cpu.stallCycles is no longer used by it).
+//
+//  Mapper  A mapper with a cpuClock hook (CPU-cycle IRQ counters, expansion
+//       audio, the FDS drive) shares the APU's clock and contract:
+//       mapper.cpuClock(1) is called exactly once per CPU cycle, in order,
+//       directly before apu.step() of the same cycle.  Before a mapper
+//       register access ($4018-$5FFF, writes to $8000-$FFFF) in cycle k and at
+//       every interrupt poll it has been ticked like the APU (all cycles <= k
+//       resp. < p), so its IRQ line and its audio level are exact to the
+//       cycle.  A mapper whose ROM reads have side effects sets
+//       readSideEffects (the CPU then performs dummy reads of ROM for real).
 class NES {
     constructor() {
         this.cpu = new CPU(this);
@@ -184,6 +194,7 @@ class NES {
         this.mapper.load(prgRom, chrRom, mirroring, fourScreen);
         // Optional per-instruction hook for mappers with CPU-cycle IRQ counters
         this.mapperClock = typeof this.mapper.cpuClock === 'function';
+        this.cpu.romSideEffects = !!this.mapper.readSideEffects;
         this.mapperIO = typeof this.mapper.ioRead === 'function';   // optional $4018-$5FFF read hook
         // Optional expansion audio (VRC6, Sunsoft 5B): the APU adds mapper.audioOutput() to its mix
         this.apu.expAudio = typeof this.mapper.audioOutput === 'function' ? this.mapper : null;
@@ -227,6 +238,7 @@ class NES {
         this.mapper = new MAPPER_CLASSES[20](this);
         this.mapper.loadDisk(this.fdsBios, sides);
         this.mapperClock = true;
+        this.cpu.romSideEffects = false;
         this.mapperIO = true;
         this.apu.expAudio = typeof this.mapper.audioOutput === 'function' ? this.mapper : null;
         this.apu.expLast = 0;
@@ -301,11 +313,19 @@ class NES {
         if (c >= this.eventCycle) this.syncPPUTo(c);
     }
 
-    // Step the APU for all CPU cycles < c.
+    // Step the APU - and a mapper with a cpuClock hook - for all CPU cycles < c.
+    // The mapper's tick of a cycle runs just before the APU's step of that
+    // cycle (which samples the mapper's audio level); apuCycle already counts
+    // the cycle being ticked, so a mapper can read the absolute time from it.
     syncAPU(c) {
         const apu = this.apu;
         let k = this.apuCycle;
-        while (k < c) { apu.step(); k++; }
+        if (this.mapperClock) {
+            const mapper = this.mapper;
+            while (k < c) { this.apuCycle = ++k; mapper.cpuClock(1); apu.step(); }
+        } else {
+            while (k < c) { apu.step(); k++; }
+        }
         this.apuCycle = k;
     }
 
@@ -361,8 +381,10 @@ class NES {
                 return (this.cpu.bus & 0xE0) | this.controller2.read();
             }
         } else if (this.mapperIO) {
+            if (this.mapperClock) this.syncAPU(this.cpu.cycles + 1);
             return this.mapper.ioRead(addr);   // $4018-$5FFF (FDS registers)
         } else if (addr >= 0x4020 && this.mapperReadLow) {
+            if (this.mapperClock) this.syncAPU(this.cpu.cycles + 1);
             const v = this.mapper.readLow(addr);
             if (v >= 0) return v;
         }
@@ -376,6 +398,7 @@ class NES {
         } else if (addr >= 0x4020) {
             // Bank switches / mirroring changes / IRQ registers act at the write cycle
             if (addr >= 0x8000 || addr < 0x6000) {
+                if (this.mapperClock) this.syncAPU(this.cpu.cycles + 1);
                 this.syncPPU();
                 this.mapper.cpuWrite(addr, val);
                 this.updateEventCycle();
@@ -416,17 +439,8 @@ class NES {
             this.ppuBaseCycle += d;
         }
 
-        if (this.mapperClock) {
-            // Mappers with CPU-cycle IRQ counters are clocked after each step
-            const mapper = this.mapper;
-            while (!ppu.frameReady && cpu.cycles < limit) {
-                const c = cpu.cycles;
-                cpu.step();
-                mapper.cpuClock(cpu.cycles - c);
-            }
-        } else {
-            while (!ppu.frameReady && cpu.cycles < limit) cpu.step();
-        }
+        // Mapper IRQ counters and expansion audio are clocked per CPU cycle by syncAPU()
+        while (!ppu.frameReady && cpu.cycles < limit) cpu.step();
         ppu.frameReady = false;
 
         return ppu.frameBuffer;

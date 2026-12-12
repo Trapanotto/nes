@@ -46,6 +46,7 @@ class CPU {
         this.bus = 0;              // last value on the CPU data bus (open bus)
         this.jammed = false;       // KIL/JAM opcode executed
         this.jamWarned = false;
+        this.romSideEffects = false;   // mapper reads of $8000-$FFFF have side effects: no dummy-read shortcut
         // DMC DMA request (see NES.scheduleDmcDma): absolute cycle from which
         // the DMC wants the bus, and the address to fetch.
         this.dmcDmaAt = Infinity;
@@ -116,7 +117,7 @@ class CPU {
     // Dummy read without using the value (skips the call for RAM/ROM, which
     // have no read side effects).
     dummy(addr) {
-        if (addr < 0x2000 || addr >= 0x8000) {
+        if (addr < 0x2000 || (addr >= 0x8000 && !this.romSideEffects)) {
             if (this.cycles >= this.dmcDmaAt) { this.read(addr); return; }
             this.cycles++;
         } else {
@@ -199,7 +200,7 @@ class CPU {
     // Halt / alignment cycle of the OAM DMA: repeats the read of PC (no DMC check, the loop handles it)
     oamIdle() {
         const pc = this.PC;
-        if (pc < 0x2000 || pc >= 0x8000) this.cycles++;
+        if (pc < 0x2000 || (pc >= 0x8000 && !this.romSideEffects)) this.cycles++;
         else this.busRead(pc);
     }
 
