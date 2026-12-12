@@ -449,17 +449,25 @@ function testSplit() {
 }
 
 // ============================ scanline IRQ ==================================
-// Unit level: ppuScanline() calls 341 dots apart
+// Unit level: the PPU's reads of whole lines fed to busRead() - one read every 2 dots, the
+// nametable fetch at dot 1, the attribute fetch at dot 3, pattern reads, and the two unused
+// nametable fetches at 337/339 that repeat the next line's first address
 function testIrqUnit() {
     const t = make();
     const m = t.m, ppu = t.nes.ppu, cpu = t.nes.cpu;
-    const frame = (from, to, cb) => {
-        for (let l = from; l <= to; l++) {
-            ppu.dotClock += 341; ppu.scanline = l; ppu.mask = 0x18;
-            m.ppuScanline(l);
-            if (cb) cb(l);
-        }
-        ppu.dotClock += 341 * 22; ppu.scanline = 241;
+    const rd = a => { m.busRead(a); ppu.dotClock += 2; };
+    const preFetch = () => { ppu.dotClock += 337; rd(0x2000); rd(0x2000); };             // end of the pre-render line
+    const line = (l, cb) => {
+        ppu.dotClock++; ppu.scanline = l; ppu.mask = 0x18;
+        rd(0x2000); rd(0x23C0);
+        if (cb) cb(l);
+        for (let i = 0; i < 166; i++) rd(i & 1 ? 0x0008 : 0x0000);
+        rd(0x2000); rd(0x2000);
+    };
+    const frame = (from, to, cb, stay) => {
+        preFetch();
+        for (let l = from; l <= to; l++) line(l, cb);
+        if (!stay) { ppu.dotClock += 341 * 21; ppu.scanline = 241; }
     };
     W(t, 0x5203, 100); W(t, 0x5204, 0x80);
     let fired = -1;
@@ -485,27 +493,36 @@ function testIrqUnit() {
     eq(m.readLow(0x5204) & 0x80, 0x80, 'pending flag kept while disabled');
     // in-frame flag
     W(t, 0x5204, 0x80);
-    frame(0, 120);
-    ppu.scanline = 120;  // reading during line 120 (dotClock still close to the last detection)
-    ppu.dotClock -= 341 * 22;
+    frame(0, 120, null, true);
     eq(m.readLow(0x5204) & 0x40, 0x40, 'in-frame during rendering');
-    ppu.mask = 0; eq(m.readLow(0x5204) & 0x40, 0, 'rendering off clears in-frame');
+    ppu.dotClock += 7; eq(m.readLow(0x5204) & 0x40, 0x40, 'still in-frame 3 CPU cycles after the last read');
+    ppu.dotClock += 3; eq(m.readLow(0x5204) & 0x40, 0, 'no PPU reads (rendering off) clears in-frame');
     // NMI vector read: in-frame, counter and pending cleared
-    ppu.mask = 0x18;
-    frame(0, 60); ppu.dotClock -= 341 * 22; ppu.scanline = 60;
+    ppu.dotClock += 341 * 30;
+    frame(0, 60, null, true);
     eq(m.irqPending, true, 'pending at line 60 ($5203 = 50)');
     m.cpuRead(0xFFFA);
     eq(m.irqPending, false, 'NMI vector read clears pending'); eq(m.inFrame, false, 'NMI vector read clears in-frame');
     eq(cpu.irqLine & 4, 0, 'NMI vector read drops /IRQ');
     // rendering pause inside the frame restarts the count
     W(t, 0x5203, 30); m.readLow(0x5204); fired = -1;
-    for (let l = 0; l < 20; l++) { ppu.dotClock += 341; m.ppuScanline(l); }
-    ppu.dotClock += 341 * 5;                  // 5 lines without detection
-    for (let l = 25; l < 70; l++) { ppu.dotClock += 341; m.ppuScanline(l); if ((cpu.irqLine & 4) && fired < 0) fired = l; }
+    ppu.dotClock += 341 * 30;
+    frame(0, 19, null, true);
+    ppu.dotClock += 341 * 4;                  // lines without PPU reads (rendering off)
+    preFetch();
+    for (let l = 25; l < 70; l++) line(l, () => { if ((cpu.irqLine & 4) && fired < 0) fired = l; });
     eq(fired, 25 + 30, 'count restarts after a gap');
+    // the match needs three reads in a row: a different address in between does not count
+    const t2 = make(); const m2 = t2.m, p2 = t2.nes.ppu;
+    const r2 = a => { m2.busRead(a); p2.dotClock += 2; };
+    r2(0x2000); r2(0x2000); r2(0x0000); r2(0x2000); r2(0x23C0);
+    eq(m2.inFrame, false, 'two equal nametable reads are not a scanline');
+    r2(0x2400); r2(0x2400); r2(0x2400); eq(m2.inFrame, false, 'third equal read: detection waits for the next read');
+    r2(0x0000); eq(m2.inFrame, true, 'the read after three equal nametable reads marks the scanline');
+    r2(0x1000); r2(0x1000); r2(0x1000); r2(0x1000); eq(m2.irqCounter, 0, 'equal pattern addresses do not count');
 }
 
-// Whole core: the CPU sees the IRQ at dot 4 of the target line
+// Whole core: the CPU sees the IRQ from dot 3 of the target line (the attribute fetch) on
 function testIrqSystem() {
     const { nes } = boot();
     const cpu = nes.cpu, ppu = nes.ppu;
@@ -522,7 +539,7 @@ function testIrqSystem() {
         ok(seen !== null, `IRQ seen for line ${target}`);
         if (seen) {
             eq(seen[0], target, `IRQ line for $5203=${target}`);
-            ok(seen[1] >= 5 && seen[1] <= 5 + 12, `IRQ dot for $5203=${target} (got ${seen[1]})`);
+            ok(seen[1] >= 4 && seen[1] <= 4 + 12, `IRQ dot for $5203=${target} (got ${seen[1]})`);
         }
         const st = nes.cpuRead(0x5204);
         eq(st & 0xC0, 0xC0, `$5204 at IRQ (line ${target}): pending + in-frame`);

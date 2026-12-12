@@ -9,6 +9,8 @@
 //    cycle demands, a mapper counter read sees the count of the read cycle, sprite
 //    patterns are fetched at their own dots (mid-hblank CHR switch), and $2004
 //    shows the OAM bus of the current dot while rendering
+//  - per-dot PPU: sprite evaluation as a state machine (OAMADDR as its counter, overflow),
+//    and run()'s loops against clocking every dot through dot()
 // Run from the project root:   node tools/boards-selftest.js
 // Synthetic ROMs only; expectations are written out from the NESdev wiki / emu2413,
 // not taken from the implementation.  Exit code != 0 on failure.
@@ -434,7 +436,9 @@ function oamBusRead() {
         nes.cpu.cycles++;
         const v = nes.cpuRead(0x2004);
         if (ppu.scanline !== 100) continue;
-        const d = ppu.cycle; seen++; dots.add(d < 65 ? 'clear' : d < 257 ? 'eval' : d < 321 ? 'fetch' : 'idle');
+        if (ppu.cycle === 0) continue;
+        const d = ppu.cycle - 1; seen++;             // the last dot clocked before the read
+        dots.add(d < 65 ? 'clear' : d < 257 ? 'eval' : d < 321 ? 'fetch' : 'idle');
         if (v !== expected(d)) { bad++; if (!first) first = `dot ${d}: got ${v}, expected ${expected(d)}`; }
     }
     ok(seen > 100 && dots.size === 4, `$2004 sampled across line 100 (${seen} reads)`);
@@ -444,8 +448,91 @@ function oamBusRead() {
     b.w(0x2001, 0x00); b.w(0x2003, 4); eq(b.r(0x2004), 100, '$2004 with rendering off reads OAM[OAMADDR]');
 }
 
+// Sprite evaluation is a state machine with OAMADDR as its counter: it starts at the sprite
+// OAMADDR points to at dot 65, and writes to $2004 while rendering only bump that counter
+function oamAddrEvaluation() {
+    const nes = spriteCore();
+    const ppu = nes.ppu;
+    const fb = ppu.frameBuffer, pc = ppu.paletteColors;
+    seek(nes, 100, 20);
+    nes.cpuWrite(0x2003, 4);                            // evaluation for line 101 starts at sprite 1
+    seek(nes, 100, 258);
+    eq(ppu.spriteCount, 1, 'OAMADDR = 4 at dot 65: sprite 0 is not evaluated');
+    eq(ppu.sprite0Present, true, 'the first sprite evaluated takes the place of sprite 0');
+    eq(ppu.oamAddr, 0, 'OAMADDR is 0 again during the sprite fetches');
+    seek(nes, 112, 0);
+    eq(fb[101 * 256 + 43], pc[0], 'line 101: sprite 0 missing');
+    eq(fb[101 * 256 + 83], pc[0x11], 'line 101: sprite 1 shown');
+    eq(fb[102 * 256 + 43], pc[0x11], 'line 102: sprite 0 back');
+    // the counter runs through OAM during evaluation
+    const n2 = spriteCore();
+    seek(n2, 100, 67); eq(n2.ppu.oamAddr, 1, 'dot 66: sprite 0 in range, byte counter 1');
+    seek(n2, 100, 73); eq(n2.ppu.oamAddr, 4, 'dot 72: sprite 0 copied, counter at sprite 1');
+    seek(n2, 100, 83);
+    const at = 8 + 4 * ((n2.ppu.cycle - 1 - 80) >> 1);    // sprites 0 and 1 copied (8 dots each), then 2 dots per sprite
+    eq(n2.ppu.oamAddr, at, `after dot ${n2.ppu.cycle - 1}: sprites 0-${at / 4 - 1} done, counter at sprite ${at / 4}`);
+    eq(n2.ppu.secondaryOam[0] + ',' + n2.ppu.secondaryOam[3] + ',' + n2.ppu.secondaryOam[7], '100,40,80', 'secondary OAM filled by the copy');
+    // $2004 write while rendering: OAM unchanged, sprite counter + 1
+    const before = n2.ppu.oam[12];
+    n2.cpuWrite(0x2004, 0x55);
+    eq(n2.ppu.oam[12], before, '$2004 write while rendering does not reach OAM');
+    eq(n2.ppu.oamAddr, at + 4, '$2004 write while rendering bumps the sprite counter');
+    // sprite overflow comes from the same state machine: 9 sprites on one line
+    const n3 = spriteCore();
+    const b = bus(n3);
+    b.w(0x2001, 0); b.w(0x2003, 0);
+    for (let n = 0; n < 64; n++) { b.w(0x2004, n < 9 ? 50 : 200); b.w(0x2004, 1); b.w(0x2004, 0); b.w(0x2004, n * 4); }
+    b.w(0x2001, 0x1E);
+    // 8 sprites copied in dots 65-128, the 9th one's Y read at 129 and compared at 130
+    seek(n3, 50, 100);
+    let lastClear = -1, firstSet = -1;
+    while (n3.ppu.scanline === 50 && firstSet < 0) {
+        if (n3.ppu.status & 0x20) firstSet = n3.ppu.cycle - 1; else lastClear = n3.ppu.cycle - 1;
+        n3.cpu.cycles++; n3.syncPPU();
+    }
+    ok(lastClear < 130 && lastClear >= 127, `overflow flag clear up to dot 129 (seen clear after dot ${lastClear})`);
+    ok(firstSet >= 130 && firstSet <= 132, `overflow flag set by dot 130 (seen set after dot ${firstSet})`);
+    seek(n3, 50, 258); eq(n3.ppu.spriteCount, 8, 'eight sprites for the next line');
+}
+
+// run() has loops of its own for the visible dots and the vblank lines: the result must be
+// the one of clocking every dot through dot()
+function dotLoopEquivalence() {
+    const hash = a => { let h = 0x811c9dc5; for (let i = 0; i < a.length; i++) { h ^= a[i]; h = Math.imul(h, 0x01000193); } return h >>> 0; };
+    for (const mapper of [3, 4]) {
+        const mk = slow => {
+            const nes = mapper === 3 ? spriteCore() : (() => {
+                const { nes } = newCore();
+                nes.loadROM(buildRom(4, 32, 16, { nes2: false, fillChr: chr => { for (let i = 0; i < chr.length; i++) chr[i] = (i * 37) ^ (i >> 5); } }).buffer, { name: 'mmc3.nes' });
+                nes.stepFrame(); nes.stepFrame();
+                const b = bus(nes);
+                for (let i = 0; i < 64; i++) b.wr(0x2000 + i * 7, i);
+                b.w(0x2003, 0); for (let n = 0; n < 256; n++) b.w(0x2004, (n * 53) & 0xFF);
+                b.w(0xC000, 20); b.w(0xC001, 0); b.w(0xE001, 0);           // MMC3 IRQ every 21 lines
+                b.w(0x2000, 0x28); b.w(0x2005, 3); b.w(0x2005, 0); b.w(0x2001, 0x1E);
+                return nes;
+            })();
+            if (slow) nes.ppu.run = function (k) { for (; k > 0; k--) this.dot(); };
+            return nes;
+        };
+        const a = mk(false), b = mk(true);
+        let same = true, irq = 0;
+        for (let i = 0; i < 4 && same; i++) {
+            for (const nes of [a, b]) {
+                for (let k = 0; k < 9000; k++) { nes.cpu.cycles += 1 + (k % 5); nes.syncPPU(); if (k % 97 === 0) nes.cpuRead(0x2002); }
+            }
+            irq |= a.cpu.irqLine;
+            same = hash(a.ppu.frameBuffer) === hash(b.ppu.frameBuffer) && a.ppu.status === b.ppu.status && a.ppu.v === b.ppu.v &&
+                a.ppu.dotClock === b.ppu.dotClock && a.ppu.scanline === b.ppu.scanline && a.ppu.cycle === b.ppu.cycle &&
+                a.cpu.irqLine === b.cpu.irqLine && (mapper !== 4 || a.mapper.irqCounter === b.mapper.irqCounter);
+        }
+        ok(same, `mapper ${mapper}: run() and dot-by-dot clocking give the same frames and state`);
+        if (mapper === 4) ok(irq !== 0, 'MMC3 IRQ fired from the fetches\' A12 edges');
+    }
+}
+
 // ============================ run ===========================================
-for (const f of [vrc6Nametables, vrc2Latch, mmc5BatteryAndPcm, vrc7Core, mapperIrqCycle, mapperCounterRead, spriteFetchDots, oamBusRead]) {
+for (const f of [vrc6Nametables, vrc2Latch, mmc5BatteryAndPcm, vrc7Core, mapperIrqCycle, mapperCounterRead, spriteFetchDots, oamBusRead, oamAddrEvaluation, dotLoopEquivalence]) {
     try { f(); } catch (e) { failures++; console.log(`FAIL ${f.name} threw: ${e.stack}`); }
 }
 console.log(`${checks} checks, ${failures} failures`);

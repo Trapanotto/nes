@@ -115,9 +115,11 @@ den Mappern 21, 23 und 25 wählt ein NES-2.0-Submapper die genaue Platine.
 
 **Zeitverhalten:** Der Kern ist zyklusgenau. Jeder Buszugriff der CPU ist ein Zyklus; PPU (auf den Dot),
 APU und die Mapper-Hardware (IRQ-Zähler, Zusatz-Audio, FDS-Laufwerk) werden vor jedem Zugriff und vor jeder
-Interrupt-Abfrage genau bis zu diesem Zyklus geführt. Sprite-Muster werden an ihren echten Dots gelesen, und
-`$2004` liefert während des Renderns den Wert des OAM-Busses. Bausteine, die gerade niemand beobachtet,
-werden dabei nachgeholt statt einzeln getaktet – das Ergebnis ist dasselbe, nur schneller.
+Interrupt-Abfrage genau bis zu diesem Zyklus geführt. Die PPU wird Dot für Dot getaktet: Hintergrund- und
+Sprite-Fetches an ihren echten Dots, ein Pixel pro Dot, die Sprite-Auswertung als Zustandsautomat mit
+`OAMADDR` als Zähler. Die Adressleitung A12 folgt jedem Fetch (MMC3-Zähler), und der MMC5 erkennt Zeilen aus
+dem Lesemuster der PPU. Nicht nachgebildet sind die OAM-Korruption beim Abschalten des Renderns mitten in
+der Auswertung und eine CPU/PPU-Ausrichtung feiner als ein Dot.
 
 Hinweis: Spielstände liegen in der IndexedDB des Browsers (ersatzweise im `localStorage`),
 Battery Saves, FDS-Disketten und Einstellungen im `localStorage`. Sie

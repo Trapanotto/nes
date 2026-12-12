@@ -1200,13 +1200,17 @@ class Mapper25 extends MapperVRC4x {
 //  Extended attributes: per tile, ExRAM bits 0-5 select a 4K CHR bank (with
 //  $5130 as bits 6-7) and bits 6-7 the palette.
 //  $5205/$5206 8x8 multiplier.
-//  Scanline IRQ: the PPU reports dot 4 of every rendered line 0-239
-//  (ppuScanline).  First line of a frame: in-frame set, counter = 0, pending
-//  cleared; later lines: counter + 1, pending set when it equals $5203 (0
-//  never matches).  /IRQ = pending AND enable ($5204 bit 7).  $5204 read:
-//  bit 7 pending (cleared by the read), bit 6 in-frame.  In-frame clears at
-//  the post-render line / with rendering off; reading the NMI vector
-//  ($FFFA/$FFFB) clears in-frame, the counter and the pending flag.
+//  Scanline IRQ: the chip watches the PPU's reads (busRead; every fetch hook
+//  counts as one).  Three reads in a row from the same nametable address -
+//  the two unused fetches at dots 337/339 and the first one of the next line
+//  - mark a scanline, which takes effect with the following read (the
+//  attribute fetch at dot 3, ppuScanline): first line of a frame: in-frame
+//  set, counter = 0, pending cleared; later lines: counter + 1, pending set
+//  when it equals $5203 (0 never matches).  /IRQ = pending AND enable ($5204
+//  bit 7).  $5204 read: bit 7 pending (cleared by the read), bit 6 in-frame.
+//  In-frame clears once the PPU has not read anything for 3 CPU cycles
+//  (post-render line, rendering off); reading the NMI vector ($FFFA/$FFFB)
+//  clears in-frame, the counter and the pending flag.
 //  Vertical split ($5200 bit 7 enable, bit 6 right side, bits 0-4 tile
 //  threshold; $5201 scroll; $5202 4K CHR bank): counted in tile fetches
 //  (0-33 per line, two prefetched tiles first); in the split region the
@@ -1220,7 +1224,7 @@ class Mapper25 extends MapperVRC4x {
 // write does not reproduce the hardware's bit shuffling); ExRAM writes in
 // modes 0/1 are accepted at any time; no MMC5A extras ($5207-$520A, $5800).
 // ----------------------------------------------------------------------------
-const MMC5_LINE_GAP = 400;       // PPU dots: more than this between two detected lines = new frame
+const MMC5_IDLE_DOTS = 10;       // PPU dots (3 CPU cycles) without a PPU read: rendering has stopped
 
 // MMC5 audio (NESdev "MMC5 audio"): two pulse channels like the 2A03 pulses
 // without sweep ($5000-$5003, $5004-$5007; periods < 8 are not silenced) and
@@ -1343,7 +1347,8 @@ class Mapper5 extends Mapper {
         this.tileMode = 0; this.tileOff = 0; this.tilePal = 0; this.tileFy = 0;
         this.splitCtl = 0; this.splitScroll = 0; this.splitBank = 0;
         this.irqCompare = 0; this.irqEnabled = false; this.irqPending = false;
-        this.inFrame = false; this.irqCounter = 0; this.lastDetect = -1e9;
+        this.inFrame = false; this.irqCounter = 0;
+        this.lastRead = -1e9; this.lastAddr = -1; this.matchCount = 0;
         this.lineIrq = false;
         this.pulse1.reset(); this.pulse2.reset();
         this.pcm = 0; this.pcmIrqEn = false; this.pcmTrip = false; this.pcmMode = 0;
@@ -1398,12 +1403,33 @@ class Mapper5 extends Mapper {
         this.mixAudio();
     }
 
-    // PPU hook: scanline detected (dot 4 of a rendered line 0-239).  A line
-    // detected more than ~1 line after the previous one (vblank, rendering
-    // off) starts a new frame: in-frame set, counter 0, IRQ acknowledged.
-    ppuScanline(sl) {
+    // Every PPU read (address on the PPU bus).  Three reads in a row from the
+    // same nametable address announce a scanline; the read after them clocks
+    // the counter.  A pause of 3 CPU cycles means the PPU is not rendering:
+    // in-frame clears and the match starts over.
+    busRead(addr) {
         const now = this.nes.ppu.dotClock;
-        if (!this.inFrame || now - this.lastDetect > MMC5_LINE_GAP) {
+        if (now - this.lastRead > MMC5_IDLE_DOTS) {
+            this.inFrame = false;
+            this.matchCount = 0;
+            this.lastAddr = -1;
+        }
+        this.lastRead = now;
+        if (this.matchCount >= 2) {
+            this.matchCount = 0;
+            this.ppuScanline();
+        } else if (addr === this.lastAddr && addr >= 0x2000 && addr < 0x3000) {
+            this.matchCount++;
+        } else {
+            this.matchCount = 0;
+        }
+        this.lastAddr = addr;
+    }
+
+    // Scanline detected.  Not in-frame (first line after vblank or after
+    // rendering was off): in-frame set, counter 0, IRQ acknowledged.
+    ppuScanline() {
+        if (!this.inFrame) {
             this.inFrame = true;
             this.irqCounter = 0;
             this.irqPending = false;
@@ -1411,16 +1437,12 @@ class Mapper5 extends Mapper {
             this.irqCounter = (this.irqCounter + 1) & 0xFF;
             if (this.irqCounter === this.irqCompare) this.irqPending = true;
         }
-        this.lastDetect = now;
         this.updateIrq();
     }
 
-    // In-frame flag as seen now: cleared once the PPU stops rendering
-    // (post-render line, rendering disabled, or no line detected for a while).
+    // In-frame flag as seen now: cleared once the PPU has stopped reading
     inFrameNow() {
-        const ppu = this.nes.ppu;
-        if (this.inFrame && ((ppu.mask & 0x18) === 0 || ppu.scanline >= 240 ||
-            ppu.dotClock - this.lastDetect > MMC5_LINE_GAP)) this.inFrame = false;
+        if (this.inFrame && this.nes.ppu.dotClock - this.lastRead > MMC5_IDLE_DOTS) this.inFrame = false;
         return this.inFrame;
     }
 
@@ -1605,6 +1627,7 @@ class Mapper5 extends Mapper {
 
     // Background nametable fetch (rendering)
     ntFetch(v, slot, line) {
+        this.busRead(0x2000 | (v & 0xFFF));
         const sc = this.splitCtl;
         if ((sc & 0x80) && this.exMode <= 1 && ((sc & 0x40) ? slot >= (sc & 0x1F) : slot < (sc & 0x1F))) {
             const s = this.splitScroll;
@@ -1630,6 +1653,7 @@ class Mapper5 extends Mapper {
     }
 
     atFetch(v) {
+        this.busRead(0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07));
         if (this.tileMode !== 0) return this.tilePal;
         const src = (this.ntMap >> ((v >> 9) & 6)) & 3;
         if (src === 3) return this.fillAttr;
@@ -1641,6 +1665,7 @@ class Mapper5 extends Mapper {
     }
 
     bgRead(addr) {
+        this.busRead(addr);
         const t = this.tileMode;
         if (t === 1) return this.chrData[this.tileOff + (addr & 0xFFF)];
         if (t === 2) return this.chrData[this.tileOff + ((addr & 0xFF8) | this.tileFy)];
@@ -1649,6 +1674,7 @@ class Mapper5 extends Mapper {
     }
 
     sprRead(addr) {
+        this.busRead(addr);
         return this.chrData[this.mapA[addr >> 10] + (addr & 0x3FF)];
     }
 
@@ -1662,7 +1688,7 @@ class Mapper5 extends Mapper {
             tileMode: this.tileMode, tileOff: this.tileOff, tilePal: this.tilePal, tileFy: this.tileFy,
             splitCtl: this.splitCtl, splitScroll: this.splitScroll, splitBank: this.splitBank,
             irqCompare: this.irqCompare, irqEnabled: this.irqEnabled, irqPending: this.irqPending,
-            inFrame: this.inFrame, irqCounter: this.irqCounter, lastDetect: this.lastDetect,
+            inFrame: this.inFrame, irqCounter: this.irqCounter, lastRead: this.lastRead, lastAddr: this.lastAddr, matchCount: this.matchCount,
             audio: { p1: this.pulse1.save(), p2: this.pulse2.save(), pcm: this.pcm, pcmIrqEn: this.pcmIrqEn,
                 pcmTrip: this.pcmTrip, pcmMode: this.pcmMode, apuPar: this.apuPar, frameCnt: this.frameCnt },
             exram: stateArray(this.exram), ramHi: stateArray(this.ramAll.subarray(8192))
@@ -1684,7 +1710,10 @@ class Mapper5 extends Mapper {
         this.splitCtl = r.splitCtl & 0xFF; this.splitScroll = r.splitScroll & 0xFF; this.splitBank = r.splitBank & 0xFF;
         this.irqCompare = r.irqCompare & 0xFF; this.irqEnabled = !!r.irqEnabled; this.irqPending = !!r.irqPending;
         this.inFrame = !!r.inFrame; this.irqCounter = r.irqCounter & 0xFF;
-        this.lastDetect = typeof r.lastDetect === 'number' && isFinite(r.lastDetect) ? r.lastDetect : -1e9;
+        const lr = typeof r.lastRead === 'number' ? r.lastRead : r.lastDetect;       // lastDetect: states of the older core
+        this.lastRead = typeof lr === 'number' && isFinite(lr) ? lr : -1e9;
+        this.lastAddr = typeof r.lastAddr === 'number' ? r.lastAddr : -1;
+        this.matchCount = r.matchCount | 0;
         this.lineIrq = this.irqEnabled;      // the CPU saves its own IRQ line state
         const a = r.audio || {};
         this.pulse1.load(a.p1); this.pulse2.load(a.p2);
