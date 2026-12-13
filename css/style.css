@@ -947,3 +947,206 @@ body.drop-target .main-layout {
         width: 48px;
     }
 }
+
+/* ---- cheats, recording, debugger ---- */
+.rec-indicator {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    padding: 4px 8px;
+    background: rgba(0, 0, 0, 0.7);
+    border-radius: 4px;
+    color: #ff4d4d;
+    font-family: 'Press Start 2P', monospace;
+    font-size: 0.55rem;
+    pointer-events: none;
+    animation: rec-blink 1.2s steps(2, start) infinite;
+}
+
+@keyframes rec-blink {
+    to {
+        opacity: 0.55;
+    }
+}
+
+.sys-btn.recording {
+    border-color: #ff4d4d;
+    color: #ff4d4d;
+}
+
+.nes-dialog.wide {
+    width: min(780px, calc(100vw - 24px));
+}
+
+.cheat-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.cheat-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.cheat-row.off .cheat-text {
+    color: #777;
+}
+
+.cheat-label {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    cursor: pointer;
+}
+
+.cheat-label input {
+    accent-color: var(--accent-color);
+}
+
+.cheat-text {
+    font-family: monospace;
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+}
+
+.sys-btn.cheat-del {
+    flex: 0 0 auto;
+    padding: 4px 8px;
+    font-size: 0.5rem;
+}
+
+.cheat-add {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+}
+
+.cheat-add .sys-btn {
+    flex: 0 0 auto;
+}
+
+.cheat-input {
+    flex: 1;
+    min-width: 0;
+    background: #151515;
+    color: var(--text-color);
+    border: 2px solid #555;
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-family: monospace;
+    font-size: 0.85rem;
+    text-transform: uppercase;
+}
+
+/* Netplay codes */
+.np-code {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    background: #151515;
+    color: var(--text-color);
+    border: 2px solid #555;
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-family: monospace;
+    font-size: 0.75rem;
+    word-break: break-all;
+}
+
+.np-code:focus-visible {
+    outline: 2px solid var(--accent-color);
+}
+
+.sys-btn.warn {
+    border-color: var(--accent-color);
+    color: var(--accent-color);
+}
+
+.cheat-input:focus-visible {
+    outline: 2px solid var(--accent-color);
+}
+
+.dbg-pre {
+    margin: 0;
+    padding: 8px;
+    background: #111;
+    border: 1px solid #333;
+    border-radius: 6px;
+    font-family: monospace;
+    font-size: 0.8rem;
+    line-height: 1.35;
+    overflow: auto;
+    color: #ddd;
+}
+
+.dbg-disasm {
+    background: #111;
+    border: 1px solid #333;
+    border-radius: 6px;
+    padding: 4px 0;
+    font-family: monospace;
+    font-size: 0.8rem;
+}
+
+.dbg-line {
+    padding: 0 8px;
+    white-space: pre;
+    cursor: pointer;
+}
+
+.dbg-line:hover {
+    background: #222;
+}
+
+.dbg-line.pc {
+    background: #3a2430;
+    color: #fff;
+}
+
+.dbg-line.bp {
+    color: #ff7b7b;
+}
+
+.dbg-bp-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.sys-btn.dbg-bp {
+    flex: 0 0 auto;
+    padding: 4px 8px;
+    font-size: 0.5rem;
+}
+
+.dbg-canvases {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.dbg-canvas {
+    background: #000;
+    image-rendering: pixelated;
+    width: 256px;
+    height: 256px;
+    max-width: 100%;
+}
+
+.dbg-canvas.dbg-nt {
+    width: 512px;
+    height: 480px;
+}
+
+.dbg-canvas.dbg-palette {
+    width: 256px;
+    height: 32px;
+}
+
+.dbg-oam {
+    max-height: 220px;
+}

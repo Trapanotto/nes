@@ -18,7 +18,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const FRONT_END = ['input', 'storage', 'rewind', 'dialogs', 'main'].map((f) => path.join(__dirname, '..', 'js', f + '.js'));
+const FRONT_END = ['input', 'storage', 'rewind', 'cheats', 'recorder', 'debugger', 'netplay', 'dialogs', 'main'].map((f) => path.join(__dirname, '..', 'js', f + '.js'));
 const SRAM_SIZE = 8192;
 const INDEX_HTML = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 
@@ -73,6 +73,13 @@ function makePad(pressedButtons = [], axes = [0, 0]) {
     return { buttons, axes };
 }
 
+// Walks PC through 0x8000, 0x8001, ... (one byte per step) like a tiny program
+class FakeCPU {
+    constructor() { this.PC = 0x8000; this.A = 0; this.X = 0; this.Y = 0; this.SP = 0xFD; this.cycles = 0; this.romSideEffects = false; this.steps = 0; }
+    step() { this.steps++; this.PC = 0x8000 + (this.steps % 8); this.cycles += 2; return 2; }
+    getFlags() { return 0x24; }
+}
+
 class FakeNES {
     constructor() {
         FakeNES.instances++;
@@ -84,7 +91,13 @@ class FakeNES {
         this.loadCalls = [];          // opts of every loadROM call
         this.setRegionCalls = [];     // region of every setRegion call
         this.loadedFrames = [];       // `frames` of every loaded state (rewind order)
-        this.ppu = { frameBuffer: new Uint32Array(256 * 240), oamCorruption: false };
+        this.ppu = {
+            frameBuffer: new Uint32Array(256 * 240), oamCorruption: false, frameReady: false,
+            palette: new Uint8Array(32), oam: new Uint8Array(256), ctrl: 0, mask: 0, v: 0, scanline: 0,
+            ppuRead() { return 0; }
+        };
+        this.ram = new Uint8Array(2048);
+        this.cpu = new FakeCPU();
         this.alignment = 0;
         this.apu = {
             audioContext: null,
@@ -136,7 +149,7 @@ class FakeNES {
             }
             const image = new Uint8Array(buffer.slice(0));
             this.fds = { sides: h[4], side: 0, writes: 0, changes: null, restored: undefined, inserts: [], ejects: 0, image };
-            this.mapper = { battery: false, prgRam: new Uint8Array(32768) };
+            this.mapper = { battery: false, prgRam: new Uint8Array(32768), cpuRead: (addr) => (addr * 3) & 0xFF };
             this.applyRegion('ntsc');
             return { prgSize: 0, chrSize: 0, mapper: 20, mirroring: 'FDS', region: this.region, fds: true, sides: h[4] };
         }
@@ -144,7 +157,7 @@ class FakeNES {
         if (h[0] !== 0x4e || h[1] !== 0x45 || h[2] !== 0x53 || h[3] !== 0x1a) {
             throw new Error('Invalid NES file');
         }
-        this.mapper = { battery: !!(h[6] & 0x02), prgRam: new Uint8Array(8192) };
+        this.mapper = { battery: !!(h[6] & 0x02), prgRam: new Uint8Array(8192), cpuRead: (addr) => (addr * 3) & 0xFF };
         if ((h[6] >> 4) === 5) {                                  // MMC5: 64 KB battery RAM, prgRam = its first 8 KB
             const all = new Uint8Array(65536);
             this.mapper = { battery: !!(h[6] & 0x02), prgRam: all.subarray(0, 8192), batteryRam: all };
@@ -169,6 +182,10 @@ class FakeNES {
     stepFrame() {
         if (this.firstPrgByte === undefined) this.firstPrgByte = this.mapper.prgRam[0];
         if (this.writeSram !== null) this.mapper.prgRam[0] = this.writeSram;
+        this.ppu.frameReady = false;
+        let n = 0;
+        while (!this.ppu.frameReady && n++ < 4) this.cpu.step();    // four 'instructions' per frame
+        this.ppu.frameReady = false;
         this.frames++;
         return this.ppu.frameBuffer;
     }
@@ -374,6 +391,7 @@ function createEnv(preset = {}, options = {}) {
         console
     };
     if (options.idb) sandbox.indexedDB = options.idb;
+    if (options.setup) options.setup(sandbox, el);
     const context = vm.createContext(sandbox);
     for (const file of FRONT_END) vm.runInContext(fs.readFileSync(file, 'utf8'), context, { filename: path.basename(file) });
 
@@ -1701,6 +1719,1545 @@ test('dialogs: keys go to the dialog, not the game; the saves dialog shows game,
     assert.strictEqual(env.get('nes').paused, false);
     env.tick(16.7);
     assert.strictEqual(env.get('nes').controller1.buttons, 0, 'X pressed in the dialog did not reach the game');
+});
+
+// ============================================================================
+// Cheats, recording, debugger, second player
+// ============================================================================
+const libLoad = require('./lib-load');
+const readJs = (name) => fs.readFileSync(path.join(__dirname, '..', 'js', name + '.js'), 'utf8');
+
+// The real core (js/cpu.js ... js/nes.js) plus js/cheats.js and js/debugger.js in one vm context, with the
+// helpers the tests need exported
+function loadCoreTools() {
+    const core = libLoad.loadJsSource().replace(/;globalThis\.__NES = NES;\s*$/, '');
+    const code = core + '\n;' + readJs('cheats') + '\n;' + readJs('debugger') + `
+;globalThis.__T = { NES, CheatEngine, decodeGameGenie, parseRamCheat, parseCheatCode, Debugger, disassemble, disassembleAround,
+    peekCpu, hexDumpLines, renderPatternTable, renderNametables, oamLines, DBG_OPCODES, paletteColorAbgr, flagsText, registerText, PALETTE };`;
+    const ctx = libLoad.makeContext();
+    vm.runInContext(code, ctx, { filename: 'core-with-tools.js' });
+    return ctx.__T;
+}
+
+// Program at $8000 (NROM-256):  8000 LDA $91D9 | 8003 STA $10 | 8005 LDA #$05 | 8007 STA $11 | 8009 JMP $8000
+// $91D9 holds $11. CHR: tile 0 row 0 = lo $FF / hi $00 (colour index 1 over 8 pixels), tile 1 row 0 = $FF / $FF (index 3)
+function makeProgramRom() {
+    const bytes = new Uint8Array(16 + 32768 + 8192);
+    bytes.set([0x4e, 0x45, 0x53, 0x1a, 2, 1, 0, 0]);
+    bytes.set([0xAD, 0xD9, 0x91, 0x85, 0x10, 0xA9, 0x05, 0x85, 0x11, 0x4C, 0x00, 0x80], 16);
+    bytes[16 + 0x11D9] = 0x11;
+    bytes[16 + 0x7FFC] = 0x00;
+    bytes[16 + 0x7FFD] = 0x80;
+    bytes[16 + 32768 + 0] = 0xFF;
+    bytes[16 + 32768 + 16 + 0] = 0xFF;
+    bytes[16 + 32768 + 16 + 8] = 0xFF;
+    return bytes.buffer;
+}
+
+// Independent encoder written from the Game Genie hardware bit layout (decoder test by round trip)
+function encodeGameGenie(addr, value, compare) {
+    const a = addr & 0x7FFF;
+    const n = new Array(compare === null || compare === undefined ? 6 : 8).fill(0);
+    n[0] = (value & 7) | ((value >> 4) & 8);
+    n[1] = ((value >> 4) & 7) | ((a >> 4) & 8);
+    n[2] = ((a >> 4) & 7) | (n.length === 8 ? 8 : 0);
+    n[3] = ((a >> 12) & 7) | (a & 8);
+    n[4] = (a & 7) | ((a >> 8) & 8);
+    n[5] = ((a >> 8) & 7);
+    if (n.length === 6) {
+        n[5] |= value & 8;
+    } else {
+        n[5] |= compare & 8;
+        n[6] = (compare & 7) | ((compare >> 4) & 8);
+        n[7] = ((compare >> 4) & 7) | (value & 8);
+    }
+    return n.map((v) => 'APZLGITYEOXUKSVN'[v]).join('');
+}
+
+function fakeStorage(preset = {}) {
+    const map = new Map(Object.entries(preset));
+    return {
+        map,
+        getItem: (k) => (map.has(k) ? map.get(k) : null),
+        setItem: (k, v) => { map.set(k, String(v)); },
+        removeItem: (k) => { map.delete(k); }
+    };
+}
+
+test('Game Genie: SXIOPO decodes to $91D9 = $AD; letters are case and dash tolerant; bad codes give German errors', () => {
+    const T = loadCoreTools();
+    const c = T.decodeGameGenie('SXIOPO');
+    assert.strictEqual(c.addr, 0x91D9);
+    assert.strictEqual(c.value, 0xAD);
+    assert.strictEqual(c.compare, null);
+    assert.strictEqual(c.code, 'SXIOPO');
+    assert.strictEqual(T.decodeGameGenie('sx-iopo').addr, 0x91D9);
+    assert.match(T.decodeGameGenie('SXIOP').error, /6 oder 8 Buchstaben/);
+    assert.match(T.decodeGameGenie('SXIOPB').error, /"B" kommt in Game-Genie-Codes nicht vor/);
+    assert.match(T.parseCheatCode('').error, /6 oder 8/);
+});
+
+test('Game Genie: 6 and 8 letter codes round trip through an independent encoder (address, value, compare)', () => {
+    const T = loadCoreTools();
+    let seed = 12345;
+    const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+    const cases = [[0x8000, 0x00, null], [0xFFFF, 0xFF, null], [0x91D9, 0xAD, null], [0x8000, 0x00, 0x00], [0xFFFF, 0xFF, 0xFF], [0xC123, 0x5A, 0xA5]];
+    for (let i = 0; i < 300; i++) cases.push([0x8000 + rnd(0x8000), rnd(256), i % 2 ? rnd(256) : null]);
+    for (const [addr, value, compare] of cases) {
+        const code = encodeGameGenie(addr, value, compare);
+        assert.strictEqual(code.length, compare === null ? 6 : 8);
+        const d = T.decodeGameGenie(code);
+        assert.deepStrictEqual([d.addr, d.value, d.compare], [addr, value, compare], code);
+    }
+    assert.strictEqual(encodeGameGenie(0x91D9, 0xAD, null), 'SXIOPO', 'the encoder agrees with the known code');
+});
+
+test('RAM cheats: AAAA:VV parses, normalises, and rejects addresses above $07FF', () => {
+    const T = loadCoreTools();
+    const r = T.parseRamCheat('75:9');
+    assert.deepStrictEqual([r.kind, r.addr, r.value, r.code], ['ram', 0x75, 9, '0075:09']);
+    assert.strictEqual(T.parseCheatCode('07ff:ff').code, '07FF:FF');
+    assert.strictEqual(T.parseCheatCode('$0010 : $0A').code, '0010:0A');
+    assert.match(T.parseRamCheat('0800:01').error, /0000 bis 07FF/);
+    assert.match(T.parseRamCheat('XYZ:1').error, /AAAA:VV/);
+    assert.match(T.parseRamCheat('0010:100').error, /AAAA:VV/);
+});
+
+test('Game Genie in the real core: data, operand and opcode reads are replaced; compare codes only on a match', () => {
+    const T = loadCoreTools();
+    const nes = new T.NES();
+    nes.loadROM(makeProgramRom(), { region: 'ntsc' });
+    const engine = new T.CheatEngine();
+    engine.setGame(nes, 'h1', null);
+    const frame = () => { nes.stepFrame(); };
+
+    frame();
+    assert.strictEqual(nes.ram[0x10], 0x11, 'no cheat: the ROM byte');
+    assert.strictEqual(nes.ram[0x11], 0x05);
+
+    assert.strictEqual(engine.add('SXIOPO', 'Daten').ok, true);          // $91D9 = $AD (data read of LDA abs)
+    frame();
+    assert.strictEqual(nes.ram[0x10], 0xAD);
+
+    engine.add(encodeGameGenie(0x8006, 0x09, null), 'Operand');          // LDA #$05 -> LDA #$09
+    frame();
+    assert.strictEqual(nes.ram[0x11], 0x09);
+
+    // compare: only if the ROM byte is $05 (match) / $06 (no match)
+    engine.remove(1);
+    engine.add(encodeGameGenie(0x8006, 0x0C, 0x06), 'falsch');
+    frame();
+    assert.strictEqual(nes.ram[0x11], 0x05, 'compare does not match: unchanged');
+    engine.add(encodeGameGenie(0x8006, 0x0D, 0x05), 'passt');
+    frame();
+    assert.strictEqual(nes.ram[0x11], 0x0D, 'compare matches: replaced');
+
+    // opcode fetch: LDA #$05 (A9) -> LDX #$05 (A2), so STA $11 stores the old A ($AD from the cheat above)
+    engine.remove(2);
+    engine.remove(1);
+    engine.add(encodeGameGenie(0x8005, 0xA2, null), 'Opcode');
+    nes.ram[0x11] = 0;
+    frame();
+    assert.strictEqual(nes.ram[0x11], 0xAD, 'opcode read patched');
+});
+
+test('Game Genie: no wrapper on the mapper without an enabled code; switching codes off or loading another ROM removes / moves it', () => {
+    const T = loadCoreTools();
+    const nes = new T.NES();
+    nes.loadROM(makeProgramRom(), { region: 'ntsc' });
+    const wrapped = () => Object.prototype.hasOwnProperty.call(nes.mapper, 'cpuRead');
+    const engine = new T.CheatEngine();
+    engine.setGame(nes, 'h2', null);
+    assert.strictEqual(wrapped(), false, 'nothing active: mapper untouched');
+    engine.add('0010:07', 'RAM');
+    assert.strictEqual(wrapped(), false, 'RAM codes need no ROM wrapper');
+    engine.add('SXIOPO', 'GG');
+    assert.strictEqual(wrapped(), true);
+    engine.setEnabled(1, false);
+    assert.strictEqual(wrapped(), false, 'disabled: wrapper gone, original read back');
+    assert.strictEqual(nes.mapper.cpuRead(0x91D9), 0x11);
+    engine.setEnabled(1, true);
+    assert.strictEqual(nes.mapper.cpuRead(0x91D9), 0xAD);
+
+    nes.loadROM(makeProgramRom(), { region: 'ntsc' });                  // new mapper object
+    assert.strictEqual(wrapped(), false);
+    engine.setGame(nes, 'h2', fakeStorage());                            // (list is empty with this storage)
+    assert.strictEqual(wrapped(), false);
+    engine.add('SXIOPO', '');
+    assert.strictEqual(nes.mapper.cpuRead(0x91D9), 0xAD);
+    engine.remove(0);
+    assert.strictEqual(wrapped(), false);
+    assert.strictEqual(nes.mapper.cpuRead(0x91D9), 0x11);
+});
+
+test('RAM cheats: written at once and after every frame; the list is kept per ROM in localStorage', () => {
+    const T = loadCoreTools();
+    const nes = new T.NES();
+    nes.loadROM(makeProgramRom(), { region: 'ntsc' });
+    const storage = fakeStorage();
+    const engine = new T.CheatEngine();
+    engine.setGame(nes, 'aaaa1111', storage);
+    assert.strictEqual(engine.add('0050:63', 'Leben').ok, true);
+    assert.strictEqual(nes.ram[0x50], 0x63, 'applied when added');
+    assert.strictEqual(engine.add('0050:63', 'doppelt').ok, false, 'duplicate refused');
+    nes.ram[0x50] = 0;
+    assert.strictEqual(engine.hasRam, true);
+    nes.stepFrame();
+    engine.applyFrame();
+    assert.strictEqual(nes.ram[0x50], 0x63, 'held every frame');
+    engine.setEnabled(0, false);
+    nes.ram[0x50] = 1;
+    engine.applyFrame();
+    assert.strictEqual(nes.ram[0x50], 1, 'disabled: no longer written');
+    engine.setEnabled(0, true);
+    engine.add('SXIOPO', 'Mario');
+
+    const stored = JSON.parse(storage.getItem('nes_cheats_aaaa1111'));
+    assert.strictEqual(stored.v, 1);
+    assert.deepStrictEqual(stored.list.map((c) => [c.code, c.desc, c.on]), [['0050:63', 'Leben', true], ['SXIOPO', 'Mario', true]]);
+
+    const other = new T.CheatEngine();
+    other.setGame(nes, 'aaaa1111', storage);
+    assert.deepStrictEqual(Array.from(other.list.map((c) => c.code)), ['0050:63', 'SXIOPO'], 'same ROM: restored');
+    assert.strictEqual(other.activeCount, 2);
+    other.setGame(nes, 'bbbb2222', storage);
+    assert.strictEqual(other.list.length, 0, 'other ROM: its own (empty) list');
+    const again = new T.CheatEngine();
+    again.setGame(nes, 'aaaa1111', storage);
+    again.remove(0);
+    again.remove(0);
+    assert.strictEqual(storage.getItem('nes_cheats_aaaa1111'), null, 'empty list removes the key');
+
+    storage.setItem('nes_cheats_cccc3333', '{not json');
+    other.setGame(nes, 'cccc3333', storage);
+    assert.strictEqual(other.list.length, 0, 'unreadable data is ignored');
+    storage.setItem('nes_cheats_cccc3333', JSON.stringify({ v: 1, list: [{ code: 'SXIOPO', on: false }, { code: 'QQ' }, { nope: 1 }, { code: '0900:01' }] }));
+    other.setGame(nes, 'cccc3333', storage);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(other.list.map((c) => [c.code, c.on]))), [['SXIOPO', false]], 'invalid entries are dropped, the disabled flag is kept');
+});
+
+test('cheats are not part of save states', () => {
+    const T = loadCoreTools();
+    const nes = new T.NES();
+    nes.loadROM(makeProgramRom(), { region: 'ntsc' });
+    nes.stepFrame();
+    const before = JSON.stringify(nes.saveState());
+    const engine = new T.CheatEngine();
+    engine.setGame(nes, 'h3', null);
+    engine.add('SXIOPO', '');
+    engine.add('0060:01', '');
+    const after = JSON.stringify(nes.saveState());
+    const noRam = (t) => t.replace(/"ram":\[[^\]]*\]/, '');
+    assert.strictEqual(noRam(after), noRam(before), 'only the RAM byte of the RAM code differs');
+    assert.deepStrictEqual(Object.keys(nes.saveState()), ['ram', 'cpu', 'ppu', 'apu', 'mapper', 'timing']);
+    nes.loadState(JSON.parse(before));                                  // loading an old state keeps the wrapper in place
+    assert.strictEqual(nes.mapper.cpuRead(0x91D9), 0xAD);
+});
+
+test('cheats dialog: add (button and Enter), toggle, delete, per ROM, restored on the next visit', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(70, false), 'cheat.nes');
+    const hash = fnv1a32(makeRom(70, false));
+    assert.strictEqual(env.el('btn-cheats').disabled, false);
+    env.click('btn-cheats');
+    assert.strictEqual(env.el('dlg-cheats').open, true);
+    assert.strictEqual(env.get('nes').paused, true, 'game paused while the dialog is open');
+    assert.strictEqual(env.el('cheats-game').textContent, 'cheat.nes');
+
+    env.el('cheat-code').value = 'sxiopo';
+    env.el('cheat-desc').value = 'Mehr Kraft';
+    env.click('btn-cheat-add');
+    assert.strictEqual(env.get('cheats.list.length'), 1);
+    assert.strictEqual(env.el('cheat-code').value, '', 'form cleared');
+    assert.strictEqual(env.el('cheats-msg').textContent, 'Code hinzugefügt und eingeschaltet.');
+    assert.strictEqual(env.el('btn-cheats').textContent, 'CHEATS (1)');
+    assert.match(env.el('cheat-list').children[0].children[0].children[1].textContent, /^SXIOPO {2}- Mehr Kraft {2}\[ROM \$91D9 = \$AD\]$/);
+    assert.strictEqual(env.get('nes').mapper.cpuRead(0x91D9), 0xAD, 'active in the cartridge');
+    assert.ok(env.localStorage.getItem('nes_cheats_' + hash), 'stored under the ROM hash');
+
+    env.el('cheat-code').value = 'SXIOPO';
+    env.click('btn-cheat-add');
+    assert.strictEqual(env.el('cheats-msg').textContent, 'Dieser Code steht schon in der Liste.');
+    assert.strictEqual(env.el('cheats-msg').classList.contains('error'), true);
+    env.el('cheat-code').value = 'HELLO!';
+    env.click('btn-cheat-add');
+    assert.match(env.el('cheats-msg').textContent, /kommt in Game-Genie-Codes nicht vor/);
+    assert.strictEqual(env.get('cheats.list.length'), 1);
+
+    env.el('cheat-code').value = '0010:7F';
+    env.el('cheat-code').dispatch('keydown', { code: 'Enter', preventDefault() {} });   // Enter adds, too
+    assert.strictEqual(env.get('cheats.list.length'), 2);
+    assert.strictEqual(env.el('btn-cheats').textContent, 'CHEATS (2)');
+    assert.strictEqual(env.get('nes').ram[0x10], 0x7F, 'RAM code applied at once');
+
+    env.el('cheat-on-0').dispatch('change', { target: { checked: false } });
+    assert.strictEqual(env.get('cheats.list[0].on'), false);
+    assert.strictEqual(env.get('nes').mapper.cpuRead(0x91D9), (0x91D9 * 3) & 0xFF, 'disabled: the ROM byte again');
+    assert.strictEqual(env.el('btn-cheats').textContent, 'CHEATS (1)');
+
+    env.el('dlg-cheats').close();
+    assert.strictEqual(env.get('nes').paused, false, 'game resumes');
+    env.get('nes').ram[0x10] = 0;
+    env.tick(env.now + 17);
+    env.tick(env.now + 17);
+    assert.strictEqual(env.get('nes').ram[0x10], 0x7F, 'RAM code held while the game runs');
+
+    // next visit: the list comes back for this ROM only
+    const env2 = createEnv({ ['nes_cheats_' + hash]: env.localStorage.getItem('nes_cheats_' + hash) });
+    env2.tick(0);
+    env2.load(makeRom(70, false), 'cheat.nes');
+    assert.deepStrictEqual(JSON.parse(env2.get('JSON.stringify(cheats.list)')).map((c) => [c.code, c.on]), [['SXIOPO', false], ['0010:7F', true]]);
+    assert.strictEqual(env2.el('btn-cheats').textContent, 'CHEATS (1)');
+    env2.load(makeRom(71, false), 'other.nes');
+    assert.strictEqual(env2.get('cheats.list.length'), 0);
+    assert.strictEqual(env2.el('btn-cheats').textContent, 'CHEATS');
+    env2.load(makeRom(70, false), 'cheat.nes');
+    env2.click('btn-cheats');
+    env2.click('cheat-del-1');
+    env2.click('cheat-del-0');
+    assert.strictEqual(env2.get('cheats.list.length'), 0);
+    assert.strictEqual(env2.localStorage.getItem('nes_cheats_' + hash), null);
+});
+
+test('cheats dialog: without a game nothing can be added; typing a code does not press game buttons', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.click('btn-cheats');                         // (the button is disabled in the page; the handler must still cope)
+    assert.strictEqual(env.el('btn-cheat-add').disabled, true);
+    env.el('cheat-code').value = 'SXIOPO';
+    env.click('btn-cheat-add');
+    assert.match(env.el('cheats-msg').textContent, /Zuerst ein Spiel laden/);
+    env.el('dlg-cheats').close();
+    env.load(makeRom(72, false));
+    env.key('KeyX', { target: { tagName: 'INPUT' } });
+    env.tick(16.7);
+    assert.strictEqual(env.get('nes').controller1.buttons & 1, 0);
+});
+
+test('RAM cheats apply after every frame of the running game', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(73, false));
+    env.get('cheats.add("0020:55", "")');
+    const nes = env.get('nes');
+    for (let i = 0; i < 5; i++) {
+        nes.ram[0x20] = 0;                           // the game overwrites it
+        env.tick(env.now + 17);
+        assert.strictEqual(nes.ram[0x20], 0x55, 'frame ' + i);
+    }
+});
+
+test('debugger: disassembler knows all 151 official opcodes and shows the others as .db', () => {
+    const T = loadCoreTools();
+    assert.strictEqual(T.DBG_OPCODES.filter(Boolean).length, 151);
+    const dis = (bytes, addr = 0x8000) => {
+        const mem = new Map(bytes.map((b, i) => [addr + i, b]));
+        const d = T.disassemble((a) => (mem.has(a) ? mem.get(a) : 0), addr);
+        return d.text + '|' + d.len;
+    };
+    assert.strictEqual(dis([0xAD, 0xD9, 0x91]), 'LDA $91D9|3');
+    assert.strictEqual(dis([0xA9, 0x05]), 'LDA #$05|2');
+    assert.strictEqual(dis([0x85, 0x10]), 'STA $10|2');
+    assert.strictEqual(dis([0xB5, 0x10]), 'LDA $10,X|2');
+    assert.strictEqual(dis([0xB6, 0x10]), 'LDX $10,Y|2');
+    assert.strictEqual(dis([0xBD, 0x00, 0x02]), 'LDA $0200,X|3');
+    assert.strictEqual(dis([0xB9, 0x00, 0x02]), 'LDA $0200,Y|3');
+    assert.strictEqual(dis([0xA1, 0x20]), 'LDA ($20,X)|2');
+    assert.strictEqual(dis([0xB1, 0x20]), 'LDA ($20),Y|2');
+    assert.strictEqual(dis([0x6C, 0xFC, 0xFF]), 'JMP ($FFFC)|3');
+    assert.strictEqual(dis([0x4C, 0x00, 0x80]), 'JMP $8000|3');
+    assert.strictEqual(dis([0x20, 0x34, 0x12]), 'JSR $1234|3');
+    assert.strictEqual(dis([0x0A]), 'ASL A|1');
+    assert.strictEqual(dis([0xEA]), 'NOP|1');
+    assert.strictEqual(dis([0x00]), 'BRK|1');
+    assert.strictEqual(dis([0xD0, 0xFE]), 'BNE $8000|2', 'branch to itself');
+    assert.strictEqual(dis([0xF0, 0x05], 0x8010), 'BEQ $8017|2');
+    assert.strictEqual(dis([0x10, 0x80], 0x8100), 'BPL $8082|2', 'negative offset');
+    assert.strictEqual(dis([0x8D, 0x00, 0x20]), 'STA $2000|3');
+    assert.strictEqual(dis([0x9D, 0x00, 0x03]), 'STA $0300,X|3');
+    assert.strictEqual(dis([0xE9, 0xFF]), 'SBC #$FF|2');
+    assert.strictEqual(dis([0xA7, 0x10]), '.db $A7|1', 'unofficial LAX');
+    assert.strictEqual(dis([0x1A]), '.db $1A|1', 'unofficial NOP');
+    assert.strictEqual(dis([0x02]), '.db $02|1', 'KIL');
+    // wrap-around at $FFFF and unreadable bytes
+    assert.strictEqual(T.disassemble((a) => (a === 0xFFFF ? 0xAD : a === 0 ? 0x34 : 0x12), 0xFFFF).text, 'LDA $1234');
+    assert.strictEqual(T.disassemble(() => -1, 0x2000).text, '???');
+    assert.strictEqual(T.disassemble((a) => (a === 0x2000 ? 0xAD : -1), 0x2000).text, 'LDA $??');
+});
+
+test('debugger: disassembly around PC starts on instruction boundaries and ends exactly on PC', () => {
+    const T = loadCoreTools();
+    const nes = new T.NES();
+    nes.loadROM(makeProgramRom(), { region: 'ntsc' });
+    const rd = (a) => T.peekCpu(nes, a);
+    const lines = T.disassembleAround(rd, 0x8007, 3, 3);
+    assert.deepStrictEqual(Array.from(lines.map((d) => d.addr.toString(16) + ' ' + d.text)),
+        ['8000 LDA $91D9', '8003 STA $10', '8005 LDA #$05', '8007 STA $11', '8009 JMP $8000', '800c BRK', '800d BRK']);
+    const near = T.disassembleAround(rd, 0x8005, 6, 0);
+    assert.strictEqual(near[near.length - 1].addr, 0x8005);
+    assert.strictEqual(near[near.length - 2].addr, 0x8003, 'the line before PC is a whole instruction');
+});
+
+test('debugger: memory is read without side effects ($2000-$5FFF are "--"), RAM and ROM are shown', () => {
+    const T = loadCoreTools();
+    const nes = new T.NES();
+    nes.loadROM(makeProgramRom(), { region: 'ntsc' });
+    nes.ram[0x0123] = 0x7E;
+    assert.strictEqual(T.peekCpu(nes, 0x0123), 0x7E);
+    assert.strictEqual(T.peekCpu(nes, 0x0923), 0x7E, 'RAM mirror');
+    assert.strictEqual(T.peekCpu(nes, 0x8000), 0xAD);
+    assert.strictEqual(T.peekCpu(nes, 0x91D9), 0x11);
+    for (const a of [0x2002, 0x2007, 0x3FFF, 0x4015, 0x4016, 0x4017, 0x4020, 0x5204, 0x5FFF]) assert.strictEqual(T.peekCpu(nes, a), -1, 'peek $' + a.toString(16));
+    nes.cpu.romSideEffects = true;
+    assert.strictEqual(T.peekCpu(nes, 0x8000), -1, 'ROM with read side effects');
+    nes.cpu.romSideEffects = false;
+
+    // reading $2002 / $4016 would change the PPU / controller state: neither may change while dumping
+    const ppuBefore = JSON.stringify(nes.ppu.saveState());
+    const strobe = nes.controller1.index;
+    const lines = T.hexDumpLines(nes, 0x2000, 2);
+    assert.strictEqual(lines.length, 2);
+    assert.match(lines[0], /^2000: -- -- -- -- -- -- -- --  -- -- -- -- -- -- -- -- \|\.{16}\|$/);
+    T.hexDumpLines(nes, 0x4000, 4);
+    assert.strictEqual(JSON.stringify(nes.ppu.saveState()), ppuBefore);
+    assert.strictEqual(nes.controller1.index, strobe);
+    assert.match(T.hexDumpLines(nes, 0x0120, 1)[0], /^0120: 00 00 00 7E 00/);
+    assert.match(T.hexDumpLines(nes, 0x8000, 1)[0], /^8000: AD D9 91 85 10 A9 05 85  11 4C 00 80/);
+});
+
+test('debugger: a breakpoint stops stepFrame before its instruction; continuing runs through it once', () => {
+    const T = loadCoreTools();
+    const nes = new T.NES();
+    nes.loadROM(makeProgramRom(), { region: 'ntsc' });
+    const dbg = new T.Debugger();
+    dbg.attach(nes);
+    const own = () => Object.prototype.hasOwnProperty.call(nes.cpu, 'step');
+    assert.strictEqual(own(), false, 'no breakpoints: the CPU is untouched');
+    const hits = [];
+    dbg.onBreak = (pc) => hits.push(pc);
+    dbg.addBreakpoint(0x8005);
+    assert.strictEqual(own(), true);
+
+    nes.stepFrame();
+    assert.deepStrictEqual(hits, [0x8005]);
+    assert.strictEqual(nes.cpu.PC, 0x8005, 'stopped at the breakpoint address');
+    assert.strictEqual(nes.ram[0x10], 0x11, 'instructions before it ran');
+    assert.strictEqual(nes.ram[0x11], 0, 'the instruction at the stop address did not');
+    assert.strictEqual(dbg.hitPc, 0x8005);
+
+    dbg.prepareResume();
+    nes.stepFrame();                                  // runs LDA #$05 .. JMP, then stops at the next lap
+    assert.deepStrictEqual(hits, [0x8005, 0x8005]);
+    assert.strictEqual(nes.ram[0x11], 0x05);
+    assert.strictEqual(nes.cpu.PC, 0x8005);
+
+    // single steps ignore breakpoints
+    dbg.stepInstruction();
+    assert.strictEqual(nes.cpu.PC, 0x8007);
+    assert.strictEqual(nes.cpu.A, 0x05);
+    dbg.removeBreakpoint(0x8005);
+    assert.strictEqual(own(), false, 'last breakpoint removed: the CPU is untouched again');
+    nes.stepFrame();
+    assert.strictEqual(hits.length, 2);
+});
+
+test('debugger: a breakpoint that is never hit does not change emulation; single steps follow the program', () => {
+    const T = loadCoreTools();
+    const run = (withBp) => {
+        const nes = new T.NES();
+        nes.loadROM(makeProgramRom(), { region: 'ntsc' });
+        const dbg = new T.Debugger();
+        dbg.attach(nes);
+        if (withBp) dbg.addBreakpoint(0x1234);
+        for (let i = 0; i < 20; i++) nes.stepFrame();
+        return [nes.cpu.cycles, nes.cpu.PC, nes.ppu.dotClock];
+    };
+    assert.deepStrictEqual(run(true), run(false));
+
+    const a = new T.NES(); a.loadROM(makeProgramRom(), { region: 'ntsc' });
+    const dbgA = new T.Debugger(); dbgA.attach(a);
+    for (let i = 0; i < 4; i++) dbgA.stepInstruction();
+    assert.strictEqual(a.cpu.PC, 0x8009);
+    assert.strictEqual(a.ram[0x10], 0x11);
+    assert.strictEqual(a.ram[0x11], 0x05);
+    assert.match(T.registerText(a), /A:05 {2}X:00 {2}Y:00 {2}SP:FD {2}PC:8009/);
+});
+
+test('debugger: PPU views draw the pattern tables, nametables (with attributes), palettes and the sprite list', () => {
+    const T = loadCoreTools();
+    const nes = new T.NES();
+    nes.loadROM(makeProgramRom(), { region: 'ntsc' });
+    nes.ppu.palette.set([0x0F, 0x16, 0x2A, 0x12, 0, 0x21, 0x22, 0x23]);        // BG palette 0 and 1
+    const abgr = (i) => T.paletteColorAbgr(nes, i);
+    const rgb = T.PALETTE[0x16];
+    assert.strictEqual(abgr(1), (0xFF000000 | ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | (rgb >> 16)) >>> 0, 'ABGR byte order of the canvas');
+
+    const pt = new Uint32Array(128 * 128);
+    T.renderPatternTable(nes, 0, 0, pt);
+    assert.strictEqual(pt[0], abgr(1), 'tile 0 row 0: colour index 1');
+    assert.strictEqual(pt[7], abgr(1));
+    assert.strictEqual(pt[128], abgr(0), 'tile 0 row 1 is empty: backdrop');
+    assert.strictEqual(pt[8], abgr(3), 'tile 1 row 0: index 3 of palette 0');
+    T.renderPatternTable(nes, 0, 1, pt);
+    assert.strictEqual(pt[0], abgr(5), 'palette 1 shows entry 5');
+
+    const nt = new Uint32Array(512 * 480);
+    nes.ppu.ppuWrite(0x2001, 1);                       // tile 1 at column 1 of the first nametable
+    nes.ppu.ppuWrite(0x23C0, 0x01);                    // attribute: palette 1 for the top-left 32x32 pixels
+    T.renderNametables(nes, nt);
+    assert.strictEqual(nt[0], abgr(5), 'tile 0 with palette 1 (attribute)');
+    assert.strictEqual(nt[8], abgr(7), 'tile 1 (index 3) with palette 1');
+    assert.strictEqual(nt[32], abgr(1), 'beyond the attribute block: palette 0');
+
+    nes.ppu.oam.set([0x20, 0xA4, 0x62, 0x10], 4);
+    const lines = T.oamLines(nes);
+    assert.strictEqual(lines.length, 64);
+    assert.match(lines[1], /^01 {2}X:10 Y:20 {2}T:A4 {2}PAL:2 {2}H \. HINTEN$/);
+});
+
+test('debugger dialog: opens on the paused game, shows registers and disassembly, steps, sets and clears breakpoints', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.click('btn-debug');                            // no game: nothing to show
+    assert.strictEqual(env.el('btn-dbg-step').disabled, true);
+    assert.strictEqual(env.el('dbg-regs').textContent, 'Kein Spiel geladen.');
+    env.el('dlg-debug').close();
+
+    env.load(makeRom(74, false));
+    env.tick(16.7);
+    env.click('btn-debug');
+    assert.strictEqual(env.el('dlg-debug').open, true);
+    assert.strictEqual(env.get('nes').paused, true);
+    assert.match(env.el('dbg-regs').textContent, /^A:00 {2}X:00 {2}Y:00 {2}SP:FD {2}PC:80/);
+    assert.ok(env.el('dbg-disasm').children.length >= 10);
+    const pcRow = env.el('dbg-disasm').children.find((r) => r.classList.contains('pc'));
+    assert.ok(pcRow && /^ > 80/.test(pcRow.textContent), pcRow && pcRow.textContent);
+
+    const steps = env.get('nes').cpu.steps;
+    env.click('btn-dbg-step');
+    assert.strictEqual(env.get('nes').cpu.steps, steps + 1);
+    env.el('dlg-debug').dispatch('keydown', { code: 'KeyS', preventDefault() {}, target: { tagName: 'DIV' } });
+    assert.strictEqual(env.get('nes').cpu.steps, steps + 2, 'S steps');
+    const frames = env.get('nes').frames;
+    env.click('btn-dbg-frame');
+    assert.strictEqual(env.get('nes').frames, frames + 1, 'BILD runs one frame');
+    env.el('dlg-debug').dispatch('keydown', { code: 'KeyN', preventDefault() {}, target: { tagName: 'DIV' } });
+    assert.strictEqual(env.get('nes').frames, frames + 2);
+    const stepsNow = env.get('nes').cpu.steps;
+    env.el('dlg-debug').dispatch('keydown', { code: 'KeyS', preventDefault() {}, target: { tagName: 'INPUT' } });
+    assert.strictEqual(env.get('nes').cpu.steps, stepsNow, 'typing S in a field does not step');
+
+    env.el('dbg-bp-input').value = 'zzzz';
+    env.click('btn-dbg-bp-add');
+    assert.match(env.el('dbg-msg').textContent, /Adresse als Hex/);
+    env.el('dbg-bp-input').value = '$8003';
+    env.click('btn-dbg-bp-add');
+    assert.deepStrictEqual(Array.from(env.get('dbg.breakpoints')), [0x8003]);
+    assert.ok(env.el('dbg-bp-8003'));
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(env.get('nes.cpu'), 'step'), true);
+    env.click('dbg-bp-8003');
+    assert.strictEqual(env.get('dbg.breakpoints.size'), 0);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(env.get('nes.cpu'), 'step'), false);
+    env.click('btn-dbg-bp-clear');
+
+    // memory and PPU tabs
+    env.click('tab-dbg-mem');
+    assert.match(env.el('dbg-mem').textContent, /^0000: /);
+    env.change('dbg-mem-addr', { value: '2000' });
+    assert.match(env.el('dbg-mem').textContent, /^2000: -- --/);
+    env.click('btn-dbg-mem-next');
+    assert.strictEqual(env.el('dbg-mem-addr').value, '2100');
+    env.click('tab-dbg-ppu');
+    assert.strictEqual(env.el('dbg-oam').textContent.split('\n').length, 64);
+    assert.ok(env.el('dbg-nt').getContext);
+    env.el('dlg-debug').close();
+    assert.strictEqual(env.get('nes').paused, false, 'closing resumes the game');
+});
+
+test('debugger: a breakpoint hit during play pauses and opens the panel; WEITER runs on and stops at the next pass', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(75, false));
+    env.get('dbg.addBreakpoint(0x8003)');
+    env.run(60, 200);
+    const nes = env.get('nes');
+    assert.strictEqual(nes.paused, true, 'breakpoint pauses the game');
+    assert.strictEqual(env.el('dlg-debug').open, true, 'panel opens');
+    assert.strictEqual(nes.cpu.PC, 0x8003);
+    assert.match(env.el('dbg-msg').textContent, /^Gestoppt bei Breakpoint \$8003/);
+    assert.match(env.status().textContent, /^Breakpoint bei \$8003/);
+    assert.match(env.el('dbg-regs').textContent, /PC:8003/);
+    const frames = nes.frames;
+    env.run(60, 200);
+    assert.strictEqual(nes.frames, frames, 'nothing runs while stopped');
+
+    env.click('btn-dbg-continue');
+    assert.strictEqual(env.el('dlg-debug').open, false);
+    env.run(60, 200);
+    assert.ok(nes.frames > frames, 'ran on');
+    assert.strictEqual(nes.paused, true, 'stopped at the same address on the next pass');
+    assert.strictEqual(env.el('dlg-debug').open, true);
+
+    // removing the breakpoint and continuing: the game runs freely
+    env.click('dbg-bp-8003');
+    env.click('btn-dbg-continue');
+    const f2 = nes.frames;
+    env.run(60, 200);
+    assert.ok(nes.frames > f2 + 5);
+    assert.strictEqual(nes.paused, false);
+});
+
+test('debugger: F6 opens it for a loaded game only; a new ROM clears the breakpoints', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.key('F6');
+    assert.strictEqual(env.el('dlg-debug').open, false, 'no game: nothing opens');
+    env.load(makeRom(76, false));
+    env.key('F6');
+    assert.strictEqual(env.el('dlg-debug').open, true);
+    env.el('dlg-debug').close();
+    env.get('dbg.addBreakpoint(0x8001)');
+    env.load(makeRom(77, false), 'next.nes');
+    assert.strictEqual(env.get('dbg.breakpoints.size'), 0);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(env.get('nes.cpu'), 'step'), false);
+});
+
+// ---- recording ----
+function recorderSetup(opts = {}) {
+    const log = { tracks: [], connects: 0, disconnects: 0, recorders: [], streams: [] };
+    return {
+        log,
+        setup(sandbox, el) {
+            if (opts.screenshot !== false) {
+                el('screen').toBlob = (cb, type) => cb(opts.nullBlob ? null : { size: 8, type, parts: ['PNG'] });
+            }
+            if (!opts.noRecorder) {
+                el('screen').captureStream = (fps) => {
+                    const stream = {
+                        fps, tracks: [], stopped: 0,
+                        addTrack(t) { this.tracks.push(t); log.tracks.push(t); },
+                        getTracks() { return [{ stop: () => { stream.stopped++; } }]; }
+                    };
+                    log.streams.push(stream);
+                    return stream;
+                };
+                sandbox.MediaRecorder = class {
+                    static isTypeSupported(m) { return m === 'video/webm;codecs=vp8,opus' || m === 'video/webm'; }
+                    constructor(stream, options) { this.stream = stream; this.options = options; this.state = 'inactive'; log.recorders.push(this); }
+                    start(slice) { this.state = 'recording'; this.slice = slice; }
+                    stop() {
+                        this.state = 'inactive';
+                        if (this.ondataavailable) this.ondataavailable({ data: { size: 1000 } });
+                        setImmediate(() => this.onstop());
+                    }
+                };
+            }
+            if (!opts.noAudio) {
+                sandbox.NesAudioOutput = {
+                    shared: {
+                        ctx: { createMediaStreamDestination: () => ({ stream: { getAudioTracks: () => [{ kind: 'audio' }] } }) },
+                        gain: { connect() { log.connects++; }, disconnect() { log.disconnects++; } }
+                    }
+                };
+            }
+        }
+    };
+}
+
+test('recorder: feature detection disables the button with a hint where MediaRecorder or captureStream is missing', () => {
+    let env = createEnv();                                  // no MediaRecorder at all
+    assert.strictEqual(env.el('btn-record').disabled, true);
+    assert.match(env.el('btn-record').title, /MediaRecorder/);
+    assert.strictEqual(env.el('btn-record').textContent, 'KEINE AUFNAHME');
+    env.load(makeRom(80, false));
+    assert.strictEqual(env.el('btn-record').disabled, true, 'a ROM load does not enable it');
+    env.key('F8');
+    assert.match(env.status().textContent, /MediaRecorder/);
+    assert.strictEqual(env.get('videoRecorder.active'), false);
+
+    const noCapture = recorderSetup();
+    env = createEnv({}, { setup(sandbox, el) { noCapture.setup(sandbox, el); delete el('screen').captureStream; } });
+    assert.strictEqual(env.el('btn-record').disabled, true);
+    assert.match(env.el('btn-record').title, /captureStream/);
+
+    const ok = recorderSetup();
+    env = createEnv({}, ok);
+    assert.strictEqual(env.el('btn-record').disabled, false);
+    assert.strictEqual(env.el('btn-record').textContent, '● AUFNAHME');
+    assert.strictEqual(env.get('recorderSupport(null, null).ok'), false);
+    assert.strictEqual(env.get('chooseRecordingMime({isTypeSupported: (m) => m === "video/webm"})'), 'video/webm');
+    assert.strictEqual(env.get('chooseRecordingMime(null)'), '');
+});
+
+test('recorder: start shows the indicator and adds the audio track, stop downloads a .webm and cleans up', async () => {
+    const ok = recorderSetup();
+    const env = createEnv({}, ok);
+    env.tick(0);
+    env.click('btn-record');
+    assert.match(env.status().textContent, /Load a ROM first/, 'a game is needed');
+    env.load(makeRom(81, false), 'Rec Game.nes');
+    env.tick(16.7);
+    env.click('btn-record');
+    assert.strictEqual(env.get('videoRecorder.active'), true);
+    assert.strictEqual(ok.log.recorders.length, 1);
+    assert.strictEqual(ok.log.recorders[0].options.mimeType, 'video/webm;codecs=vp8,opus', 'best supported type');
+    assert.strictEqual(ok.log.recorders[0].state, 'recording');
+    assert.strictEqual(ok.log.streams[0].fps, 60);
+    assert.strictEqual(ok.log.tracks.length, 1, 'emulator audio added to the stream');
+    assert.strictEqual(ok.log.connects, 1);
+    assert.strictEqual(env.el('rec-indicator').classList.contains('hidden'), false);
+    assert.strictEqual(env.el('btn-record').classList.contains('recording'), true);
+    assert.strictEqual(env.el('btn-record').textContent, '■ STOPP');
+    assert.match(env.status().textContent, /Bild und Ton/);
+    env.tick(16.7 + 5200);
+    assert.strictEqual(env.el('rec-indicator').textContent, '● REC 0:05');
+
+    env.key('F8');                                          // the hotkey stops it
+    assert.strictEqual(env.el('rec-indicator').classList.contains('hidden'), true);
+    await settle();
+    assert.strictEqual(env.downloads.length, 1);
+    assert.match(env.downloads[0].name, /^Rec Game - \d{4}-\d\d-\d\d \d\d-\d\d-\d\d\.webm$/);
+    assert.strictEqual(env.downloads[0].blob.parts[0].type, 'video/webm');
+    assert.strictEqual(ok.log.disconnects, 1, 'audio tap disconnected');
+    assert.strictEqual(ok.log.streams[0].stopped, 1, 'tracks stopped');
+    assert.strictEqual(env.get('videoRecorder.active'), false);
+    assert.strictEqual(env.el('btn-record').textContent, '● AUFNAHME');
+    assert.match(env.status().textContent, /^Aufnahme gespeichert: Rec Game - /);
+});
+
+test('recorder: without an audio graph the video is recorded alone; a failing MediaRecorder gives a message', async () => {
+    const ok = recorderSetup({ noAudio: true });
+    const env = createEnv({}, ok);
+    env.tick(0);
+    env.load(makeRom(82, false));
+    env.click('btn-record');
+    assert.match(env.status().textContent, /nur Bild/);
+    env.click('btn-record');
+    await settle();
+    assert.strictEqual(env.downloads.length, 1);
+
+    const bad = recorderSetup();
+    const env2 = createEnv({}, { setup(sandbox, el) { bad.setup(sandbox, el); sandbox.MediaRecorder = class { static isTypeSupported() { return true; } constructor() { throw new Error('boom'); } }; } });
+    env2.tick(0);
+    env2.load(makeRom(82, false));
+    env2.click('btn-record');
+    assert.strictEqual(env2.status().textContent, 'Aufnahme nicht möglich: boom');
+    assert.strictEqual(env2.status().classList.contains('error'), true);
+    assert.strictEqual(env2.get('videoRecorder.active'), false);
+});
+
+test('screenshot: the canvas is saved as PNG (also via F9); it needs a game', () => {
+    const rec = recorderSetup();
+    const env = createEnv({}, rec);
+    env.tick(0);
+    env.click('btn-screenshot');
+    assert.match(env.status().textContent, /Load a ROM first/);
+    assert.strictEqual(env.downloads.length, 0);
+    env.load(makeRom(83, false), 'Shot.nes');
+    assert.strictEqual(env.el('btn-screenshot').disabled, false);
+    env.tick(16.7);
+    env.click('btn-screenshot');
+    env.key('F9');
+    assert.strictEqual(env.downloads.length, 2);
+    assert.match(env.downloads[0].name, /^Shot - \d{4}-\d\d-\d\d \d\d-\d\d-\d\d\.png$/);
+    assert.strictEqual(env.downloads[0].blob.parts[0].type, 'image/png');
+    assert.match(env.status().textContent, /^Screenshot gespeichert: Shot - /);
+    assert.strictEqual(env.el('screen').width, 256);
+    assert.strictEqual(env.el('screen').height, 240, 'native size');
+    env.change('opt-overscan', { checked: true });
+    assert.strictEqual(env.el('screen').height, 224, 'with overscan hidden the canvas (and so the PNG) has 224 rows');
+
+    const none = recorderSetup({ nullBlob: true });
+    const env2 = createEnv({}, none);
+    env2.tick(0);
+    env2.load(makeRom(83, false));
+    env2.click('btn-screenshot');
+    assert.strictEqual(env2.status().textContent, 'Screenshot fehlgeschlagen.');
+    assert.strictEqual(env2.downloads.length, 0);
+});
+
+test('hotkeys for screenshot, recording and debugger are in the binding table and can be rebound', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(84, false));
+    env.click('btn-settings');
+    assert.strictEqual(env.el('bind-key-screenshot').textContent, 'F9');
+    assert.strictEqual(env.el('bind-key-record').textContent, 'F8');
+    assert.strictEqual(env.el('bind-key-debugger').textContent, 'F6');
+    env.click('bind-key-debugger');
+    env.key('KeyB');
+    assert.strictEqual(env.el('bind-key-debugger').textContent, 'B');
+    env.el('dlg-settings').close();
+    env.key('KeyB');
+    assert.strictEqual(env.el('dlg-debug').open, true, 'rebound hotkey works');
+    env.el('dlg-debug').close();
+    env.key('F6');
+    assert.strictEqual(env.el('dlg-debug').open, false, 'the old key is free');
+});
+
+// ---- second player ----
+test('player 2: keyboard keys can be rebound and then drive controller 2 only; the legend follows', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(90, false));
+    env.click('btn-settings');
+    for (const id of ['up', 'down', 'left', 'right', 'b', 'a', 'select', 'start']) {
+        assert.ok(env.el(`bind-key-p2.${id}`).textContent.length > 0, 'p2.' + id + ' in the binding table');
+        assert.ok(env.el(`bind-pad-p2.${id}`).textContent.length > 0);
+    }
+    env.click('bind-key-p2.a');
+    env.key('KeyN');
+    assert.strictEqual(env.el('bind-key-p2.a').textContent, 'N');
+    assert.strictEqual(env.el('bind-hint').textContent, 'SPIELER 2 A = N.');
+    assert.strictEqual(env.el('key-p2-ba').textContent, 'G / N', 'sidebar legend shows the new key');
+    assert.deepStrictEqual(JSON.parse(env.localStorage.getItem('nes_bindings')).keys['p2.a'], ['KeyN']);
+    env.click('dlg-settings-close');
+
+    env.key('KeyN');
+    env.tick(env.now + 17);
+    assert.strictEqual(env.get('nes').controller2.buttons, 1);
+    assert.strictEqual(env.get('nes').controller1.buttons, 0);
+    env.keyUp('KeyN');
+    env.key('KeyH');                                           // the old key does nothing now
+    env.tick(env.now + 17);
+    assert.strictEqual(env.get('nes').controller2.buttons, 0);
+
+    // the binding survives a reload of the page
+    const env2 = createEnv({ nes_bindings: env.localStorage.getItem('nes_bindings') });
+    env2.tick(0);
+    env2.load(makeRom(90, false));
+    env2.key('KeyN');
+    env2.tick(17);
+    assert.strictEqual(env2.get('nes').controller2.buttons, 1);
+});
+
+test('player 2: the second gamepad drives controller 2 with its own bindings; one pad leaves player 2 to the keyboard', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeRom(91, false));
+    env.setPads([makePad([0, 15])]);                           // only one pad: player 1
+    env.tick(17);
+    assert.strictEqual(env.get('nes').controller1.buttons, (1 << 0) | (1 << 7));
+    assert.strictEqual(env.get('nes').controller2.buttons, 0);
+    env.key('KeyH');                                           // keyboard for player 2 still works
+    env.tick(34);
+    assert.strictEqual(env.get('nes').controller2.buttons, 1);
+    env.keyUp('KeyH');
+
+    // bind pad button Y (3) of the second pad to player 2 A
+    env.setPads([makePad(), makePad()]);
+    env.click('btn-settings');
+    env.click('bind-pad-p2.a');
+    env.tick(51);
+    env.setPads([makePad(), makePad([3])]);                    // Y on pad 2
+    env.tick(68);
+    assert.strictEqual(env.el('bind-pad-p2.a').textContent, 'Y');
+    assert.match(env.el('bind-hint').textContent, /^SPIELER 2 A = Gamepad Y\./);
+    env.click('dlg-settings-close');
+    env.setPads([makePad([3]), makePad([3])]);
+    env.tick(85);
+    assert.strictEqual(env.get('nes').controller1.buttons, 0, 'Y on pad 1 is not player 1 A');
+    assert.strictEqual(env.get('nes').controller2.buttons, 1, 'Y on pad 2 is player 2 A');
+    env.setPads([makePad([0]), makePad([0])]);                 // A (the old binding) no longer drives player 2
+    env.tick(102);
+    assert.strictEqual(env.get('nes').controller1.buttons, 1);
+    assert.strictEqual(env.get('nes').controller2.buttons, 0);
+    // a stick: the second pad's stick is player 2's d-pad, the first pad's is player 1's
+    env.setPads([makePad([], [0.9, 0]), makePad([], [0, -0.9])]);
+    env.tick(119);
+    assert.strictEqual(env.get('nes').controller1.buttons, 1 << 7, 'pad 1 stick right');
+    assert.strictEqual(env.get('nes').controller2.buttons, 1 << 4, 'pad 2 stick up');
+    // an empty first slot (null) does not leave a hole: the only connected pad plays player 1
+    env.setPads([null, makePad([0])]);
+    env.tick(136);
+    assert.strictEqual(env.get('nes').controller1.buttons, 1);
+    assert.strictEqual(env.get('nes').controller2.buttons, 0);
+});
+
+test('player 2: all default keys are different from each other (players and hotkeys)', () => {
+    const env = createEnv();
+    const keys = JSON.parse(env.get('JSON.stringify(DEFAULT_KEY_BINDINGS)'));
+    const seen = new Map();
+    for (const [id, list] of Object.entries(keys)) {
+        for (const code of list) {
+            assert.ok(!seen.has(code), `${code} used by ${id} and ${seen.get(code)}`);
+            seen.set(code, id);
+        }
+    }
+    for (const id of ['p2.up', 'p2.down', 'p2.left', 'p2.right', 'p2.b', 'p2.a', 'p2.select', 'p2.start']) assert.strictEqual(keys[id].length, 1);
+});
+
+test('every id the front end looks up with $(...) exists in index.html; the new scripts load before main.js', () => {
+    const ids = new Set();
+    for (const f of ['main', 'dialogs', 'cheats', 'recorder', 'debugger', 'netplay']) {
+        for (const m of readJs(f).matchAll(/\$\('([a-zA-Z0-9_-]+)'\)/g)) ids.add(m[1]);
+    }
+    for (const m of readJs('debugger').matchAll(/debugCanvas\('([a-z0-9-]+)',/g)) ids.add(m[1]);
+    ids.add('dbg-pt0');
+    ids.add('dbg-pt1');
+    const missing = Array.from(ids).filter((id) => !new RegExp(`id="${id}"`).test(INDEX_HTML));
+    assert.deepStrictEqual(missing, []);
+    const order = Array.from(INDEX_HTML.matchAll(/<script src="js\/([a-z0-9]+)\.js">/g)).map((m) => m[1]);
+    const at = (n) => order.indexOf(n);
+    for (const n of ['cheats', 'recorder', 'debugger', 'netplay']) assert.ok(at(n) > at('nes') && at(n) < at('main'), n);
+});
+
+// ----------------------------------------------------------------------------
+// Netplay (js/netplay.js): two pages joined by a fake WebRTC (RTCPeerConnection + data channel)
+// with configurable latency; the players' codes are copied from one page into the other.
+// ----------------------------------------------------------------------------
+
+// Fake WebRTC shared by two environments: the offer names its peer connection, setting the answer
+// connects the two data channels. Messages arrive in order after world.latency() ms of the shared
+// clock (world.deliver(t)).
+let rtcAnswers = 0;      // answers applied by any fake peer connection (the connect click decodes its code asynchronously)
+function makeRtcWorld() {
+    const world = { pcs: [], queue: [], seq: 0, now: 0, latency: () => 0 };
+    class FakeChannel {
+        constructor(pc, label, opts) {
+            this.pc = pc; this.label = label; this.opts = opts; this.readyState = 'connecting';
+            this.peer = null; this.lastAt = 0; this.sent = [];
+            this.onopen = null; this.onmessage = null; this.onclose = null;
+        }
+        send(data) {
+            if (this.readyState !== 'open') throw new Error('InvalidStateError');
+            this.sent.push(data);
+            world.push(this, { data });
+        }
+        close() {
+            if (this.readyState === 'closed') return;
+            this.readyState = 'closed';
+            if (this.peer) world.push(this, { close: true });
+        }
+    }
+    world.push = (from, item) => {
+        const at = Math.max(from.lastAt, world.now + world.latency());
+        from.lastAt = at;
+        world.queue.push(Object.assign({ at, seq: world.seq++, to: from.peer }, item));
+    };
+    world.deliver = (t) => {
+        world.now = t;
+        world.queue.sort((a, b) => a.at - b.at || a.seq - b.seq);
+        while (world.queue.length && world.queue[0].at <= t) {
+            const m = world.queue.shift();
+            const to = m.to;
+            if (m.close) {
+                if (to.readyState !== 'closed') { to.readyState = 'closed'; if (to.onclose) to.onclose({}); }
+            } else if (to.readyState === 'open' && to.onmessage) {
+                to.onmessage({ data: m.data });
+            }
+        }
+    };
+    // the network goes away: both channels close without a goodbye
+    world.drop = () => {
+        world.queue.length = 0;
+        for (const pc of world.pcs) {
+            const ch = pc.channel;
+            if (ch && ch.readyState === 'open') { ch.readyState = 'closed'; if (ch.onclose) ch.onclose({}); }
+        }
+    };
+    class FakePC {
+        constructor(config) {
+            this.config = config; this.id = world.pcs.length + 1; world.pcs.push(this);
+            this.listeners = {}; this.iceGatheringState = 'new'; this.connectionState = 'new';
+            this.localDescription = null; this.remoteDescription = null; this.channel = null; this.closed = false;
+        }
+        addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+        fire(type, ev) { for (const fn of this.listeners[type] || []) fn(ev); }
+        createDataChannel(label, opts) { this.channel = new FakeChannel(this, label, opts); return this.channel; }
+        sdp(kind) {
+            return `v=0\r\no=- ${1000 + this.id} 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=fake-peer:${this.id}\r\na=fake-kind:${kind}\r\n` +
+                'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=sctp-port:5000\r\n';
+        }
+        async createOffer() { return { type: 'offer', sdp: this.sdp('offer') }; }
+        async createAnswer() {
+            if (!this.remoteDescription) throw new Error('no remote description');
+            return { type: 'answer', sdp: this.sdp('answer') };
+        }
+        async setLocalDescription(d) {
+            this.localDescription = { type: d.type, sdp: d.sdp };
+            this.iceGatheringState = 'gathering';
+            setImmediate(() => {          // candidates arrive later; the code must wait for them
+                this.localDescription = { type: d.type, sdp: d.sdp + `a=candidate:1 1 udp 2122260223 192.0.2.${this.id} 5000 typ host\r\n` };
+                this.fire('icecandidate', { candidate: { candidate: 'candidate:1' } });
+                this.iceGatheringState = 'complete';
+                this.fire('icegatheringstatechange', {});
+                this.fire('icecandidate', { candidate: null });
+            });
+        }
+        async setRemoteDescription(d) {
+            const m = /a=fake-peer:(\d+)/.exec(d.sdp);
+            if (!m || !/a=candidate:/.test(d.sdp)) throw new Error('bad remote description');
+            this.remoteDescription = d;
+            if (d.type === 'answer') { world.connect(this, world.pcs[Number(m[1]) - 1]); rtcAnswers++; }
+        }
+        close() {
+            this.closed = true;
+            this.connectionState = 'closed';
+            if (this.channel) this.channel.close();
+        }
+    }
+    world.connect = (host, guest) => {
+        setImmediate(() => {
+            const hc = host.channel;
+            const gc = new FakeChannel(guest, hc.label, hc.opts);
+            guest.channel = gc;
+            hc.peer = gc;
+            gc.peer = hc;
+            guest.fire('datachannel', { channel: gc });
+            hc.readyState = gc.readyState = 'open';
+            host.connectionState = guest.connectionState = 'connected';
+            if (hc.onopen) hc.onopen({});
+            if (gc.onopen) gc.onopen({});
+        });
+    };
+    world.FakePC = FakePC;
+    return world;
+}
+
+// FakeNES whose RAM depends on both controllers and whose state round-trips; logs the inputs of every frame
+class NetFakeNES extends FakeNES {
+    constructor() {
+        super();
+        this.inputLog = new Map();      // frames -> [controller 1, controller 2]
+        this.stateLoads = 0;
+    }
+    stepFrame() {
+        const a = this.controller1.buttons, b = this.controller2.buttons;
+        this.inputLog.set(this.frames, [a, b]);
+        this.ram[this.frames & 0x3FF] = (a ^ (b << 1) ^ this.frames) & 0xFF;
+        this.ram[0x7FF] = (this.ram[0x7FF] * 31 + a + 7 * b) & 0xFF;
+        return super.stepFrame();
+    }
+    saveState() {
+        return { netfake: 1, frames: this.frames, ram: Array.from(this.ram), steps: this.cpu.steps, pc: this.cpu.PC, region: this.region };
+    }
+    loadState(s) {
+        super.loadState(s);
+        if (!s || !s.netfake) return;
+        this.ram.set(s.ram);
+        this.cpu.steps = s.steps;
+        this.cpu.PC = s.pc;
+        this.frames = s.frames;
+        this.applyRegion(s.region);
+        this.inputLog = new Map();
+        this.stateLoads++;
+    }
+    reset() {
+        super.reset();
+        this.cpu.steps = 0;
+        this.cpu.PC = 0x8000;
+    }
+}
+
+// Two pages with a game each; host and guest tick at different refresh rates on a shared clock
+function netplayPages(opts = {}) {
+    const world = makeRtcWorld();
+    world.latency = opts.latency || (() => 20);
+    const copied = [];
+    const setup = (sandbox) => {
+        sandbox.RTCPeerConnection = world.FakePC;
+        sandbox.NES = NetFakeNES;
+        sandbox.navigator.clipboard = { writeText: (text) => { copied.push(text); return Promise.resolve(); } };
+        if (opts.compression) {
+            sandbox.CompressionStream = CompressionStream;
+            sandbox.DecompressionStream = DecompressionStream;
+        }
+    };
+    const host = createEnv(opts.preset || {}, { setup });
+    const guest = createEnv(opts.preset || {}, { setup });
+    let t = 0;
+    const pages = {
+        world, host, guest, copied,
+        stalled: { host: false, guest: false },
+        get t() { return t; },
+        run(ms) {
+            const end = t + ms;
+            while (t < end) {
+                t += 2;
+                if (t % 4 === 0 && !pages.stalled.host) host.tick(t);
+                if (t % 6 === 0 && !pages.stalled.guest) guest.tick(t);
+                world.deliver(t);
+            }
+        }
+    };
+    host.tick(0);
+    guest.tick(0);
+    host.load(opts.hostRom || makeRom(60, false), opts.name || 'duo.nes');
+    guest.load(opts.guestRom || makeRom(60, false), opts.name || 'duo.nes');
+    pages.run(300);
+    return pages;
+}
+
+// Waits (real time) until cond() holds: codes are made asynchronously (ICE gathering, CompressionStream)
+async function waitUntil(cond, what) {
+    for (let i = 0; i < 400 && !cond(); i++) await new Promise((r) => setTimeout(r, 2));
+    assert.ok(cond(), 'timed out waiting for ' + what);
+    await settle();
+}
+
+// Host offers, guest joins with the host's code, host connects with the guest's answer
+async function netplayConnect(p, opts = {}) {
+    const { host, guest } = p;
+    host.click('btn-netplay');
+    if (opts.delay) host.change('np-delay', { value: String(opts.delay) });
+    host.click('btn-np-host');
+    await waitUntil(() => host.el('np-offer').value, 'the offer code');
+    const offer = host.el('np-offer').value;
+    guest.click('btn-netplay');
+    guest.el('np-offer-in').value = offer;
+    guest.click('btn-np-join');
+    await waitUntil(() => guest.el('np-answer').value, 'the answer code');
+    const answer = guest.el('np-answer').value;
+    host.el('np-answer-in').value = answer;
+    { var answersBefore = rtcAnswers; } host.click('btn-np-connect');
+    await waitUntil(() => rtcAnswers > answersBefore, 'the answer to be applied');
+    await settle(20);
+    p.run(opts.ms || 400);
+    return { offer, answer };
+}
+
+// Synchronised pause from the host; returns when both stand still
+function pauseBoth(p) {
+    p.host.key('KeyP');
+    p.run(300);
+    assert.strictEqual(p.host.get('nes.paused'), true, 'host paused');
+    assert.strictEqual(p.guest.get('nes.paused'), true, 'guest paused');
+}
+
+function sameInputs(p) {
+    const a = p.host.get('nes'), b = p.guest.get('nes');
+    assert.strictEqual(a.frames, b.frames, 'both stand at the same frame');
+    assert.ok(a.inputLog.size > 30, 'frames were logged: ' + a.inputLog.size);
+    assert.deepStrictEqual(Array.from(a.inputLog.entries()), Array.from(b.inputLog.entries()), 'same inputs per frame');
+    assert.deepStrictEqual(Array.from(a.ram), Array.from(b.ram), 'same RAM');
+}
+
+test('netplay: feature detection disables the NETPLAY buttons with a hint where RTCPeerConnection is missing', () => {
+    let env = createEnv();
+    assert.strictEqual(env.el('btn-netplay').disabled, true);
+    assert.strictEqual(env.el('btn-netplay-mobile').disabled, true);
+    assert.strictEqual(env.el('btn-netplay').textContent, 'KEIN NETPLAY');
+    assert.match(env.el('btn-netplay').title, /RTCPeerConnection/);
+    env.load(makeRom(61, false));
+    assert.strictEqual(env.el('btn-netplay').disabled, true, 'a ROM load does not enable it');
+    env.get('netplayHost()');
+    assert.strictEqual(env.get('netplay'), null);
+    assert.match(env.el('np-status').textContent, /WebRTC/);
+
+    const world = makeRtcWorld();
+    env = createEnv({}, { setup: (sb) => { sb.RTCPeerConnection = world.FakePC; } });
+    assert.strictEqual(env.el('btn-netplay').disabled, false);
+    env.click('btn-netplay');
+    assert.strictEqual(env.el('dlg-netplay').open, true);
+    assert.strictEqual(env.el('btn-np-host').disabled, true, 'no game: nothing to offer');
+    env.get('netplayHost()');
+    assert.match(env.el('np-status').textContent, /Zuerst das Spiel laden/);
+    assert.strictEqual(env.get('netplay'), null);
+});
+
+test('netplay: offer / answer codes round trip (deflate and plain); malformed, damaged and wrong-kind codes are refused', async () => {
+    const env = createEnv({}, { setup: (sb) => { sb.CompressionStream = CompressionStream; sb.DecompressionStream = DecompressionStream; } });
+    const sdp = 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n' + 'a=candidate:1 1 udp 2122260223 192.0.2.1 5000 typ host\r\n'.repeat(4);
+    env.context.__sdp = sdp;
+    const z = await env.get('encodeNetplayCode("offer", __sdp)');
+    assert.match(z, /^NES1\.O\.Z\.[A-Za-z0-9_-]+\.[0-9a-f]{8}$/);
+    assert.ok(z.length < sdp.length, `compressed: ${z.length} < ${sdp.length}`);
+    assert.strictEqual(await env.get('decodeNetplayCode("' + z + '", "offer")'), sdp);
+    env.context.__wrapped = '  ' + z.replace(/(.{30})/g, '$1\r\n') + '\n';
+    assert.strictEqual(await env.get('decodeNetplayCode(__wrapped, "offer")'), sdp, 'line breaks of a chat client are ignored');
+    const r = await env.get('encodeNetplayCode("answer", __sdp, {compression: null})');
+    assert.match(r, /^NES1\.A\.R\./);
+    assert.strictEqual(await env.get('decodeNetplayCode("' + r + '", "answer")'), sdp);
+    const refused = async (code, kind) => {
+        env.context.__code = code;
+        try {
+            await env.get(`decodeNetplayCode(__code, "${kind}")`);
+        } catch (err) {
+            return err.message;
+        }
+        throw new Error('accepted: ' + code);
+    };
+    assert.match(await refused(z.slice(0, z.length - 12), 'offer'), /unvollständig/);
+    assert.match(await refused(z.slice(0, 20) + z.slice(32), 'offer'), /beschädigt oder unvollständig/);
+    const i = z.indexOf('.Z.') + 5;
+    assert.match(await refused(z.slice(0, i) + (z[i] === 'Q' ? 'R' : 'Q') + z.slice(i + 1), 'offer'), /Prüfsumme/);
+    assert.match(await refused('Hallo, hier ist mein Code', 'offer'), /kein Netplay-Code/);
+    assert.match(await refused(z, 'answer'), /Code eines Hosts/);
+    assert.match(await refused(r, 'offer'), /Antwort-Code/);
+    assert.match(await refused('', 'offer'), /Kein Code/);
+    const noInflate = createEnv();
+    noInflate.context.__code = z;
+    await assert.rejects(noInflate.get('decodeNetplayCode(__code, "offer")'), /DecompressionStream/);
+
+    // in the dialog: a bad code gives the message and starts nothing
+    const p = netplayPages();
+    p.guest.click('btn-netplay');
+    p.guest.el('np-offer-in').value = 'NES1.O.R.abc';
+    p.guest.click('btn-np-join');
+    await settle(10);
+    assert.match(p.guest.el('np-status').textContent, /kein Netplay-Code/);
+    assert.strictEqual(p.guest.el('np-status').classList.contains('error'), true);
+    assert.strictEqual(p.guest.get('netplay'), null);
+    p.host.click('btn-netplay');
+    p.host.click('btn-np-host');
+    await settle(20);
+    p.host.el('np-answer-in').value = p.host.el('np-offer').value;        // own code pasted by mistake
+    p.host.click('btn-np-connect');
+    await settle(10);
+    assert.match(p.host.el('np-status').textContent, /Code eines Hosts/);
+    assert.strictEqual(p.host.get('netplay.phase'), 'connecting');
+});
+
+test('netplay: two pages connect with the codes; the guest gets the host state; both emulate the same inputs per frame', async () => {
+    const p = netplayPages({ compression: true, latency: () => 25 });
+    const { host, guest } = p;
+    assert.ok(host.get('nes.frames') > 10 && guest.get('nes.frames') > 10, 'both played alone first');
+    host.click('btn-netplay');
+    host.change('np-delay', { value: '3' });
+    host.click('btn-np-host');
+    await waitUntil(() => host.el('np-offer').value, 'the offer code');
+    const offer = host.el('np-offer').value;
+    assert.match(offer, /^NES1\.O\.Z\./, 'compressed offer code');
+    assert.match(host.el('np-status').textContent, /Code dem Mitspieler schicken/);
+    host.click('btn-np-copy-offer');
+    await settle(2);
+    assert.deepStrictEqual(p.copied, [offer], 'copied to the clipboard');
+    assert.match(host.el('np-status').textContent, /kopiert/);
+    assert.strictEqual(host.get('netplayActive()'), false, 'not active before the answer');
+
+    guest.click('btn-netplay');
+    guest.el('np-offer-in').value = offer;
+    guest.click('btn-np-join');
+    await waitUntil(() => guest.el('np-answer').value, 'the answer code');
+    const answer = guest.el('np-answer').value;
+    assert.match(answer, /^NES1\.A\.Z\./);
+    guest.click('btn-np-copy-answer');
+    await settle(2);
+    assert.deepStrictEqual(p.copied, [offer, answer]);
+    host.el('np-answer-in').value = answer;
+    { var answersBefore = rtcAnswers; } host.click('btn-np-connect');
+    await waitUntil(() => rtcAnswers > answersBefore, 'the answer to be applied');
+    await settle(20);
+    p.run(400);
+
+    assert.strictEqual(host.get('netplayActive()'), true, 'host in a session');
+    assert.strictEqual(guest.get('netplayActive()'), true, 'guest in a session');
+    assert.strictEqual(host.get('netplay.role'), 'host');
+    assert.strictEqual(guest.get('netplay.delay'), 3, 'the host\'s input delay');
+    assert.strictEqual(guest.get('nes.stateLoads'), 1, 'the guest loaded the host state');
+    assert.strictEqual(host.get('nes.stateLoads'), 1, 'the host started from the same (sent) state');
+    assert.strictEqual(host.el('dlg-netplay').open, false, 'dialog closed on the host');
+    assert.strictEqual(guest.el('dlg-netplay').open, false, 'dialog closed on the guest');
+    assert.match(host.status().textContent, /Netplay läuft: du bist SPIELER 1/);
+    assert.match(guest.status().textContent, /Netplay läuft: du bist SPIELER 2/);
+    assert.strictEqual(host.el('btn-netplay').classList.contains('active'), true);
+    const sent = JSON.parse(p.world.pcs[0].channel.sent.find((m) => m.includes('"state"')));
+    assert.strictEqual(sent.s.state.netfake, 1, 'the state went over the channel');
+    assert.ok(!JSON.stringify(sent).includes('"prg'), 'no ROM data in the state message');
+
+    // both press their player-1 keys; the guest's become controller 2
+    host.key('KeyX');
+    guest.key('ArrowLeft');
+    p.run(1000);
+    host.keyUp('KeyX');
+    host.key('ArrowDown');
+    guest.keyUp('ArrowLeft');
+    guest.key('KeyZ');
+    p.run(1000);
+    pauseBoth(p);
+    sameInputs(p);
+    const log = Array.from(host.get('nes').inputLog.values());
+    assert.ok(log.some(([a, b]) => a === 1 && b === 1 << 6), 'host A + guest LEFT in one frame');
+    assert.ok(log.some(([a, b]) => a === 1 << 5 && b === 1 << 1), 'host DOWN + guest B in one frame');
+    assert.ok(log.every(([a, b]) => (a & ~0xFF) === 0 && (b & ~0xFF) === 0), 'only button bits reach the controllers');
+    assert.ok(host.get('nes.frames') - host.get('netplay.frame') >= 0);
+    assert.strictEqual(host.get('netplay.desyncFrame'), -1, 'no desync');
+    assert.strictEqual(guest.get('netplay.desyncFrame'), -1, 'no desync');
+    assert.ok(host.get('netplay.frame') >= 120, 'at least two hash checks: ' + host.get('netplay.frame'));
+    // resume from the guest resumes both
+    guest.key('KeyP');
+    p.run(300);
+    assert.strictEqual(host.get('nes.paused'), false, 'host resumed');
+    assert.strictEqual(guest.get('nes.paused'), false, 'guest resumed');
+    pauseBoth(p);
+    sameInputs(p);
+});
+
+test('netplay: a late peer makes the other wait (WARTE AUF MITSPIELER) instead of running ahead', async () => {
+    const p = netplayPages({ latency: () => 15 });
+    await netplayConnect(p, { delay: 2 });
+    const { host, guest } = p;
+    assert.strictEqual(host.get('netplayActive()') && guest.get('netplayActive()'), true);
+    p.run(300);
+    p.stalled.guest = true;                                 // the guest's page stops (slow machine, frozen tab)
+    const guestFrame = guest.get('netplay.frame');
+    const hostFrame = host.get('netplay.frame');
+    p.run(1000);
+    const ahead = host.get('netplay.frame') - guestFrame;
+    assert.ok(ahead <= 3, `host ran ${ahead} frames ahead of the stalled guest (delay 2)`);
+    assert.ok(host.get('netplay.frame') - hostFrame <= 3, 'the host stopped');
+    assert.strictEqual(host.el('osd').textContent, 'WARTE AUF MITSPIELER');
+    assert.strictEqual(host.el('osd').classList.contains('hidden'), false);
+    assert.strictEqual(host.get('nes.paused'), false, 'waiting is not pausing');
+    p.stalled.guest = false;
+    p.run(1000);
+    assert.ok(host.get('netplay.frame') > hostFrame + 30, 'the host runs again');
+    assert.notStrictEqual(host.el('osd').textContent, 'WARTE AUF MITSPIELER');
+    // the host's page alone running faster cannot pull ahead either
+    for (let i = 0; i < 30; i++) {
+        p.run(50);
+        const d = host.get('netplay.frame') - guest.get('netplay.frame');
+        assert.ok(Math.abs(d) <= 3, 'lead ' + d);
+    }
+    pauseBoth(p);
+    sameInputs(p);
+});
+
+test('netplay: different ROMs are refused on both sides; nothing is loaded', async () => {
+    const p = netplayPages({ guestRom: makeRom(62, false) });
+    await netplayConnect(p);
+    for (const env of [p.host, p.guest]) {
+        assert.strictEqual(env.get('netplay'), null);
+        assert.match(env.el('np-status').textContent, /Verschiedene Spiele/);
+        assert.match(env.status().textContent, /dieselbe ROM/);
+        assert.strictEqual(env.status().classList.contains('error'), true);
+        assert.strictEqual(env.get('nes.stateLoads'), 0, 'no state loaded');
+        assert.strictEqual(env.el('btn-rewind').disabled, false, 'nothing locked');
+    }
+    assert.match(p.guest.el('np-status').textContent, /beim Mitspieler: duo\.nes/);
+    const frames = p.guest.get('nes.frames');
+    p.guest.el('dlg-netplay').close();
+    p.run(200);
+    assert.ok(p.guest.get('nes.frames') > frames, 'the game runs on alone');
+});
+
+test('netplay: altered RAM on one side is detected as desync; NEU SYNCHRONISIEREN repairs it', async () => {
+    const p = netplayPages({ latency: () => 10 });
+    await netplayConnect(p);
+    const { host, guest } = p;
+    p.run(300);
+    guest.get('nes').ram[0x7FF] ^= 0x55;                    // mixed into every later frame
+    p.run(1500);
+    for (const env of [host, guest]) {
+        assert.ok(env.get('netplay.desyncFrame') >= 0, 'desync detected');
+        assert.match(env.status().textContent, /Desync/);
+        assert.match(env.status().textContent, /NEU SYNCHRONISIEREN/);
+        assert.strictEqual(env.el('btn-netplay').classList.contains('warn'), true);
+        assert.strictEqual(env.get('netplayActive()'), true, 'the session goes on');
+    }
+    assert.strictEqual(host.get('netplay.desyncFrame') % 60, 59, 'found at a hash frame');
+    guest.click('btn-netplay');
+    assert.strictEqual(guest.el('btn-np-resync').disabled, false);
+    guest.click('btn-np-resync');                            // the guest asks, the host resends
+    assert.match(guest.el('np-status').textContent, /angefordert/);
+    guest.el('dlg-netplay').close();
+    p.run(300);
+    assert.strictEqual(host.get('netplay.epoch'), 2);
+    assert.strictEqual(guest.get('nes.stateLoads'), 2, 'the guest loaded the state again');
+    for (const env of [host, guest]) {
+        assert.strictEqual(env.get('netplay.desyncFrame'), -1);
+        assert.strictEqual(env.el('btn-netplay').classList.contains('warn'), false);
+        assert.match(env.status().textContent, /neu synchronisiert/);
+    }
+    p.run(1500);
+    assert.strictEqual(host.get('netplay.desyncFrame'), -1, 'no new desync');
+    pauseBoth(p);
+    sameInputs(p);
+});
+
+test('netplay: TRENNEN and a lost connection return to single player with the game running', async () => {
+    let p = netplayPages();
+    await netplayConnect(p);
+    assert.strictEqual(p.guest.get('netplayActive()'), true);
+    p.run(300);
+    p.host.click('btn-netplay');
+    p.host.click('btn-np-end');
+    p.host.el('dlg-netplay').close();
+    p.run(200);
+    assert.strictEqual(p.host.get('netplay'), null);
+    assert.strictEqual(p.guest.get('netplay'), null);
+    assert.match(p.guest.status().textContent, /Mitspieler hat die Sitzung beendet/);
+    assert.match(p.guest.status().textContent, /Batteriespeicher/);
+    assert.match(p.host.status().textContent, /Netplay beendet/);
+    for (const env of [p.host, p.guest]) {
+        assert.strictEqual(env.el('btn-rewind').disabled, false, 'rewind available again');
+        assert.strictEqual(env.el('btn-netplay').classList.contains('active'), false);
+        const frames = env.get('nes.frames');
+        p.run(200);
+        assert.ok(env.get('nes.frames') > frames + 5, 'running alone');
+        assert.strictEqual(env.get('nes.paused'), false);
+    }
+
+    p = netplayPages();
+    await netplayConnect(p);
+    p.host.key('KeyP');                                      // paused together, then the line drops
+    p.run(300);
+    assert.strictEqual(p.guest.get('nes.paused'), true);
+    p.world.drop();
+    for (const env of [p.host, p.guest]) {
+        assert.strictEqual(env.get('netplay'), null);
+        assert.match(env.status().textContent, /Verbindung zum Mitspieler getrennt/);
+        assert.strictEqual(env.get('nes.paused'), false, 'a synchronised pause ends with the session');
+        assert.strictEqual(env.el('osd').textContent !== 'WARTE AUF MITSPIELER', true);
+    }
+    const frames = p.guest.get('nes.frames');
+    p.run(300);
+    assert.ok(p.guest.get('nes.frames') > frames + 5, 'the guest plays on alone');
+
+    // a silent peer times out
+    p = netplayPages();
+    await netplayConnect(p);
+    p.stalled.guest = true;
+    p.world.latency = () => 1e9;                             // nothing arrives any more
+    p.run(46000);
+    assert.strictEqual(p.host.get('netplay'), null);
+    assert.match(p.host.status().textContent, /Zeitüberschreitung/);
+});
+
+test('netplay: rewind, fast-forward, loading states, cheats, region, debugger and accuracy options are blocked; pause / reset / disk are shared', async () => {
+    const p = netplayPages();
+    const { host, guest } = p;
+    await host.get('saveState(1)');
+    await settle();
+    assert.strictEqual(host.el('slot-load-1').disabled, false, 'slot 1 can be loaded alone');
+    host.get('cheats.add("0020:55", "")');
+    host.get('dbg.addBreakpoint(0x9000)');
+    await netplayConnect(p);
+    assert.strictEqual(host.get('netplayActive()'), true);
+
+    for (const id of ['btn-rewind', 'btn-rewind-mobile', 'btn-ff', 'btn-ff-mobile', 'btn-load', 'btn-load-mobile', 'btn-region',
+        'btn-cheats', 'btn-debug', 'btn-state-import', 'slot-load-1']) {
+        assert.strictEqual(host.el(id).disabled, true, id + ' disabled');
+    }
+    for (const id of ['btn-pause', 'btn-reset', 'btn-save', 'btn-screenshot', 'btn-mute']) assert.strictEqual(host.el(id).disabled, false, id + ' stays');
+    assert.strictEqual(host.get('cheats.list.length'), 0, 'cheats set aside');
+    assert.strictEqual(host.get('cheats.activeCount'), 0);
+    assert.strictEqual(host.get('dbg.breakpoints.size'), 0, 'breakpoints set aside');
+    assert.ok(host.localStorage.getItem('nes_cheats_' + fnv1a32(makeRom(60, false))), 'the stored cheat list is kept');
+
+    // rewind (held key) and fast-forward (hold and toggle)
+    host.key('Backspace');
+    host.key('Tab');
+    p.run(300);
+    assert.strictEqual(host.get('rewinding'), false);
+    assert.strictEqual(host.get('ffActive'), false);
+    host.keyUp('Backspace');
+    host.keyUp('Tab');
+    host.key('KeyV');
+    assert.match(host.status().textContent, /Schnellvorlauf ist während einer Netplay-Sitzung gesperrt/);
+    assert.strictEqual(host.get('ffToggled'), false);
+    // loading a state (F4, file import)
+    const loads = host.get('nes.loadedFrames.length');
+    host.key('F4');
+    await settle();
+    assert.match(host.status().textContent, /Spielstand laden ist während/);
+    assert.strictEqual(host.get('nes.loadedFrames.length'), loads, 'no state loaded');
+    // region, debugger, accuracy options
+    host.get('cycleRegion()');
+    assert.match(host.status().textContent, /Regionswechsel/);
+    assert.deepStrictEqual(Array.from(host.get('nes.setRegionCalls')), []);
+    host.key('F6');
+    assert.strictEqual(host.el('dlg-debug').open, false);
+    assert.match(host.status().textContent, /Debugger/);
+    host.get('setCpuPpuAlignment(2)');
+    assert.strictEqual(host.get('nes.alignment'), 0, 'alignment waits for the end of the session');
+
+    // reset: both at the same frame
+    guest.key('KeyR');
+    p.run(300);
+    assert.strictEqual(host.get('nes.resets'), 1, 'host reset');
+    assert.strictEqual(guest.get('nes.resets'), 1, 'guest reset');
+    // pause from the guest pauses both at the same frame
+    guest.key('KeyP');
+    p.run(300);
+    assert.strictEqual(host.get('nes.paused'), true);
+    assert.strictEqual(host.get('nes.frames'), guest.get('nes.frames'), 'paused at the same frame');
+    host.key('KeyP');
+    p.run(300);
+    assert.strictEqual(guest.get('nes.paused'), false);
+    pauseBoth(p);
+    sameInputs(p);
+    assert.strictEqual(host.get('netplay.desyncFrame'), -1);
+
+    // a new ROM ends the session and brings everything back
+    host.load(makeRom(60, false), 'duo.nes');
+    p.run(200);
+    assert.strictEqual(host.get('netplay'), null);
+    assert.strictEqual(guest.get('netplay'), null, 'the guest is told');
+    assert.match(host.status().textContent, /Running: duo\.nes/);
+    assert.match(guest.status().textContent, /Mitspieler hat die Sitzung beendet/);
+    assert.strictEqual(host.get('cheats.list.length'), 1, 'cheats are back');
+    assert.strictEqual(host.get('dbg.breakpoints.size'), 0, 'a new ROM clears breakpoints as always');
+    assert.strictEqual(host.get('nes.alignment'), 2, 'the alignment chosen meanwhile is applied');
+    assert.strictEqual(guest.get('dbg.breakpoints.size'), 0);
+    for (const id of ['btn-rewind', 'btn-ff', 'btn-load', 'btn-region', 'btn-cheats', 'btn-debug']) {
+        assert.strictEqual(host.el(id).disabled, false, id + ' enabled again');
+        assert.strictEqual(guest.el(id).disabled, false, id + ' enabled again (guest)');
+    }
+});
+
+test('netplay: guest battery RAM is not stored while it holds the host state; breakpoints come back after TRENNEN', async () => {
+    const p = netplayPages({ hostRom: makeRom(63, true), guestRom: makeRom(63, true) });
+    const { host, guest } = p;
+    const key = 'nes_sram_' + fnv1a32(makeRom(63, true));
+    guest.get('dbg.addBreakpoint(0x9000)');
+    guest.get('nes').mapper.prgRam[1] = 0x11;
+    p.run(2100);                                             // stored alone
+    assert.strictEqual(Buffer.from(guest.localStorage.getItem(key), 'base64')[1], 0x11);
+    await netplayConnect(p);
+    assert.strictEqual(guest.get('netplayBatteryBlocked'), true);
+    assert.strictEqual(host.get('netplayBatteryBlocked'), false);
+    guest.get('nes').mapper.prgRam[1] = 0x22;
+    p.run(2500);
+    assert.strictEqual(Buffer.from(guest.localStorage.getItem(key), 'base64')[1], 0x11, 'guest kept its own save');
+    guest.click('btn-netplay');
+    guest.click('btn-np-end');
+    guest.el('dlg-netplay').close();
+    p.run(2500);
+    assert.strictEqual(Buffer.from(guest.localStorage.getItem(key), 'base64')[1], 0x11, 'still not stored after the session');
+    assert.strictEqual(guest.get('dbg.breakpoints.size'), 1, 'breakpoint restored');
+    assert.match(host.status().textContent, /Mitspieler hat die Sitzung beendet/);
+    guest.load(makeRom(63, true), 'duo.nes');               // the next game load stores again
+    assert.strictEqual(guest.get('netplayBatteryBlocked'), false);
+});
+
+test('netplay: the FDS disk button changes the disk on both sides at the same frame; an open debugger closes at the start', async () => {
+    const bios = Buffer.from(makeBios()).toString('base64');
+    const p = netplayPages({ preset: { nes_fds_bios: bios }, hostRom: makeFds(5, 2), guestRom: makeFds(5, 2), name: 'disk.fds' });
+    const { host, guest } = p;
+    assert.strictEqual(guest.get('isFdsGame()'), true);
+    // the guest looks into the debugger while the host connects
+    host.click('btn-netplay');
+    host.click('btn-np-host');
+    await waitUntil(() => host.el('np-offer').value, 'the offer code');
+    guest.click('btn-netplay');
+    guest.el('np-offer-in').value = host.el('np-offer').value;
+    guest.click('btn-np-join');
+    await waitUntil(() => guest.el('np-answer').value, 'the answer code');
+    guest.el('dlg-netplay').close();
+    guest.key('F6');
+    assert.strictEqual(guest.el('dlg-debug').open, true);
+    host.el('np-answer-in').value = guest.el('np-answer').value;
+    { var answersBefore = rtcAnswers; } host.click('btn-np-connect');
+    await waitUntil(() => rtcAnswers > answersBefore, 'the answer to be applied');
+    await settle(20);
+    p.run(400);
+    assert.strictEqual(guest.get('netplayActive()'), true);
+    assert.strictEqual(guest.el('dlg-debug').open, false, 'debugger closed (its steps would leave the lockstep)');
+    p.run(200);
+    guest.click('btn-disk');                                // 1A -> 1B, requested by the guest
+    p.run(300);
+    host.click('btn-disk');                                 // 1B -> eject, requested by the host
+    p.run(300);
+    for (const env of [host, guest]) {
+        assert.deepStrictEqual(Array.from(env.get('nes.fds.inserts')), [1], 'side 1B inserted');
+        assert.strictEqual(env.get('nes.fds.ejects'), 1, 'ejected once');
+        assert.strictEqual(env.el('btn-disk').textContent, 'DISK: LEER');
+    }
+    pauseBoth(p);
+    sameInputs(p);
 });
 
 // ----------------------------------------------------------------------------

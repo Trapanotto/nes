@@ -4,6 +4,7 @@
 // touch / gamepad, remappable via js/input.js), save-state slots (js/storage.js),
 // battery saves and status messages. Plain functions, no framework.
 // The dialogs (settings, save states) and display options live in js/dialogs.js.
+// Netplay (two browsers, lockstep over WebRTC) lives in js/netplay.js; its hooks here are marked NETPLAY.
 // ============================================================================
 
 const DEFAULT_FRAME_RATE = 60.0988;      // NTSC frames per second, fallback when the core reports none
@@ -45,7 +46,7 @@ const TOUCH_MAP = {
 const STICK_DEAD_ZONE = 0.5;
 
 const ROM_BUTTON_IDS = ['btn-pause', 'btn-reset', 'btn-save', 'btn-load', 'btn-save-mobile', 'btn-load-mobile', 'btn-region',
-    'btn-rewind', 'btn-ff', 'btn-rewind-mobile', 'btn-ff-mobile'];
+    'btn-rewind', 'btn-ff', 'btn-rewind-mobile', 'btn-ff-mobile', 'btn-cheats', 'btn-debug', 'btn-screenshot'];
 
 // Region choice cycles AUTO -> NTSC -> PAL -> AUTO
 const REGION_CHOICES = ['auto', 'ntsc', 'pal'];
@@ -197,6 +198,10 @@ function init() {
     });
 
     initDialogs();               // js/dialogs.js: settings / save-state dialogs, display options
+    initCheatsUi();              // js/cheats.js, js/recorder.js, js/debugger.js
+    initRecorderUi();
+    initDebuggerUi();
+    initNetplayUi();             // NETPLAY: js/netplay.js
     setupDragAndDrop();
     renderSlots();
     setFpsText('-');
@@ -211,6 +216,7 @@ function init() {
 function onAnimationFrame(now) {
     requestAnimationFrame(onAnimationFrame);
     pollGamepads();
+    if (netplay) netplayPoll(now);            // NETPLAY: keepalive / timeout, also while paused
     updateOsd(now);
 
     const elapsed = lastFrameTime === null ? 0 : Math.min(now - lastFrameTime, MAX_FRAME_DELTA_MS);
@@ -237,13 +243,13 @@ function onAnimationFrame(now) {
         do {
             advanceFrame();
             frames++;
-        } while (frames < UNCAPPED_MAX_FRAMES && performance.now() - start < UNCAPPED_BUDGET_MS);
+        } while (frames < UNCAPPED_MAX_FRAMES && !nes.paused && performance.now() - start < UNCAPPED_BUDGET_MS);
         accumulator = 0;
     } else {
         const maxFrames = MAX_FRAMES_PER_CALLBACK * speed;
         accumulator += elapsed * speed;
-        while (accumulator >= frameMs && frames < maxFrames) {
-            advanceFrame();
+        while (accumulator >= frameMs && frames < maxFrames && !nes.paused) {      // a breakpoint pauses in mid-loop
+            if (!advanceFrame()) break;           // NETPLAY: waiting for the other player's input
             accumulator -= frameMs;
             frames++;
         }
@@ -257,6 +263,8 @@ function onAnimationFrame(now) {
         saveSram();
     }
 
+    if (videoRecorder && videoRecorder.active) updateRecordingUi(now);
+
     if (now - fpsTime >= 1000) {
         const fps = frameCount * 1000 / (now - fpsTime);
         setFpsText(fps.toFixed(1) + ' fps');
@@ -265,17 +273,21 @@ function onAnimationFrame(now) {
     }
 }
 
+// false only during a netplay session while the other player's input is missing
 function advanceFrame() {
+    if (netplayActive()) return netplayFrame();   // NETPLAY: lockstep frame (js/netplay.js)
     if (rewinding) rewindStep();
     else runFrame();
+    return true;
 }
 
 function runFrame() {
     nes.controller1.setButtons(combinedButtons(P1));
     nes.controller2.setButtons(combinedButtons(P2));
     nes.stepFrame();
+    if (cheats.hasRam) cheats.applyFrame();         // js/cheats.js: RAM codes
     frameCount++;
-    if (rewindBuffer && ++framesSinceSnapshot >= REWIND_INTERVAL) {
+    if (rewindBuffer && !nes.paused && ++framesSinceSnapshot >= REWIND_INTERVAL) {
         framesSinceSnapshot = 0;
         takeSnapshot();
     }
@@ -313,19 +325,20 @@ function speedLabel() {
 
 // Applies held keys / the toggle: starts or stops fast-forward and rewind
 function updateSpeedState() {
-    const wantFf = ffToggled || isHeld('ffHold');
+    const wantFf = (ffToggled || isHeld('ffHold')) && !netplayActive();      // NETPLAY: no fast-forward
     if (wantFf !== ffActive) {
         ffActive = wantFf;
         updateFastForwardButtons();
         applyAudioHold();
     }
-    const wantRewind = isHeld('rewind') && !!rewindBuffer && !!nes && nes.running && !nes.paused;
+    const wantRewind = isHeld('rewind') && !!rewindBuffer && !!nes && nes.running && !nes.paused && !netplayActive();   // NETPLAY: no rewind
     if (wantRewind && !rewinding) startRewind();
     else if (!wantRewind && rewinding) stopRewind();
 }
 
 function toggleFastForward() {
     if (!nes || !nes.running) return;
+    if (netplayBlocked('Der Schnellvorlauf')) return;     // NETPLAY
     ffToggled = !ffToggled;
     updateSpeedState();
     showOsd(ffToggled ? 'SCHNELLVORLAUF ' + speedLabel() : 'NORMALE GESCHWINDIGKEIT');
@@ -450,6 +463,7 @@ function saveOptions() {
 // Accuracy options of the core (CPU/PPU clock alignment, OAM corruption)
 function applyAccuracyOptions() {
     if (!nes) return;
+    if (netplayActive()) return;          // NETPLAY: the host's options hold for the session; applied when it ends
     if (nes.setAlignment && nes.alignment !== cpuPpuAlignment) nes.setAlignment(cpuPpuAlignment);
     if (nes.ppu) nes.ppu.oamCorruption = oamCorruption;
 }
@@ -561,6 +575,9 @@ function runHotkey(id) {
         case 'slotPrev': selectSlot(currentSlot === 1 ? SLOT_COUNT : currentSlot - 1, true); break;
         case 'slotNext': selectSlot(currentSlot === SLOT_COUNT ? 1 : currentSlot + 1, true); break;
         case 'ffToggle': toggleFastForward(); break;
+        case 'screenshot': takeScreenshot(); break;
+        case 'record': toggleRecording(); break;
+        case 'debugger': if (nes && romHash && !netplayBlocked('Der Debugger')) openDialog('dlg-debug'); break;   // NETPLAY
     }
 }
 
@@ -724,7 +741,9 @@ function loadRomData(name, buffer) {
         storeFdsBios(new Uint8Array(buffer), name);
         return;
     }
+    netplayRomChanged();         // NETPLAY: another ROM (or a restart) ends the session
     saveSram();                  // keep the previous game's battery RAM / disk data before switching
+    netplayBatteryBlocked = false;   // NETPLAY: a guest's blocked battery RAM ends with the game
     if (!nes) nes = new NES();
     applyAccuracyOptions();
     if (fdsBios && nes.setFdsBios) nes.setFdsBios(fdsBios);
@@ -756,6 +775,10 @@ function loadRomData(name, buffer) {
     updateRegionButton();
     refreshFrameMs();
     resetRewind();
+    cheats.setGame(nes, hash, typeof localStorage !== 'undefined' ? localStorage : null);   // js/cheats.js
+    updateCheatsButton();
+    dbg.attach(nes);
+    dbg.clearBreakpoints();       // addresses of the previous game mean nothing here
 
     nes.apu.initAudio();         // idempotent
     restoreSram();               // must happen before the first stepFrame
@@ -879,6 +902,14 @@ function updateDiskButtons() {
 // (the core inserts the new side about half a second later, so the game notices).
 function cycleDisk() {
     if (!isFdsGame()) return;
+    if (netplayActive()) {           // NETPLAY: both sides change the disk at the same frame
+        netplayRequestDisk();
+        return;
+    }
+    applyDiskCycle();
+}
+
+function applyDiskCycle() {
     const count = nes.fdsSideCount();
     diskTarget = diskTarget < 0 ? 0 : (diskTarget + 1 < count ? diskTarget + 1 : -1);
     if (diskTarget < 0) {
@@ -912,6 +943,7 @@ function restoreDisk() {
 // Writes the disk changes when the game wrote to the disk since the last call (or when forced)
 function saveDisk(force) {
     if (!romHash || !isFdsGame()) return true;
+    if (netplayBatteryBlocked) return true;      // NETPLAY: the disk of a guest session is the host's
     const writes = nes.fdsWriteCount();
     if (!force && writes === lastDiskWrites) return true;
     const changes = nes.getDiskChanges();
@@ -1027,6 +1059,7 @@ function writeRegionChoice() {
 // Advances the region choice; applies it to the running game right away
 function cycleRegion() {
     if (!lastRom) return;
+    if (netplayBlocked('Der Regionswechsel')) return;     // NETPLAY
     const index = REGION_CHOICES.indexOf(regionChoice);
     regionChoice = REGION_CHOICES[(index + 1) % REGION_CHOICES.length];
     writeRegionChoice();
@@ -1127,6 +1160,7 @@ function restoreSram() {
 function saveSram() {
     saveDisk(false);             // FDS games save to disk instead of battery RAM
     if (!romHash || !hasBatterySram()) return true;
+    if (netplayBatteryBlocked) return true;      // NETPLAY: the battery RAM of a guest session is the host's
 
     const encoded = bytesToBase64(sramBytes());
     if (encoded === lastSavedSram) return true;
@@ -1275,6 +1309,7 @@ function loadState(slot = currentSlot) {
 }
 
 function applyState(record, message) {
+    if (netplayBlocked('Spielstand laden')) return false;     // NETPLAY
     if (record.romHash !== romHash) {
         setStatus('Der Spielstand gehört zu einem anderen Spiel', true);
         return false;
@@ -1357,12 +1392,20 @@ function downloadFile(name, data, type) {
 // ----------------------------------------------------------------------------
 function resetEmulator() {
     if (!nes || !nes.running) return;
+    if (netplayActive()) {           // NETPLAY: both sides reset at the same frame
+        netplayRequestReset();
+        return;
+    }
     nes.reset();
     setStatus('Game reset');
 }
 
 function togglePause() {
     if (!nes || !nes.running) return;
+    if (netplayActive()) {           // NETPLAY: pause and resume both sides together
+        netplayTogglePause();
+        return;
+    }
     autoPaused = false;
     setPaused(!nes.paused);
     setStatus(nes.paused ? 'Paused' : 'Running: ' + romName);
@@ -1474,6 +1517,7 @@ function updateOsd(now) {
     let text = '';
     if (rewinding) text = rewindAtStart ? '◀◀ ANFANG ERREICHT' : '◀◀ ZURÜCK';
     else if (ffActive) text = '▶▶ ' + speedLabel();
+    else if (netplayWaiting(now)) text = 'WARTE AUF MITSPIELER';      // NETPLAY
     else if (now < osdUntil) text = osdText;
     if (text === osdShown) return;
     osdShown = text;

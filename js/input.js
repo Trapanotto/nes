@@ -38,7 +38,10 @@ const INPUT_ACTIONS = [
     { id: 'slotNext', group: 'sys', label: 'SLOT +' },
     { id: 'ffHold', group: 'sys', label: 'SCHNELL (HALTEN)', hold: true },
     { id: 'ffToggle', group: 'sys', label: 'SCHNELL AN/AUS' },
-    { id: 'rewind', group: 'sys', label: 'ZURÜCK (HALTEN)', hold: true }
+    { id: 'rewind', group: 'sys', label: 'ZURÜCK (HALTEN)', hold: true },
+    { id: 'screenshot', group: 'sys', label: 'SCREENSHOT' },
+    { id: 'record', group: 'sys', label: 'AUFNAHME AN/AUS' },
+    { id: 'debugger', group: 'sys', label: 'DEBUGGER' }
 ];
 
 const INPUT_ACTION_BY_ID = {};
@@ -50,7 +53,8 @@ const DEFAULT_KEY_BINDINGS = {
     'p2.up': ['KeyI'], 'p2.down': ['KeyK'], 'p2.left': ['KeyJ'], 'p2.right': ['KeyL'],
     'p2.b': ['KeyG'], 'p2.a': ['KeyH'], 'p2.select': ['KeyY'], 'p2.start': ['KeyT'],
     pause: ['KeyP'], reset: ['KeyR'], mute: ['KeyM'], fullscreen: ['KeyF'], save: ['F2'], load: ['F4'],
-    slotPrev: ['Comma'], slotNext: ['Period'], ffHold: ['Tab'], ffToggle: ['KeyV'], rewind: ['Backspace']
+    slotPrev: ['Comma'], slotNext: ['Period'], ffHold: ['Tab'], ffToggle: ['KeyV'], rewind: ['Backspace'],
+    screenshot: ['F9'], record: ['F8'], debugger: ['F6']
 };
 
 // Standard Gamepad mapping: 0 = A (bottom), 2 = X (left), 8/9 = Back/Start, 12-15 = D-pad, 4/5 = LB/RB.

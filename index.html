@@ -17,6 +17,7 @@
             <input type="file" id="mobile-rom-file" accept=".nes,.fds,.bin,.nesstate,.sav" style="display:none;">
             <button id="btn-saves-mobile" class="file-btn mobile header-btn" title="Spielstände">💾</button>
             <button id="btn-settings-mobile" class="file-btn mobile header-btn" title="Einstellungen">⚙</button>
+            <button id="btn-netplay-mobile" class="file-btn mobile header-btn" title="Netplay: zu zweit über das Internet spielen">⇄</button>
         </div>
 
         <div class="screen-column">
@@ -24,6 +25,7 @@
                 <div class="screen-box" id="screen-box">
                     <canvas id="screen" width="256" height="240"></canvas>
                     <div id="osd" class="osd hidden" aria-live="polite"></div>
+                    <div id="rec-indicator" class="rec-indicator hidden" aria-live="polite"></div>
                 </div>
             </div>
         </div>
@@ -121,6 +123,17 @@
                     <button id="btn-settings" class="sys-btn" title="Tasten, Gamepad, Anzeige, Ton, Schnellvorlauf, Zurückspulen">OPTIONEN</button>
                 </div>
                 <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-cheats" class="sys-btn" disabled title="Game-Genie- und RAM-Codes für dieses Spiel">CHEATS</button>
+                    <button id="btn-debug" class="sys-btn" disabled title="Debugger: Register, Disassembler, Breakpoints, Speicher, PPU (F6)">DEBUGGER</button>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-netplay" class="sys-btn" title="Zu zweit in zwei Browsern spielen, direkt verbunden (WebRTC, ohne Server)">NETPLAY</button>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
+                    <button id="btn-screenshot" class="sys-btn" disabled title="Aktuelles Bild als PNG speichern (F9)">SCREENSHOT</button>
+                    <button id="btn-record" class="sys-btn" disabled title="Bild und Ton als WebM aufnehmen (F8)">● AUFNAHME</button>
+                </div>
+                <div class="sys-btn-row" style="margin-top: 10px;">
                     <button id="btn-rewind" class="sys-btn" disabled title="Gedrückt halten zum Zurückspulen">◀◀ ZURÜCK</button>
                     <button id="btn-ff" class="sys-btn" disabled title="Schnellvorlauf an / aus">▶▶ SCHNELL</button>
                 </div>
@@ -190,7 +203,7 @@
         </div>
         <div class="dlg-body">
             <div id="panel-controls" class="dlg-panel" role="tabpanel">
-                <p class="dlg-note">Feld anklicken, dann die neue Taste bzw. Gamepad-Taste drücken. Eine Taste gehört immer nur einer Funktion; sie wird woanders entfernt. Der linke Stick steuert zusätzlich immer das Steuerkreuz.</p>
+                <p class="dlg-note">Feld anklicken, dann die neue Taste bzw. Gamepad-Taste drücken. Eine Taste gehört immer nur einer Funktion; sie wird woanders entfernt. Der linke Stick steuert zusätzlich immer das Steuerkreuz. Das erste Gamepad spielt Spieler 1, das zweite Spieler 2; Spieler 2 hat auch eigene Tasten auf der Tastatur.</p>
                 <div class="bind-cols"><span></span><span>TASTATUR</span><span>GAMEPAD</span></div>
                 <div id="bind-table" class="bind-table"></div>
                 <p id="bind-hint" class="dlg-msg" aria-live="polite"></p>
@@ -286,16 +299,153 @@
         </div>
     </dialog>
 
+    <!-- Cheats: Game Genie and RAM codes, per game -->
+    <dialog id="dlg-cheats" class="nes-dialog" aria-labelledby="dlg-cheats-title">
+        <div class="dlg-head">
+            <span class="dlg-title" id="dlg-cheats-title">CHEATS</span>
+            <button id="dlg-cheats-close" class="sys-btn dlg-close" title="Schließen (ESC)" aria-label="Schließen">✕</button>
+        </div>
+        <div class="dlg-body">
+            <p id="cheats-game" class="dlg-sub"></p>
+            <p class="dlg-note">Game Genie: 6 oder 8 Buchstaben, z. B. SXIOPO. RAM-Code: AAAA:VV (Adresse 0000-07FF, Wert hexadezimal), wird nach jedem Bild gesetzt. Die Codes gelten für dieses Spiel und werden nicht in Spielständen gespeichert.</p>
+            <div id="cheat-list" class="cheat-list"></div>
+            <p id="cheats-empty" class="dlg-note">Noch keine Codes.</p>
+            <div class="cheat-add">
+                <input type="text" id="cheat-code" class="cheat-input" placeholder="CODE" maxlength="20" autocomplete="off" spellcheck="false" aria-label="Code">
+                <input type="text" id="cheat-desc" class="cheat-input" placeholder="BESCHREIBUNG" maxlength="60" autocomplete="off" aria-label="Beschreibung">
+                <button id="btn-cheat-add" class="sys-btn" disabled>HINZUFÜGEN</button>
+            </div>
+            <p id="cheats-msg" class="dlg-msg" aria-live="polite"></p>
+        </div>
+    </dialog>
+
+    <!-- Debugger: CPU, memory, PPU (the game is paused while it is open) -->
+    <dialog id="dlg-debug" class="nes-dialog wide" aria-labelledby="dlg-debug-title">
+        <div class="dlg-head">
+            <span class="dlg-title" id="dlg-debug-title">DEBUGGER</span>
+            <button id="dlg-debug-close" class="sys-btn dlg-close" title="Schließen (ESC)" aria-label="Schließen">✕</button>
+        </div>
+        <div class="dlg-tabs" role="tablist">
+            <button id="tab-dbg-cpu" class="sys-btn dlg-tab active" role="tab" aria-selected="true">CPU</button>
+            <button id="tab-dbg-mem" class="sys-btn dlg-tab" role="tab" aria-selected="false">SPEICHER</button>
+            <button id="tab-dbg-ppu" class="sys-btn dlg-tab" role="tab" aria-selected="false">PPU</button>
+        </div>
+        <div class="dlg-body">
+            <div class="sys-btn-row">
+                <button id="btn-dbg-step" class="sys-btn" title="Eine Anweisung ausführen (S)">SCHRITT (S)</button>
+                <button id="btn-dbg-frame" class="sys-btn" title="Ein Bild ausführen (N)">BILD (N)</button>
+                <button id="btn-dbg-continue" class="sys-btn" title="Fenster schließen und weiterspielen (C)">WEITER (C)</button>
+            </div>
+            <div id="panel-dbg-cpu" class="dlg-panel" role="tabpanel">
+                <pre id="dbg-regs" class="dbg-pre"></pre>
+                <div id="dbg-disasm" class="dbg-disasm"></div>
+                <p class="dlg-note">Zeile anklicken = Breakpoint an / aus. Das Spiel hält an, bevor die Anweisung an dieser Adresse läuft.</p>
+                <div class="cheat-add">
+                    <input type="text" id="dbg-bp-input" class="cheat-input" placeholder="BREAKPOINT $C000" maxlength="8" autocomplete="off" spellcheck="false" aria-label="Breakpoint-Adresse">
+                    <button id="btn-dbg-bp-add" class="sys-btn">SETZEN</button>
+                    <button id="btn-dbg-bp-clear" class="sys-btn">ALLE LÖSCHEN</button>
+                </div>
+                <div id="dbg-bp-list" class="dbg-bp-list"></div>
+                <p id="dbg-bp-empty" class="dlg-note">Keine Breakpoints.</p>
+            </div>
+            <div id="panel-dbg-mem" class="dlg-panel hidden" role="tabpanel">
+                <div class="cheat-add">
+                    <button id="btn-dbg-mem-prev" class="sys-btn" aria-label="Vorherige Seite">◀</button>
+                    <input type="text" id="dbg-mem-addr" class="cheat-input" maxlength="8" autocomplete="off" spellcheck="false" aria-label="Adresse (hex)" value="0000">
+                    <button id="btn-dbg-mem-next" class="sys-btn" aria-label="Nächste Seite">▶</button>
+                </div>
+                <pre id="dbg-mem" class="dbg-pre"></pre>
+                <p class="dlg-note">Nur lesend und ohne Nebenwirkungen. Register ($2000-$5FFF) zeigen "--".</p>
+            </div>
+            <div id="panel-dbg-ppu" class="dlg-panel hidden" role="tabpanel">
+                <label class="opt-row">
+                    <span>PALETTE</span>
+                    <select id="dbg-pal" class="sys-btn opt-select">
+                        <option value="0">HINTERGRUND 0</option>
+                        <option value="1">HINTERGRUND 1</option>
+                        <option value="2">HINTERGRUND 2</option>
+                        <option value="3">HINTERGRUND 3</option>
+                        <option value="4">SPRITES 0</option>
+                        <option value="5">SPRITES 1</option>
+                        <option value="6">SPRITES 2</option>
+                        <option value="7">SPRITES 3</option>
+                    </select>
+                </label>
+                <div class="dbg-canvases">
+                    <canvas id="dbg-pt0" class="dbg-canvas" width="128" height="128" title="Mustertabelle $0000"></canvas>
+                    <canvas id="dbg-pt1" class="dbg-canvas" width="128" height="128" title="Mustertabelle $1000"></canvas>
+                </div>
+                <canvas id="dbg-nt" class="dbg-canvas dbg-nt" width="512" height="480" title="Namenstabellen $2000 / $2400 / $2800 / $2C00"></canvas>
+                <canvas id="dbg-palette" class="dbg-canvas dbg-palette" width="16" height="2" title="Paletten: oben Hintergrund, unten Sprites"></canvas>
+                <pre id="dbg-oam" class="dbg-pre dbg-oam"></pre>
+            </div>
+            <p id="dbg-msg" class="dlg-msg" aria-live="polite"></p>
+        </div>
+    </dialog>
+
+    <!-- Netplay: two browsers, peer to peer; the players exchange the two codes themselves -->
+    <dialog id="dlg-netplay" class="nes-dialog" aria-labelledby="dlg-netplay-title">
+        <div class="dlg-head">
+            <span class="dlg-title" id="dlg-netplay-title">NETPLAY</span>
+            <button id="dlg-netplay-close" class="sys-btn dlg-close" title="Schließen (ESC)" aria-label="Schließen">✕</button>
+        </div>
+        <div class="dlg-body">
+            <p id="np-game" class="dlg-sub"></p>
+            <p class="dlg-note">Zwei Browser spielen direkt miteinander (WebRTC), ohne Server dieser Seite. Beide laden zuerst genau dieselbe ROM; das Spiel selbst wird nie übertragen. Der Host ist Spieler 1, der Gast Spieler 2, jeder spielt mit seiner Spieler-1-Belegung. Die beiden Codes tauscht ihr selbst aus (Chat, Mail). Ein öffentlicher STUN-Server (stun.l.google.com) hilft nur beim Finden der Adressen; ohne TURN-Relay kommt in manchen Netzen (Firma, Mobilfunk, symmetrisches NAT) keine Verbindung zustande.</p>
+            <p class="dlg-note">Während der Sitzung sind Zurückspulen, Schnellvorlauf, Spielstand laden, Cheats, Region und Debugger gesperrt. PAUSE und RESET gelten für beide.</p>
+            <label class="opt-row">
+                <span>EINGABEVERZÖGERUNG</span>
+                <select id="np-delay" class="sys-btn opt-select" title="Mehr Verzögerung = flüssiger bei langsamer Verbindung, aber träger">
+                    <option value="1">1 BILD</option>
+                    <option value="2">2 BILDER</option>
+                    <option value="3">3 BILDER</option>
+                    <option value="4">4 BILDER</option>
+                    <option value="5">5 BILDER</option>
+                    <option value="6">6 BILDER</option>
+                    <option value="8">8 BILDER</option>
+                </select>
+            </label>
+            <label class="section-label dlg-section">ALS HOST (SPIELER 1)</label>
+            <div class="sys-btn-row">
+                <button id="btn-np-host" class="sys-btn" title="Code für den Mitspieler erzeugen">SPIEL ANBIETEN</button>
+                <button id="btn-np-copy-offer" class="sys-btn" disabled>CODE KOPIEREN</button>
+            </div>
+            <textarea id="np-offer" class="np-code" rows="3" readonly placeholder="DEIN CODE ERSCHEINT HIER" aria-label="Dein Code für den Mitspieler"></textarea>
+            <textarea id="np-answer-in" class="np-code" rows="3" spellcheck="false" placeholder="ANTWORT-CODE DES MITSPIELERS EINFÜGEN" aria-label="Antwort-Code des Mitspielers"></textarea>
+            <div class="sys-btn-row">
+                <button id="btn-np-connect" class="sys-btn" disabled>VERBINDEN</button>
+            </div>
+            <label class="section-label dlg-section">BEITRETEN (SPIELER 2)</label>
+            <textarea id="np-offer-in" class="np-code" rows="3" spellcheck="false" placeholder="CODE DES HOSTS EINFÜGEN" aria-label="Code des Hosts"></textarea>
+            <div class="sys-btn-row">
+                <button id="btn-np-join" class="sys-btn">BEITRETEN</button>
+                <button id="btn-np-copy-answer" class="sys-btn" disabled>CODE KOPIEREN</button>
+            </div>
+            <textarea id="np-answer" class="np-code" rows="3" readonly placeholder="DEIN ANTWORT-CODE ERSCHEINT HIER" aria-label="Dein Antwort-Code für den Host"></textarea>
+            <label class="section-label dlg-section">SITZUNG</label>
+            <p id="np-status" class="dlg-msg" aria-live="polite"></p>
+            <div class="sys-btn-row">
+                <button id="btn-np-resync" class="sys-btn" disabled title="Der Host schickt seinen Spielstand noch einmal">NEU SYNCHRONISIEREN</button>
+                <button id="btn-np-end" class="sys-btn" disabled>TRENNEN</button>
+            </div>
+        </div>
+    </dialog>
+
     <script src="js/palette.js"></script>
     <script src="js/cpu.js"></script>
     <script src="js/ppu.js"></script>
     <script src="js/apu.js"></script>
     <script src="js/mappers.js"></script>
+    <script src="js/mappers2.js"></script>
     <script src="js/controller.js"></script>
     <script src="js/nes.js"></script>
     <script src="js/input.js"></script>
     <script src="js/storage.js"></script>
     <script src="js/rewind.js"></script>
+    <script src="js/cheats.js"></script>
+    <script src="js/recorder.js"></script>
+    <script src="js/debugger.js"></script>
+    <script src="js/netplay.js"></script>
     <script src="js/dialogs.js"></script>
     <script src="js/main.js"></script>
 </body>

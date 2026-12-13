@@ -287,6 +287,58 @@ function runVisual(nes, entry, limit) {
             (lines.length ? ' | screen: ' + oneLine(lines.join('\n'), 100) : ' (blank screen)') };
 }
 
+// DMC output-waveform tests (blargg's dmc_tests, written after Ant's DMC research): the ROMs draw nothing and
+// always end with the same beep, the verdict is the DAC waveform. The DMC's 7-bit output level is observed per
+// CPU cycle: "output steps" = level changes made by the output unit, "loads" = the ROM's $4011 writes (markers).
+function runDmcWave(nes, entry, limit) {
+    const dmc = nes.apu.dmc;
+    const seq = [];              // {load:v} for $4011 writes, {up:bool} for output-unit steps
+    const origLoad = dmc.writeDirectLoad.bind(dmc), origClock = dmc.clockTimer.bind(dmc);
+    let prev = dmc.outputLevel;
+    dmc.writeDirectLoad = function (v) { origLoad(v); seq.push({ load: v & 0x7F }); prev = dmc.outputLevel; };
+    dmc.clockTimer = function () {
+        origClock();
+        if (dmc.outputLevel !== prev) { seq.push({ up: dmc.outputLevel > prev }); prev = dmc.outputLevel; }
+    };
+    for (let f = 1; f <= limit; f++) nes.stepFrame();
+    dmc.writeDirectLoad = origLoad; dmc.clockTimer = origClock;
+    const loads = seq.filter(e => e.load !== undefined);
+    const groups = [];           // groups[i] = output steps after $4011 write i, before write i+1
+    for (let i = 0, cur = null; i < seq.length; i++) {
+        if (seq[i].load !== undefined) { cur = []; groups.push(cur); } else if (cur) cur.push(seq[i]);
+    }
+    const res = { frames: limit };
+    res.text = `${loads.length} $4011 writes (${loads.map(l => '$' + l.load.toString(16)).join(' ')}), output steps per segment: ${groups.map(g => g.length).join(' ')}`;
+    const alternates = g => g.every((e, i) => e.up === (i % 2 === 0));   // sample data $55: +2 -2 +2 -2 ...
+    const fail = m => { res.status = 'FAIL'; res.message = m + ' | ' + res.text; return res; };
+    const kind = entry.dmcWave;
+    if (kind === 'retained') {
+        // enable then disable at once: the byte already in the sample buffer is still played, all 8 bits
+        if (loads.length !== 2) return fail('ROM did not complete (expected 2 $4011 writes)');
+        if (groups[0].length !== 8 || !alternates(groups[0])) return fail('expected exactly 8 alternating output steps (the retained buffer byte $55)');
+        res.status = 'PASS';
+        res.message = 'DMC enabled then disabled at once still output the 8 bits of the buffered byte (8 alternating steps, then silence)';
+    } else if (kind === 'latency') {
+        // 4 x (start marker, enable, stop marker, disable): what is played after a stop is a whole number of bytes
+        if (loads.length !== 10) return fail('ROM did not complete (expected 10 $4011 writes)');
+        for (let i = 1; i <= 8; i += 2) {
+            const g = groups[i].concat(groups[i + 1]);     // from the start marker up to the next start marker
+            if (g.length === 0 || g.length % 8 || !alternates(g)) return fail(`run ${(i + 1) / 2}: ${g.length} output steps, expected a non-zero multiple of 8 (whole bytes)`);
+        }
+        res.status = 'PASS';
+        res.message = 'in all 4 runs the output continued for a whole number of bytes after the DMC was stopped (output unit independent of the $4015 stop)';
+    } else if (kind === 'status') {
+        // 17-byte sample: the $4015 bit 4 / DMC IRQ flag changes when the 17th byte is fetched, i.e. right after the last bit
+        // of byte 15 reached the DAC (120 steps); bytes 16 and 17 (16 steps) are still played after the marker
+        if (loads.length !== 3) return fail('ROM did not complete (expected 3 $4011 writes)');
+        if (groups[0].length !== 120 || !alternates(groups[0])) return fail(`marker after ${groups[0].length} output steps, expected 120 (15 bytes)`);
+        if (groups[1].length !== 16 || !alternates(groups[1])) return fail(`${groups[1].length} output steps after the marker, expected 16 (bytes 16 and 17)`);
+        res.status = 'PASS';
+        res.message = 'status/IRQ flag changed right after byte 15 (120 steps); bytes 16 and 17 (16 steps) still played after it';
+    } else { res.status = 'ERROR'; res.message = 'unknown dmcWave kind ' + kind; }
+    return res;
+}
+
 function runNestest(nes, entry) {
     const logFile = path.join(suiteDir, entry.log);
     const log = fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(l => l.trim());
@@ -361,6 +413,7 @@ function runEntry(code, entry) {
             case 'nestest': res = runNestest(nes, entry); break;
             case 'screen': res = runScreen(nes, entry, limit); break;
             case 'visual': res = runVisual(nes, entry, limit); break;
+            case 'dmcwave': res = runDmcWave(nes, entry, limit); break;
             default: res = runBlargg(nes, entry, limit);
         }
         if (opts.shots && (res.status === 'UNKNOWN' || res.status === 'TIMEOUT')) {

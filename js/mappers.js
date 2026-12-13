@@ -763,6 +763,7 @@ class Mapper34 extends Mapper {
     constructor(nes) {
         super(nes);
         this.id = 34;
+        this.regs6000 = true;       // NINA-001 registers at $7FFD-$7FFF
         this.prgReg = 0; this.chr0 = 0; this.chr1 = 0;
         this.nina = false;
     }
@@ -794,7 +795,7 @@ class Mapper34 extends Mapper {
 
 // Mapper 87: CHR 8 KB bank via writes to $6000-$7FFF, bits swapped (b0<->b1)
 class Mapper87 extends Mapper {
-    constructor(nes) { super(nes); this.id = 87; this.chrBank = 0; this.prgRamEnabled = false; }
+    constructor(nes) { super(nes); this.id = 87; this.regs6000 = true; this.chrBank = 0; this.prgRamEnabled = false; }
     load(prgRom, chrRom, mirroring, fourScreen) {
         super.load(prgRom, chrRom, mirroring, fourScreen);
         this.prgRamEnabled = false;
@@ -1219,10 +1220,24 @@ class Mapper25 extends MapperVRC4x {
 //  Disabled in ExRAM modes 2/3.
 // The PPU routes its fetches through ntFetch/atFetch/bgRead/sprRead (see
 // PPU.setExtHook) and $2007 nametable accesses through ntRead/ntWrite.
-// Simplifications: the 10-bit CHR registers keep the written byte plus the
-// $5130 bits and are interpreted in the current mode (a mode change after the
-// write does not reproduce the hardware's bit shuffling); ExRAM writes in
-// modes 0/1 are accepted at any time; no MMC5A extras ($5207-$520A, $5800).
+// CHR registers (wiki "MMC5"): each holds 10 bits, latched at write time from
+// ($5130 bits 1-0, D7-D0) shifted left by 3/2/1/0 for the 8K/4K/2K/1K mode
+// that is set at that moment (bits that fall off are lost).  When fetching,
+// the CURRENT mode picks the address lines: A19-A13 = stored bits 9-3; A12 =
+// bit 2 (PPU A12 in 8K mode); A11 = bit 1 (PPU A11 in 4K/8K); A10 = bit 0
+// (PPU A10 in 2K/4K/8K).  So a mode change after a write reproduces the
+// hardware's bit shuffling.  Old savestates (unshifted values) are converted
+// with the mode saved in them.
+// MMC5A extras: $5209/$520A 16-bit timer, decremented every CPU cycle
+// (cpuClock); the write of $5209 (low byte) starts it when the 16-bit value is
+// not 0, $520A writes the high byte; 1 -> 0 sets the flag and stops it; the
+// flag drives /IRQ (independent of $5204) and is read and cleared at bit 7 of
+// $5209 (a running timer reads 0).  $5207/$5208 (CL3/SL3 pin direction and
+// level) and $5800-$5BFF (their bus mirror) are ignored (reads: open bus): the
+// pins connect to nothing and the wiki gives no further behaviour.
+// Not implemented: reset detection ($5130/$5209 "reset detection" is not
+// modelled), the exact value a $5800 read returns (open bus; no device).
+// Simplification: ExRAM writes in modes 0/1 are accepted at any time.
 // ----------------------------------------------------------------------------
 const MMC5_IDLE_DOTS = 10;       // PPU dots (3 CPU cycles) without a PPU read: rendering has stopped
 
@@ -1321,7 +1336,7 @@ class Mapper5 extends Mapper {
         this.prgRam = this.ramAll.subarray(0, 8192);
         this.exram = new Uint8Array(1024);
         this.prgReg = new Uint8Array(5);        // $5113-$5117
-        this.chrRegs = new Uint16Array(12);     // $5120-$512B (bits 8-9: $5130 at write time)
+        this.chrRegs = new Uint16Array(12);     // $5120-$512B: 10 bits latched at write time, already shifted (see header)
         this.mapA = new Int32Array(8);
         this.mapB = new Int32Array(8);
         this.slotMem = [this.ramAll, this.ramAll, this.ramAll, this.ramAll, this.ramAll];   // $6000..$E000
@@ -1353,13 +1368,14 @@ class Mapper5 extends Mapper {
         this.pulse1.reset(); this.pulse2.reset();
         this.pcm = 0; this.pcmIrqEn = false; this.pcmTrip = false; this.pcmMode = 0;
         this.apuPar = 0; this.frameCnt = MMC5_FRAME_CYCLES; this.level = 0;
+        this.tmrCount = 0; this.tmrRun = false; this.tmrFlag = false;     // MMC5A timer
     }
 
     // ---- IRQ (scanline + PCM share the cartridge /IRQ line) ----
     updateIrq() {
         this.lineIrq = this.irqEnabled;
         const nes = this.nes;
-        if (nes && nes.cpu) nes.cpu.setIRQ(IRQ_MAPPER, (this.irqPending && this.irqEnabled) || (this.pcmTrip && this.pcmIrqEn));
+        if (nes && nes.cpu) nes.cpu.setIRQ(IRQ_MAPPER, (this.irqPending && this.irqEnabled) || (this.pcmTrip && this.pcmIrqEn) || this.tmrFlag);
     }
 
     // ---- expansion audio ----
@@ -1380,7 +1396,13 @@ class Mapper5 extends Mapper {
         this.mixAudio();
     }
 
-    cpuClock(cycles) { this.audioClock(cycles); }
+    cpuClock(cycles) {
+        this.audioClock(cycles);
+        if (this.tmrRun) {
+            this.tmrCount -= cycles;
+            if (this.tmrCount <= 0) { this.tmrCount = 0; this.tmrRun = false; this.tmrFlag = true; this.updateIrq(); }
+        }
+    }
 
     writeAudio(addr, val) {
         if (addr < 0x5008) {
@@ -1492,13 +1514,16 @@ class Mapper5 extends Mapper {
         this.updateChr();
     }
 
-    // CHR bank of a register in the current mode, in 1K units of the slot's first KB
-    chrBank(r) {
+    // Latched 10-bit value of a CHR register write: ($5130 bits, D7-D0) shifted by the mode's bank size
+    chrLatch(val) { return (((this.chrHi << 8) | val) << (3 - this.chrMode)) & 0x3FF; }
+
+    // 1K bank for PPU slot i (0-7) from a stored register value, in the current mode (PPU A12-A10 = i)
+    chrBank(r, i) {
         switch (this.chrMode) {
-            case 0: return (r & 0x7F) << 3;
-            case 1: return (r & 0xFF) << 2;
-            case 2: return (r & 0x1FF) << 1;
-            default: return r & 0x3FF;
+            case 0: return (r & 0x3F8) | i;
+            case 1: return (r & 0x3FC) | (i & 3);
+            case 2: return (r & 0x3FE) | (i & 1);
+            default: return r;
         }
     }
 
@@ -1506,10 +1531,10 @@ class Mapper5 extends Mapper {
         const r = this.chrRegs, A = this.mapA, B = this.mapB, mode = this.chrMode;
         for (let i = 0; i < 8; i++) {
             let a, b;
-            if (mode === 0) { a = this.chrBank(r[7]) + i; b = this.chrBank(r[11]) + i; }
-            else if (mode === 1) { a = this.chrBank(r[i < 4 ? 3 : 7]) + (i & 3); b = this.chrBank(r[11]) + (i & 3); }
-            else if (mode === 2) { a = this.chrBank(r[(i & 6) | 1]) + (i & 1); b = this.chrBank(r[(i & 2) ? 11 : 9]) + (i & 1); }
-            else { a = this.chrBank(r[i]); b = this.chrBank(r[8 + (i & 3)]); }
+            if (mode === 0) { a = this.chrBank(r[7], i); b = this.chrBank(r[11], i); }
+            else if (mode === 1) { a = this.chrBank(r[i < 4 ? 3 : 7], i); b = this.chrBank(r[11], i); }
+            else if (mode === 2) { a = this.chrBank(r[(i & 6) | 1], i); b = this.chrBank(r[(i & 2) ? 11 : 9], i); }
+            else { a = r[i]; b = r[8 + (i & 3)]; }
             A[i] = (a % this.chrBanks1) << 10;
             B[i] = (b % this.chrBanks1) << 10;
         }
@@ -1543,6 +1568,7 @@ class Mapper5 extends Mapper {
 
     // $4020-$5FFF reads (NES.cpuRead); -1 = open bus
     readLow(addr) {
+        if (addr >= 0x5800 && addr < 0x5C00) return -1;      // MMC5A CL3/SL3 mirror: nothing attached
         if (addr >= 0x5C00) return this.exMode >= 2 ? this.exram[addr & 0x3FF] : -1;
         switch (addr) {
             case 0x5010: {
@@ -1557,6 +1583,11 @@ class Mapper5 extends Mapper {
                 const v = (this.irqPending ? 0x80 : 0) | (this.inFrameNow() ? 0x40 : 0);
                 this.irqPending = false;
                 this.updateIrq();
+                return v;
+            }
+            case 0x5209: {
+                const v = this.tmrFlag ? 0x80 : 0;
+                if (this.tmrFlag) { this.tmrFlag = false; this.updateIrq(); }
                 return v;
             }
             case 0x5205: return (this.mulA * this.mulB) & 0xFF;
@@ -1577,7 +1608,7 @@ class Mapper5 extends Mapper {
         }
         if (addr >= 0x5120 && addr <= 0x512B) {
             const i = addr - 0x5120;
-            this.chrRegs[i] = (this.chrHi << 8) | val;
+            this.chrRegs[i] = this.chrLatch(val);
             this.lastB = i >= 8;
             this.updateChr();
             return;
@@ -1605,6 +1636,13 @@ class Mapper5 extends Mapper {
             case 0x5204: this.irqEnabled = (val & 0x80) !== 0; this.updateIrq(); break;
             case 0x5205: this.mulA = val; break;
             case 0x5206: this.mulB = val; break;
+            case 0x5209:
+                this.tmrCount = (this.tmrCount & 0xFF00) | val;
+                this.tmrRun = this.tmrCount !== 0;
+                break;
+            case 0x520A:
+                this.tmrCount = (this.tmrCount & 0xFF) | (val << 8);
+                break;
         }
     }
 
@@ -1683,7 +1721,7 @@ class Mapper5 extends Mapper {
         return {
             prgMode: this.prgMode, chrMode: this.chrMode, prot1: this.prot1, prot2: this.prot2,
             exMode: this.exMode, ntMap: this.ntMap, fillTile: this.fillTile, fillAttr: this.fillAttr,
-            prgReg: stateArray(this.prgReg), chrRegs: stateArray(this.chrRegs), chrHi: this.chrHi, lastB: this.lastB,
+            prgReg: stateArray(this.prgReg), chrRegs: stateArray(this.chrRegs), chrShifted: true, chrHi: this.chrHi, lastB: this.lastB,
             mulA: this.mulA, mulB: this.mulB,
             tileMode: this.tileMode, tileOff: this.tileOff, tilePal: this.tilePal, tileFy: this.tileFy,
             splitCtl: this.splitCtl, splitScroll: this.splitScroll, splitBank: this.splitBank,
@@ -1691,6 +1729,7 @@ class Mapper5 extends Mapper {
             inFrame: this.inFrame, irqCounter: this.irqCounter, lastRead: this.lastRead, lastAddr: this.lastAddr, matchCount: this.matchCount,
             audio: { p1: this.pulse1.save(), p2: this.pulse2.save(), pcm: this.pcm, pcmIrqEn: this.pcmIrqEn,
                 pcmTrip: this.pcmTrip, pcmMode: this.pcmMode, apuPar: this.apuPar, frameCnt: this.frameCnt },
+            timer: { count: this.tmrCount, run: this.tmrRun, flag: this.tmrFlag },
             exram: stateArray(this.exram), ramHi: stateArray(this.ramAll.subarray(8192))
         };
     }
@@ -1701,7 +1740,9 @@ class Mapper5 extends Mapper {
         this.exMode = r.exMode & 3; this.ntMap = r.ntMap & 0xFF;
         this.fillTile = r.fillTile & 0xFF; this.fillAttr = r.fillAttr & 3;
         for (let i = 0; i < 5; i++) this.prgReg[i] = (r.prgReg && r.prgReg[i]) & 0xFF;
-        for (let i = 0; i < 12; i++) this.chrRegs[i] = (r.chrRegs && r.chrRegs[i]) & 0x3FF;
+        // older states hold the unshifted value (hi bits + byte) of the mode they were saved in
+        const sh = r.chrShifted ? 0 : 3 - this.chrMode;
+        for (let i = 0; i < 12; i++) this.chrRegs[i] = (((r.chrRegs && r.chrRegs[i]) & 0x3FF) << sh) & 0x3FF;
         this.chrHi = r.chrHi & 3; this.lastB = !!r.lastB;
         this.mulA = r.mulA & 0xFF; this.mulB = r.mulB & 0xFF;
         this.tileMode = (r.tileMode | 0) % 3; this.tilePal = r.tilePal & 3; this.tileFy = r.tileFy & 7;
@@ -1721,6 +1762,8 @@ class Mapper5 extends Mapper {
         this.apuPar = a.apuPar & 1;
         const fc = a.frameCnt | 0;
         this.frameCnt = (fc >= 1 && fc <= MMC5_FRAME_CYCLES) ? fc : MMC5_FRAME_CYCLES;
+        const tm = r.timer || {};
+        this.tmrCount = tm.count & 0xFFFF; this.tmrRun = !!tm.run && this.tmrCount !== 0; this.tmrFlag = !!tm.flag;
         this.mixAudio();
         this.exram.fill(0);
         if (isStateArray(r.exram) && r.exram.length === 1024) this.exram.set(r.exram);

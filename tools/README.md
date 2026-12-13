@@ -45,12 +45,13 @@ Audio notes: VRC6 pulse duty counts down 15..0 and the saw divider is free-runni
 
 Known gaps:
 - VRC2/VRC4: mapper 23/25 without a NES 2.0 submapper are treated as VRC4 with RAM (no latch); disabled PRG RAM reads 0 instead of open bus.
-- MMC5: MMC5A extras ($5207-$520A, $5800); CHR bank bits are not reshuffled on a later mode change (registers are interpreted in the current mode); PRG RAM is always the 64K superset (the header only sets how much of it the battery keeps).
+- MMC5: of the MMC5A extras only the $5209/$520A timer exists ($5207/$5208 and $5800-$5BFF are ignored; no test ROM for the timer); ExRAM writes in modes 0/1 are accepted at any time; PRG RAM is always the 64K superset (the header only sets how much of it the battery keeps).
 - N163: default mixing level 12 dB (submappers 0/1); channels are averaged, not time-multiplexed.
 - VRC7: the core follows emu2413 (tables, envelope counter patterns, damp state, test register); the six channels are summed instead of time-multiplexed, register write delays are not modelled, and the mixing level against the 2A03 is our own choice.
 - FDS: no DRAM refresh watchdog IRQ ($4030 bit 1); simplified drive motor model; no 4x envelope speed ($4083 bit 7).
 
 ## Optional mapper hooks
+- `regs6000 = true`: the mapper has registers (not RAM) at $6000-$7FFF; the core then catches up the PPU and the mapper clock before such a write, as it does for $4020-$5FFF and $8000-$FFFF.
 
 The core probes the mapper object for these members (`nes.js` `loadROM`, `ppu.js`). A mapper implements only what it needs.
 
@@ -136,8 +137,10 @@ instead.
 
 Note: `power_up_palette`, `oam_stress` and `oam_read` are PASS in `testroms-baseline.json`. The manifest notes say that
 `power_up_palette` tests values of the author's console and that `oam_stress`/`oam_read` pass on hardware only for some
-CPU/PPU alignments. The four `dmc_tests` ROMs are audible-only and stay UNKNOWN. `mmc5test/mmc5test.nes` has no
-documentation and stays UNKNOWN; `mmc5test_v2` (4 button states) and `exram/mmc5exram.nes` are judged by eye-checked
+CPU/PPU alignments. The four `dmc_tests` ROMs show nothing and always end with the same beep; they are judged by
+method `dmcwave` (the runner records the DMC's output steps and `$4011` marker writes and compares the counts with
+the test author's description). `mmc5test/mmc5test.nes` has no documentation; its known screen was derived from the
+ROM's own code (split at line 160), not from a reference image. `mmc5test_v2` (4 button states) and `exram/mmc5exram.nes` are judged by eye-checked
 frame hashes (`known`). The `5/6` MMC3 pairs are revision-exclusive (at most one can pass).
 
 `node tools/snapshot-selftest.js` checks for every mapper and the FDS that the fast snapshot path (`nes.saveSnapshot` plus the rewind buffer in `js/rewind.js`) restores the same state as `saveState`/JSON. `tools/ui-selftest.js` also covers save slots and migration of the old single save, state import validation, key/gamepad binding, fast-forward/rewind pacing and display settings.

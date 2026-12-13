@@ -6,7 +6,7 @@ const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..');
-const JS_FILES = ['palette', 'cpu', 'ppu', 'apu', 'mappers', 'controller', 'nes'].map(f => 'js/' + f + '.js');
+const JS_FILES = ['palette', 'cpu', 'ppu', 'apu', 'mappers', 'mappers2', 'controller', 'nes'].map(f => 'js/' + f + '.js');
 
 // Concatenated source of the core from js/ (a bundle that exposes globalThis.__NES).
 function loadJsSource(root = ROOT) {

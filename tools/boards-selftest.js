@@ -600,8 +600,90 @@ function oamCorruptionOption() {
     eq(Array.from(c.oam).join(), off.join(), 'rendering off during evaluation (dots 65-256): no corruption');
 }
 
+// OAM DMA: every put cycle is a $2004 write at its own cycle; on rendering
+// lines (rendering enabled) it stores nothing and only bumps OAMADDR by 4.
+function oamDmaRendering() {
+    const pattern = i => (i * 7 + 0x35) & 0xFF;
+    const dma = (sl, dot, mask) => {
+        const nes = spriteCore();
+        const b = bus(nes);
+        for (let i = 0; i < 256; i++) nes.ram[0x300 + i] = pattern(i);
+        if (mask !== undefined) b.w(0x2001, mask);
+        ok(seek(nes, sl, dot), `reached line ${sl}`);
+        const before = Array.from(nes.ppu.oam);
+        b.w(0x2003, 0);
+        nes.cpu.cycles++; nes.cpuWrite(0x4014, 0x03); nes.cpu.cycles++;
+        const c0 = nes.cpu.cycles;
+        nes.cpu.oamDma();
+        return { nes, before, oam: Array.from(nes.ppu.oam), cycles: nes.cpu.cycles - c0 };
+    };
+    const stored = r => { let k = 0; while (k < 256 && r.oam[k] === pattern(k)) k++; return k; };
+    // vblank: all 256 bytes, OAMADDR back at 0
+    let r = dma(245, 0);
+    eq(stored(r), 256, 'DMA in vblank: all 256 bytes stored');
+    eq(r.nes.ppu.oamAddr, 0, 'DMA in vblank: OAMADDR wrapped to 0');
+    ok(r.cycles === 513 || r.cycles === 514, `DMA takes 513/514 cycles (${r.cycles})`);
+    // visible line, rendering on: nothing stored
+    r = dma(50, 100);
+    eq(r.oam.join(), r.before.join(), 'DMA on a visible line with rendering on: OAM unchanged');
+    // visible line, rendering off: all stored
+    r = dma(50, 100, 0x00);
+    eq(stored(r), 256, 'DMA on a visible line with rendering off: all 256 bytes stored');
+    // starts one line before the pre-render line: the writes before it land, the rest are dropped
+    const pre = spriteCore().ppu.preLine;
+    r = dma(pre - 1, 0);
+    const k = stored(r);
+    ok(k >= 50 && k <= 60, `DMA into the pre-render line: the first ${k} bytes stored (~341 dots / 6 per byte)`);
+    let rest = true;
+    for (let i = k; i < 256; i++) if (r.oam[i] !== r.before[i]) rest = false;
+    ok(rest, 'the bytes written on the pre-render line and later are dropped');
+    // the same DMA with rendering off spans the frame start and stores everything
+    r = dma(pre - 1, 0, 0x00);
+    eq(stored(r), 256, 'the same DMA with rendering off: all stored');
+}
+
+// $2007 during rendering: coarse X and Y increment at once (PPUCTRL bit 2 ignored)
+function ppuDataRendering() {
+    const incX = v => (v & 0x1F) === 31 ? (v & ~0x1F) ^ 0x400 : v + 1;
+    const incY = v => {
+        if ((v & 0x7000) !== 0x7000) return v + 0x1000;
+        v &= ~0x7000;
+        let y = (v >> 5) & 31;
+        if (y === 29) { y = 0; v ^= 0x800; } else if (y === 31) y = 0; else y++;
+        return (v & ~0x3E0) | (y << 5);
+    };
+    const access = (sl, dot, ctrl, mask, v, write) => {
+        const nes = spriteCore();
+        const b = bus(nes);
+        b.w(0x2000, ctrl);
+        if (mask !== undefined) b.w(0x2001, mask);
+        ok(seek(nes, sl, dot), `reached line ${sl}`);
+        nes.cpu.cycles++;
+        if (write) nes.syncPPUWrite(); else nes.syncPPU();
+        if (v !== undefined) nes.ppu.v = v;
+        const v0 = nes.ppu.v;
+        if (write) nes.cpuWrite(0x2007, 0x5A); else nes.cpuRead(0x2007);
+        return { v0, v1: nes.ppu.v, nes };
+    };
+    for (const write of [false, true]) {
+        const tag = write ? 'write' : 'read';
+        let r = access(50, 100, 0x04, undefined, undefined, write);
+        eq(r.v1, incY(incX(r.v0)), `$2007 ${tag} on a visible line: coarse X + Y increment (v ${r.v0.toString(16)})`);
+        r = access(50, 130, 0x00, undefined, 0x7000 | (29 << 5) | 31, write);
+        eq(r.v1, 0x0C00, `$2007 ${tag} while rendering: both wrap (nametable bits toggled)`);
+        r = access(50, 130, 0x00, undefined, 0x7000 | (31 << 5) | 5, write);
+        eq(r.v1, 6, `$2007 ${tag} while rendering: coarse Y 31 wraps without toggling`);
+        r = access(r.nes.ppu.preLine, 300, 0x04, undefined, 0x1234, write);
+        eq(r.v1, incY(incX(0x1234)), `$2007 ${tag} on the pre-render line: coarse X + Y increment`);
+        r = access(250, 100, 0x04, undefined, 0x2100, write);
+        eq(r.v1, 0x2120, `$2007 ${tag} in vblank: +32`);
+        r = access(50, 100, 0x00, 0x00, 0x2100, write);
+        eq(r.v1, 0x2101, `$2007 ${tag} on a visible line, rendering off: +1`);
+    }
+}
+
 // ============================ run ===========================================
-for (const f of [vrc6Nametables, vrc2Latch, mmc5BatteryAndPcm, vrc7Core, mapperIrqCycle, mapperCounterRead, spriteFetchDots, oamBusRead, oamAddrEvaluation, dotLoopEquivalence, cpuPpuAlignment, oamCorruptionOption]) {
+for (const f of [vrc6Nametables, vrc2Latch, mmc5BatteryAndPcm, vrc7Core, mapperIrqCycle, mapperCounterRead, spriteFetchDots, oamBusRead, oamAddrEvaluation, dotLoopEquivalence, cpuPpuAlignment, oamCorruptionOption, oamDmaRendering, ppuDataRendering]) {
     try { f(); } catch (e) { failures++; console.log(`FAIL ${f.name} threw: ${e.stack}`); }
 }
 console.log(`${checks} checks, ${failures} failures`);

@@ -78,6 +78,7 @@ class NES {
         this.paused = false;
         this.mapperClock = false;
         this.mapperReadLow = false; // mapper has readLow() for $4020-$5FFF
+        this.mapperRegs6000 = false; // mapper has registers at $6000-$7FFF (mapper.regs6000)
         this.mapperIO = false;
         this.fdsBios = null;        // FDS BIOS (8 KB), see setFdsBios()
         this.region = 'ntsc';      // 'ntsc' | 'pal'
@@ -227,6 +228,7 @@ class NES {
         this.ppu.setExtHook(typeof this.mapper.ntFetch === 'function' ? this.mapper : null);
         // Optional readable registers in $4020-$5FFF (MMC5): readLow(addr) returns the value or -1 (open bus)
         this.mapperReadLow = typeof this.mapper.readLow === 'function';
+        this.mapperRegs6000 = !!this.mapper.regs6000;
         // Optional mapper nametable memory (N163 CHR-ROM nametables, see PPU.setNametableMemory)
         this.ppu.setNametableMemory(this.mapper.ntMem || null);
         const name = opts && opts.name;
@@ -268,6 +270,7 @@ class NES {
         // Clear the hooks a previously loaded cartridge (MMC5, N163) may have set
         this.ppu.setExtHook(null);
         this.mapperReadLow = false;
+        this.mapperRegs6000 = false;
         this.ppu.setNametableMemory(null);
         // The FDS was only sold in Japan (NTSC); an explicit region choice still wins
         this.setRegion(opts && opts.region && opts.region !== 'auto' ? opts.region : 'ntsc');
@@ -321,6 +324,17 @@ class NES {
     updateEventCycle() {
         const ppu = this.ppu;
         this.eventCycle = this.cycleForDot(ppu.dotClock + ppu.dotsToNextEvent());
+        this.updateApuEventCycle();
+    }
+
+    // apuEventCycle: the first interrupt poll at which the APU may have raised
+    // an IRQ (its next frame-sequencer step, see apu.stepsToFrameEvent()); the
+    // CPU catches the APU up at polls from there on only. With a cpuClock
+    // mapper every poll catches up (mapper IRQs). A register write can only
+    // move the frame sequencer's next IRQ later, so the value stays valid (or
+    // early) until the next syncAPU().
+    updateApuEventCycle() {
+        this.apuEventCycle = this.mapperClock ? 0 : this.apuCycle + this.apu.stepsToFrameEvent();
     }
 
     // Run the PPU up to the start of CPU cycle c.
@@ -357,10 +371,12 @@ class NES {
         if (this.mapperClock) {
             const mapper = this.mapper;
             while (k < c) { this.apuCycle = ++k; mapper.cpuClock(1); apu.step(); }
-        } else {
-            while (k < c) { apu.step(); k++; }
+        } else if (k < c) {
+            apu.stepMany(c - k);        // = c - k calls of apu.step()
+            k = c;
         }
         this.apuCycle = k;
+        this.updateApuEventCycle();
     }
 
     // ---------------------------------------------------------------- DMC DMA
@@ -436,6 +452,12 @@ class NES {
                 this.syncPPUWrite();
                 this.mapper.cpuWrite(addr, val);
                 this.updateEventCycle();
+            } else if (this.mapperRegs6000) {
+                // Registers (not RAM) at $6000-$7FFF: the same catch-up as above
+                if (this.mapperClock) this.syncAPU(this.cpu.cycles + 1);
+                this.syncPPUWrite();
+                this.mapper.cpuWrite(addr, val);
+                this.updateEventCycle();
             } else {
                 this.mapper.cpuWrite(addr, val);
             }
@@ -476,6 +498,8 @@ class NES {
         // Mapper IRQ counters and expansion audio are clocked per CPU cycle by syncAPU()
         while (!ppu.frameReady && cpu.cycles < limit) cpu.step();
         ppu.frameReady = false;
+        // The APU as far as every poll used to step it (up to the last one)
+        if (this.apuCycle < cpu.lastPoll) this.syncAPU(cpu.lastPoll);
 
         return ppu.frameBuffer;
     }

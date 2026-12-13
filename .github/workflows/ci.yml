@@ -1,0 +1,55 @@
+# CI: runs the self-tests that need neither the Famicom Disk System BIOS nor any ROM.
+# Not included (cannot run in CI): tools/headless.js --check and tools/testroms.js (need test-roms/ and ROMs),
+# tools/fds-selftest.js runs only its BIOS-free checks here (its BIOS end-to-end test is skipped without NES_FDS_BIOS).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  selftests:
+    name: Self-tests (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Mapper self-test
+        run: node tools/mapper-selftest.js
+
+      - name: Expansion audio self-test
+        run: node tools/expaudio-selftest.js
+
+      - name: MMC5 self-test
+        run: node tools/mmc5-selftest.js
+
+      - name: N163 / VRC7 self-test
+        run: node tools/n163-vrc7-selftest.js
+
+      - name: Boards self-test
+        run: node tools/boards-selftest.js
+
+      - name: Snapshot self-test
+        run: node tools/snapshot-selftest.js
+
+      - name: UI self-test
+        run: node tools/ui-selftest.js
+
+      # Without NES_FDS_BIOS the BIOS end-to-end part is skipped; the remaining checks run.
+      - name: FDS self-test (without BIOS)
+        run: node tools/fds-selftest.js
+
+      - name: Further mappers self-test
+        run: node tools/mappers2-selftest.js
+
+      - name: Netplay self-test
+        run: node tools/netplay-selftest.js

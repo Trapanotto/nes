@@ -60,6 +60,7 @@ class PPU {
         // Per-line background pixels, 34 fetched tiles x 8: (palette << 2) | pixel,
         // 0 for transparent. Slots 0-1 are prefetched on the previous line.
         this.bgLine = new Uint8Array(34 * 8);
+        this.bgLine32 = new Uint32Array(this.bgLine.buffer);   // 4 pixels per element (tile halves, see NIBBLE_SPREAD)
 
         // Final colours for the 32 palette entries (mirrors, greyscale and
         // colour emphasis resolved)
@@ -369,7 +370,7 @@ class PPU {
                     value = (this.readPalette(v) & 0x3F) | (this.openBusDecay() & 0xC0);
                     this.dataBuffer = this.ppuRead(v - 0x1000);
                 }
-                this.v = (this.v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
+                this.dataIncrement();
                 if (this.a12Mapper) this.a12Cpu(this.v);
                 this.openBusSet(value, v < 0x3F00 ? 0xFF : 0x3F);
                 this.lastDataValue = value;
@@ -444,10 +445,45 @@ class PPU {
             case 0x2007: // PPUDATA
                 if (this.a12Mapper) this.a12Cpu(this.v);
                 this.ppuWrite(this.v, val);
-                this.v = (this.v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
+                this.dataIncrement();
                 if (this.a12Mapper) this.a12Cpu(this.v);
                 break;
         }
+    }
+
+    // v after a $2007 access. Outside rendering: +1 or +32 (PPUCTRL bit 2).
+    // While rendering is enabled on a visible or the pre-render line, the
+    // carry chains of v are set up for rendering and the access's "load next
+    // value" strobe performs a coarse X increment and a Y increment at the
+    // same time (with their usual wrapping), whatever PPUCTRL bit 2 says
+    // (NESdev "PPU scrolling", $2007 reads and writes). The data access itself
+    // stays at the old v (the wiki calls the address of a write during
+    // rendering unpredictable; it is not modelled further).
+    dataIncrement() {
+        let v = this.v;
+        if (!this.renderingLine()) {
+            this.v = (v + (this.ctrl & 0x04 ? 32 : 1)) & 0x7FFF;
+            return;
+        }
+        // coarse X (bits 0-4, carry into the horizontal nametable bit 10)
+        v = (v & 0x001F) === 31 ? (v & ~0x001F) ^ 0x0400 : v + 1;
+        // Y (fine Y 12-14, coarse Y 5-9, vertical nametable bit 11)
+        if ((v & 0x7000) !== 0x7000) {
+            v += 0x1000;
+        } else {
+            v &= ~0x7000;
+            let y = (v & 0x03E0) >> 5;
+            if (y === 29) {
+                y = 0;
+                v ^= 0x0800;
+            } else if (y === 31) {
+                y = 0;
+            } else {
+                y++;
+            }
+            v = (v & ~0x03E0) | (y << 5);
+        }
+        this.v = v;
     }
 
     // ------------------------------------------------------------------
@@ -534,25 +570,48 @@ class PPU {
     }
 
     // Advance the PPU by n dots. Every dot is clocked in order; dot() is the
-    // reference for what one dot does. Three stretches have a loop of their
-    // own, because nothing the loop depends on (registers, mapper state) can
-    // change inside one run() call: the visible dots 1-256 (visibleRun) and
-    // the dots 258-340 of visible lines (hblankRun) - the same work per dot as
-    // dot() - and the vblank lines, whose dots are empty.
+    // reference for what one dot does. On visible lines and in vblank, stretches
+    // of dots have code of their own, because nothing it depends on (registers,
+    // mapper state) can change inside one run() call: with rendering enabled
+    // the dots 1-256 (visibleRun) and 257-340 (hblankRun) - the same work per
+    // dot as dot() - and the idle dot 0; with rendering disabled the backdrop
+    // pixels of dots 1-256 (the line's other dots are empty); the vblank
+    // lines, whose dots are empty. The pre-render line and the dots that
+    // count down an NMI or A12 delay go through dot().
     run(n) {
         while (n > 0) {
             if (n > 1 && this.nmiDelay === 0 && this.a12Delay === 0) {
                 const c = this.cycle, sl = this.scanline;
                 if (sl < 240) {
                     if ((this.mask & 0x18) !== 0) {
-                        if (c >= 258) {
+                        if (c >= 257) {
                             n -= this.hblankRun(c, c + n > 341 ? 341 : c + n, sl);
                             continue;
                         }
-                        if (c >= 1 && c <= 256 && this.extMapper === null) {
+                        if (c === 0) {
+                            // idle dot
+                            this.dotClock++;
+                            this.cycle = 1;
+                            n--;
+                            continue;
+                        }
+                        if (this.extMapper === null) {
                             n -= this.visibleRun(c, c + n > 257 ? 257 : c + n, sl);
                             continue;
                         }
+                    } else {
+                        // Rendering disabled: dots 1-256 show the backdrop colour
+                        // (or the palette entry v points at), the rest are empty
+                        let k = 341 - c;
+                        if (k > n) k = n;
+                        const v = this.v & 0x3FFF;
+                        const color = v >= 0x3F00 ? this.paletteColors[v & 0x1F] : this.paletteColors[0];
+                        const x0 = c < 1 ? 0 : c - 1, x1 = c + k < 257 ? c + k - 1 : 256;
+                        if (x0 < x1) this.frameBuffer.fill(color, sl * 256 + x0, sl * 256 + x1);
+                        n -= k;
+                        this.dotClock += k;
+                        if (c + k === 341) { this.cycle = 0; this.scanline = sl + 1; } else this.cycle = c + k;
+                        continue;
                     }
                 } else if (sl < this.preLine && (sl !== 241 || c > 1)) {
                     // Post-render line and vblank: empty dots up to the end of the line
@@ -569,21 +628,43 @@ class PPU {
         }
     }
 
-    // Dots [c0, c1) within 258-340 of visible line sl, rendering enabled:
-    // sprite fetches, the next line's first two tiles, the two unused
-    // nametable fetches - as renderDot() does them. Stops early after a dot
-    // that raised A12. Returns the number of dots clocked.
+    // Dots [c0, c1) within 257-340 of visible line sl, rendering enabled:
+    // copyX and the sprite setup at 257, the sprite fetches, the next line's
+    // first two tiles, the two unused nametable fetches - as renderDot() does
+    // them. In 257-320 every dot sets OAMADDR to 0 (done once here: nothing
+    // reads it within the stretch) and only the odd dots fetch (spriteDot()
+    // does nothing on even ones). Stops early after a dot that raised A12.
+    // Returns the number of dots clocked.
     hblankRun(c0, c1, sl) {
         const ext = this.extMapper;
         const a12 = this.a12Mapper !== null;
         const clock0 = this.dotClock - c0;
         let d = c0;
+        if (d <= 320) {
+            if (d === 257) {
+                this.v = (this.v & 0xFBE0) | (this.t & 0x041F); // copyX
+                // The sprites found by the evaluation are the next line's
+                let n = (this.secAddr + 3) >> 2;
+                if (n > 8) n = 8;
+                this.spriteCount = n;
+                this.sprite0Present = this.sprite0Next;
+                for (let k = 0; k < n; k++) this.spritePatterns[k] = 0;
+                this.spriteLineDirty = true;
+            }
+            this.oamAddr = 0;
+            const e = c1 < 321 ? c1 : 321;
+            if ((d & 1) === 0) d++;
+            for (; d < e; d += 2) {
+                this.dotClock = clock0 + d;
+                this.spriteDot(d, sl);
+                if (this.a12Delay !== 0) break;
+            }
+            if (d < e) c1 = d + 1;      // A12 rose: that dot is the last
+            d = e < c1 ? e : c1;
+        }
         for (; d < c1; d++) {
             this.dotClock = clock0 + d;
-            if (d <= 320) {
-                this.oamAddr = 0;
-                if ((d & 1) !== 0) this.spriteDot(d, sl);
-            } else if (d <= 336) {
+            if (d <= 336) {
                 if (ext === null) this.bgDot(d); else this.bgDotExt(d, sl);
             } else if (d === 337 || d === 339) {
                 if (a12) this.a12Set(false);
@@ -605,10 +686,14 @@ class PPU {
         const mapper = this.nes.mapper;
         if (mapper.mirroring !== this.mirrorMode) this.updateMirroring();
         const a12 = this.a12Mapper !== null;
-        const ntMem = this.ntMem, nt = this.ntBase, bgLine = this.bgLine;
+        const ntMem = this.ntMem, nt = this.ntBase, bgLine = this.bgLine, bgLine32 = this.bgLine32;
         const fb = this.frameBuffer, pc = this.paletteColors, oam = this.oam, sec = this.secondaryOam;
         const mask = this.mask, fx = this.x;
         const bgTable = (this.ctrl & 0x10) << 8;
+        // A mapper with the plain banked ppuRead (no side effects): read CHR
+        // directly. A tile's 16 bytes never cross a 1 KB bank.
+        const chrDirect = mapper.ppuRead === Mapper.prototype.ppuRead;
+        const chrMap = mapper.chrMap, chrData = mapper.chrData;
         const evalH = (this.ctrl & 0x20) ? 16 : 8;      // sprite height
         const bgStart = (mask & 0x08) ? ((mask & 0x02) ? 0 : 8) : 256;
         let spStart = (mask & 0x10) ? ((mask & 0x04) ? 0 : 8) : 256;
@@ -621,6 +706,11 @@ class PPU {
         const clock0 = this.dotClock - c0;
         let v = this.v;
         let ntByte = this.ntByte, atByte = this.atByte, tileLo = this.tileLo;
+        // Sprite evaluation state in locals; written back around evalDot()
+        // (dot 65, sprites in range, secondary OAM full) and after the loop.
+        let oamAddr = this.oamAddr, oamLatch = this.oamLatch;
+        let evH = this.evalH, evL = this.evalL, secAddr = this.secAddr, evalDone = this.evalDone;
+        let hit = 0;            // sprite 0 hit on this stretch
         let d = c0;
         for (; d < c1; d++) {
             // background fetch
@@ -638,16 +728,23 @@ class PPU {
                 }
                 case 5:
                     if (a12) { this.dotClock = clock0 + d; this.a12Set(bgTable !== 0); }
-                    tileLo = mapper.ppuRead(bgTable + (ntByte << 4) + ((v >> 12) & 7));
+                    if (chrDirect) {
+                        const ta = bgTable + (ntByte << 4) + ((v >> 12) & 7);
+                        tileLo = chrData[chrMap[ta >> 10] + (ta & 0x3FF)];
+                    } else tileLo = mapper.ppuRead(bgTable + (ntByte << 4) + ((v >> 12) & 7));
                     break;
                 case 7: {
-                    const tileHi = mapper.ppuRead(bgTable + (ntByte << 4) + ((v >> 12) & 7) + 8);
-                    let p = (d + 15) & ~7;
+                    let tileHi;
+                    if (chrDirect) {
+                        const ta = bgTable + (ntByte << 4) + ((v >> 12) & 7);
+                        tileHi = chrData[chrMap[ta >> 10] + (ta & 0x3FF) + 8];
+                    } else tileHi = mapper.ppuRead(bgTable + (ntByte << 4) + ((v >> 12) & 7) + 8);
+                    const p = ((d + 15) & ~7) >> 2;
                     const a = atByte << 2;
-                    for (let b = 7; b >= 0; b--, p++) {
-                        const pix = ((tileLo >> b) & 1) | (((tileHi >> b) & 1) << 1);
-                        bgLine[p] = pix !== 0 ? (a | pix) : 0;
-                    }
+                    let l = NIBBLE_SPREAD[tileLo >> 4], h = NIBBLE_SPREAD[tileHi >> 4];
+                    bgLine32[p] = l | (h << 1) | (l | h) * a;
+                    l = NIBBLE_SPREAD[tileLo & 15]; h = NIBBLE_SPREAD[tileHi & 15];
+                    bgLine32[p + 1] = l | (h << 1) | (l | h) * a;
                     break;
                 }
                 case 0:
@@ -664,41 +761,50 @@ class PPU {
             } else if (b === 0) {
                 fb[base + d] = pc[16 | (sp & 0x0F)];
             } else {
-                if ((sp & 0x40) !== 0 && x !== 255) this.status |= 0x40;
+                if ((sp & 0x40) !== 0 && x !== 255) hit = 0x40;
                 fb[base + d] = (sp & 0x20) ? pc[b] : pc[16 | (sp & 0x0F)];
             }
 
             // sprite evaluation
             if (d > 65) {
                 if (d & 1) {
-                    this.oamLatch = oam[this.oamAddr];
-                } else if (this.evalDone) {
+                    oamLatch = oam[oamAddr];
+                } else if (evalDone) {
                     // all sprites seen: the counter runs on
-                    const H = (this.evalH + 1) & 0x3F;
-                    this.evalH = H;
-                    if (this.secAddr >= 0x20) this.oamLatch = sec[this.secAddr & 0x1F];
-                    this.oamAddr = (H << 2) | (this.evalL & 3);
+                    evH = (evH + 1) & 0x3F;
+                    if (secAddr >= 0x20) oamLatch = sec[secAddr & 0x1F];
+                    oamAddr = (evH << 2) | (evL & 3);
                 } else {
-                    const row = sl - this.oamLatch;
-                    if (!this.evalInRange && (row < 0 || row >= evalH) && this.secAddr < 0x20) {
+                    const row = sl - oamLatch;
+                    if ((row < 0 || row >= evalH) && secAddr < 0x20 && !this.evalInRange) {
                         // Y not in range: next sprite
-                        sec[this.secAddr] = this.oamLatch;
-                        const H = (this.evalH + 1) & 0x3F;
-                        if (H === 0) this.evalDone = true;
-                        this.evalH = H;
-                        this.oamAddr = (H << 2) | (this.evalL & 3);
+                        sec[secAddr] = oamLatch;
+                        evH = (evH + 1) & 0x3F;
+                        if (evH === 0) evalDone = true;
+                        oamAddr = (evH << 2) | (evL & 3);
                     } else {
+                        this.oamAddr = oamAddr; this.oamLatch = oamLatch;
+                        this.evalH = evH; this.evalL = evL; this.secAddr = secAddr; this.evalDone = evalDone;
                         this.evalDot(d, sl);
+                        oamAddr = this.oamAddr; oamLatch = this.oamLatch;
+                        evH = this.evalH; evL = this.evalL; secAddr = this.secAddr; evalDone = this.evalDone;
                     }
                 }
             } else if (d === 65) {
+                this.oamAddr = oamAddr; this.oamLatch = oamLatch;
                 this.evalDot(d, sl);
+                oamAddr = this.oamAddr; oamLatch = this.oamLatch;
+                evH = this.evalH; evL = this.evalL; secAddr = this.secAddr; evalDone = this.evalDone;
             } else if ((d & 1) === 0) {
                 sec[(d - 1) >> 1] = 0xFF;
             }
 
-            if (this.a12Delay !== 0) { d++; break; }
+            // only the pattern fetch at dot 8k+5 can raise A12
+            if (a12 && (d & 7) === 5 && this.a12Delay !== 0) { d++; break; }
         }
+        this.oamAddr = oamAddr; this.oamLatch = oamLatch;
+        this.evalH = evH; this.evalL = evL; this.secAddr = secAddr; this.evalDone = evalDone;
+        this.status |= hit;
         if (d === 257) {
             // incrementY (dot 256)
             if ((v & 0x7000) !== 0x7000) {
@@ -954,13 +1060,13 @@ class PPU {
     // The tile row fetched in the 8-dot group ending after dot c enters its
     // slot of bgLine (the two tiles prefetched at 321-336 come first).
     loadTile(c, tileHi) {
-        const bgLine = this.bgLine, tileLo = this.tileLo;
-        let p = c < 321 ? ((c + 15) & ~7) : (c - 321) & ~7;
+        const bgLine32 = this.bgLine32, tileLo = this.tileLo;
+        const p = (c < 321 ? ((c + 15) & ~7) : (c - 321) & ~7) >> 2;
         const a = this.atByte << 2;
-        for (let b = 7; b >= 0; b--, p++) {
-            const pix = ((tileLo >> b) & 1) | (((tileHi >> b) & 1) << 1);
-            bgLine[p] = pix !== 0 ? (a | pix) : 0;
-        }
+        let l = NIBBLE_SPREAD[tileLo >> 4], h = NIBBLE_SPREAD[tileHi >> 4];
+        bgLine32[p] = l | (h << 1) | (l | h) * a;
+        l = NIBBLE_SPREAD[tileLo & 15]; h = NIBBLE_SPREAD[tileHi & 15];
+        bgLine32[p + 1] = l | (h << 1) | (l | h) * a;
     }
 
     // Pixel x of visible line sl (dot x + 1).
@@ -1244,4 +1350,17 @@ for (let i = 0; i < 256; i++) {
     b = ((b & 0xCC) >> 2) | ((b & 0x33) << 2);
     b = ((b & 0xAA) >> 1) | ((b & 0x55) << 1);
     REVERSE_BYTE[i] = b;
+}
+
+// Pattern nibble (4 pixels, leftmost in bit 3) -> 32-bit word whose bytes, in
+// memory order, are those pixels' bits (0/1). Built through a byte view, so it
+// matches the platform's byte order. A tile half of bgLine is then
+// l | (h << 1) | (l | h) * (palette << 2): per byte the pixel (0-3) plus the
+// palette bits if the pixel is opaque - no carry crosses a byte.
+const NIBBLE_SPREAD = new Uint32Array(16);
+{
+    const bytes = new Uint8Array(NIBBLE_SPREAD.buffer);
+    for (let n = 0; n < 16; n++) {
+        for (let i = 0; i < 4; i++) bytes[n * 4 + i] = (n >> (3 - i)) & 1;
+    }
 }

@@ -196,6 +196,101 @@ function testChr() {
     }
 }
 
+// Registers written in one CHR mode, the mode changed afterwards (wiki "MMC5",
+// $5120-$512B: the 10-bit value is latched at write time as ($5130 bits, D7-D0)
+// shifted left by 3/2/1/0 for 8K/4K/2K/1K; the CURRENT mode then selects the
+// address lines: A19-A13 = stored bits 9-3 always; A12 = bit 2 (1K/2K/4K) or PPU A12
+// (8K); A11 = bit 1 (1K/2K) or PPU A11 (4K/8K); A10 = bit 0 (1K) or PPU A10).
+function testChrModeChange() {
+    const t = make(PRG_KB, 1024);
+    const m = t.m, ppu = t.nes.ppu;
+    // register used for PPU 1K slot s: set 'A'/'B' in mode (window table of the wiki)
+    const regFor = (mode, set, s) => {
+        if (set === 'A') return [7, s < 4 ? 3 : 7, [1, 1, 3, 3, 5, 5, 7, 7][s], s][mode];
+        return [11, 11, [9, 9, 11, 11, 9, 9, 11, 11][s], 8 + (s & 3)][mode];
+    };
+    let seed = 4242;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) >>> 0; return seed >>> 16; };
+    for (let it = 0; it < 400; it++) {
+        const wMode = it & 3, rMode = (it >> 2) & 3;
+        W(t, 0x5101, wMode);
+        const stored = [];
+        for (let i = 0; i < 12; i++) {
+            const hi = rnd() & 3, v = rnd() & 0xFF;
+            W(t, 0x5130, hi); W(t, 0x5120 + i, v);
+            stored[i] = ((hi << 8 | v) << (3 - wMode)) & 0x3FF;
+        }
+        W(t, 0x5101, rMode);
+        for (let s = 0; s < 8; s++) {
+            const pa = s << 10;                            // PPU address bits 12-10
+            for (const set of ['A', 'B']) {
+                const r = stored[regFor(rMode, set, s)];
+                let bank = (r >> 3) << 3;                  // A19-A13
+                const bit = (n, ppuBit) => ppuBit !== null ? ppuBit : (r >> n) & 1;
+                const a12 = rMode === 0 ? (pa >> 12) & 1 : (r >> 2) & 1;
+                const a11 = rMode >= 2 ? (r >> 1) & 1 : (pa >> 11) & 1;
+                const a10 = rMode === 3 ? r & 1 : (pa >> 10) & 1;
+                bank |= (a12 << 2) | (a11 << 1) | a10;
+                const exp = t.chr[(bank % 1024) * 1024 + 0x123];
+                const got = set === 'A' ? m.sprRead(pa + 0x123) : (ppu.ctrl = 0x20, m.tileMode = 0, m.bgRead(pa + 0x123));
+                eq(got, exp, `CHR write mode ${wMode} read mode ${rMode} set ${set} slot ${s}`);
+            }
+        }
+    }
+}
+
+// ============================ MMC5A timer / $5800 ==========================
+function testTimer() {
+    const t = make();
+    const m = t.m, line = () => (t.nes.cpu.irqLine & 4) !== 0;
+    const tick = n => { for (let i = 0; i < n; i++) m.cpuClock(1); };
+    eq(m.readLow(0x5209), 0, 'timer flag clear at power-on');
+    ok(!line(), 'no timer IRQ at power-on');
+    // low byte write starts it: N cycles later the flag is set (and not before)
+    for (const N of [1, 2, 5, 255, 256, 300]) {
+        W(t, 0x520A, N >> 8); W(t, 0x5209, N & 0xFF);
+        tick(N - 1);
+        eq(m.readLow(0x5209), 0, `timer ${N}: running reads 0`); ok(!line(), `timer ${N}: no IRQ before the end`);
+        tick(1);
+        ok(line(), `timer ${N}: IRQ after ${N} cycles`);
+        eq(m.readLow(0x5209), 0x80, `timer ${N}: flag read`);
+        ok(!line(), `timer ${N}: read acknowledges`);
+        eq(m.readLow(0x5209), 0, `timer ${N}: flag cleared`);
+        tick(1000); ok(!line(), `timer ${N}: stopped after reaching 0`);
+    }
+    // writing $5209 with a 0 total value does not start it
+    W(t, 0x520A, 0); W(t, 0x5209, 0); tick(70000); ok(!line(), 'value 0 does not start');
+    // high byte alone does not start it; the next $5209 write does
+    W(t, 0x520A, 1); tick(1000); ok(!line(), '$520A alone does not start');
+    W(t, 0x5209, 0); tick(255); ok(!line(), '$0100 started by $5209 write: not yet at 255');
+    tick(1); ok(line(), '$0100 expires after 256 cycles'); m.readLow(0x5209);
+    // writes while running replace the byte
+    W(t, 0x520A, 0); W(t, 0x5209, 100); tick(10); W(t, 0x5209, 50); tick(49); ok(!line(), 'rewritten low byte: 49 cycles');
+    tick(1); ok(line(), 'rewritten low byte: expires'); m.readLow(0x5209);
+    W(t, 0x520A, 0); W(t, 0x5209, 20); tick(5); W(t, 0x520A, 1); tick(270); ok(!line(), 'high byte written while running (0x010F left)');
+    tick(1); ok(line(), 'high byte written while running: expires after 0x010F = 271 cycles');
+    m.readLow(0x5209);
+    // independent of $5204: flag does not touch the scanline pending bit, enable bit is irrelevant
+    W(t, 0x5204, 0); W(t, 0x520A, 0); W(t, 0x5209, 3); tick(3);
+    ok(line(), 'timer IRQ with $5204 bit 7 clear'); eq(m.readLow(0x5204) & 0x80, 0, 'scanline pending unaffected');
+    ok(line(), 'reading $5204 does not acknowledge the timer'); m.readLow(0x5209);
+    // reset stops it
+    W(t, 0x520A, 0); W(t, 0x5209, 3); tick(3); ok(line(), 'before reset'); m.reset();
+    ok(!line(), 'reset clears the IRQ'); tick(10); ok(!line(), 'reset: timer stopped');
+    // $5207/$5208/$5800-$5BFF: no device, ignored
+    W(t, 0x5207, 0xC3); W(t, 0x5208, 0xC0); W(t, 0x5800, 0x55); W(t, 0x5BFF, 0xAA);
+    eq(m.readLow(0x5800), -1, '$5800 reads open bus'); eq(m.readLow(0x5BFF), -1, '$5BFF reads open bus');
+    eq(m.readLow(0x5208), -1, '$5208 reads open bus (no pins attached)');
+    // savestate: running timer and pending flag survive
+    const a = make(); W(a, 0x520A, 1); W(a, 0x5209, 0); for (let i = 0; i < 100; i++) a.m.cpuClock(1);
+    const b = make(); ok(b.m.loadState(JSON.parse(JSON.stringify(a.m.saveState()))), 'timer state accepted');
+    for (let i = 0; i < 155; i++) b.m.cpuClock(1);
+    ok((b.nes.cpu.irqLine & 4) === 0, 'loaded timer: not expired after 255 total');
+    b.m.cpuClock(1); ok((b.nes.cpu.irqLine & 4) !== 0, 'loaded timer expires after 256 total');
+    const c = make(); ok(c.m.loadState(JSON.parse(JSON.stringify(b.m.saveState()))), 'flag state accepted');
+    eq(c.m.readLow(0x5209), 0x80, 'pending timer flag survives state');
+}
+
 // ============================ nametables / ExRAM ==========================
 function testNametables() {
     const t = make();
@@ -713,9 +808,21 @@ function testSavestate() {
     const o = make(); ok(o.m.loadState(old), 'state without audio accepted'); eq(o.m.audioOutput(), 0, 'no audio state -> silent');
     const foreign = JSON.parse(JSON.stringify(s)); foreign.mapper = 4;
     ok(!make().m.loadState(foreign), 'foreign state rejected');
+    // a state of the older layout (CHR registers unshifted, in the units of the saved mode) keeps its banks
+    for (let mode = 0; mode < 4; mode++) {
+        const w = make(PRG_KB, 1024); W(w, 0x5101, mode);
+        const raw = [];
+        for (let i = 0; i < 12; i++) { const hi = (i * 5) & 3, v = (i * 37 + 11) & 0xFF; W(w, 0x5130, hi); W(w, 0x5120 + i, v); raw[i] = (hi << 8) | v; }
+        const st = JSON.parse(JSON.stringify(w.m.saveState()));
+        delete st.regs.chrShifted; st.regs.chrRegs = raw;
+        const l = make(PRG_KB, 1024); ok(l.m.loadState(st), `old CHR state mode ${mode} accepted`);
+        for (let a = 0; a < 0x2000; a += 0x205) eq(l.m.sprRead(a), w.m.sprRead(a), `old CHR state mode ${mode} A ${a}`);
+        l.nes.ppu.ctrl = 0x20; w.nes.ppu.ctrl = 0x20; l.m.tileMode = 0; w.m.tileMode = 0;
+        for (let a = 0; a < 0x2000; a += 0x205) eq(l.m.bgRead(a), w.m.bgRead(a), `old CHR state mode ${mode} B ${a}`);
+    }
 }
 
-for (const f of [testPrg, testChr, testNametables, testRender, testSplit, testIrqUnit, testIrqSystem, testAudio, testSavestate]) {
+for (const f of [testPrg, testChr, testChrModeChange, testTimer, testNametables, testRender, testSplit, testIrqUnit, testIrqSystem, testAudio, testSavestate]) {
     const before = failures;
     try { f(); } catch (e) { failures++; console.log(`EXCEPTION in ${f.name}: ${e.stack}`); }
     console.log(`${failures === before ? 'ok  ' : 'FAIL'} ${f.name}`);

@@ -4,11 +4,13 @@
 //    volume, fast-forward speed, rewind length
 //  * SPIELSTÄNDE: slots of the current game, state files, .sav, FDS disk
 //  * display: aspect ratio, integer scaling, smoothing, scanlines, overscan
+//  (the cheats, debugger and netplay dialogs are opened here too; their code is in js/cheats.js /
+//  js/debugger.js / js/netplay.js)
 // ============================================================================
 
 const DISPLAY_KEY = 'nes_display';
 const DISPLAY_DEFAULTS = { aspect: 'square', integer: false, smooth: false, scanlines: false, overscan: false };
-const DIALOG_IDS = ['dlg-settings', 'dlg-saves'];
+const DIALOG_IDS = ['dlg-settings', 'dlg-saves', 'dlg-cheats', 'dlg-debug', 'dlg-netplay'];
 const MODIFIER_CODES = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight'];
 
 let display = Object.assign({}, DISPLAY_DEFAULTS);
@@ -134,6 +136,14 @@ function openDialog(id) {
         renderDisplayOptions();
         renderOptions();
         $('settings-msg').textContent = '';
+    } else if (id === 'dlg-cheats') {
+        renderCheatsDialog();
+        setCheatsMsg('');
+    } else if (id === 'dlg-debug') {
+        setDebugMsg('');
+        renderDebugger();
+    } else if (id === 'dlg-netplay') {
+        renderNetplayDialog();
     } else {
         renderSavesDialog();
         $('saves-msg').textContent = '';
@@ -434,7 +444,7 @@ function renderSlots() {
         $('slot-row-' + slot).classList.toggle('current', slot === currentSlot);
         pick.setAttribute('aria-pressed', slot === currentSlot ? 'true' : 'false');
         $('slot-save-' + slot).disabled = !romHash;
-        $('slot-load-' + slot).disabled = !romHash || !used;
+        $('slot-load-' + slot).disabled = !romHash || !used || netplayActive();     // NETPLAY: no loading in a session
         $('slot-export-' + slot).disabled = !romHash || !used;
     }
 }
@@ -443,7 +453,7 @@ function renderSavesDialog() {
     $('saves-game').textContent = romHash ? romName : 'Kein Spiel geladen - Spielstände gehören immer zum geladenen Spiel.';
     $('saves-store').textContent = stateStore ?
         (stateStore.kind === 'indexedDB' ? 'Gespeichert in IndexedDB.' : 'Gespeichert im localStorage (IndexedDB nicht verfügbar).') : '';
-    $('btn-state-import').disabled = !romHash;
+    $('btn-state-import').disabled = !romHash || netplayActive();                  // NETPLAY
     const battery = hasBatterySram();
     $('btn-sav-export').disabled = !battery;
     $('btn-sav-import').disabled = !battery;

@@ -100,6 +100,12 @@ Unterstützte Mapper: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 5 (MMC
 21, 22, 23, 25 (VRC2/VRC4), 24, 26 (VRC6), 34 (BNROM / NINA-001), 66 (GxROM),
 69 (Sunsoft FME-7 / 5B), 71 (Camerica), 85 (VRC7), 87, 206 (DxROM / Namco 108).
 
+Dazu kommen aus `js/mappers2.js`: 13, 16 und 159 (Bandai FCG), 18 (Jaleco SS88006), 32 (Irem G-101), 33 und 48
+(Taito), 64 (RAMBO-1), 65 (Irem H3001), 67 und 68 (Sunsoft-3/-4), 70, 73 (VRC3), 75 (VRC1), 76, 78, 79, 80, 82, 86,
+88, 89, 93, 94, 95, 97, 118 (TxSROM), 119 (TQROM), 140, 152, 154, 180, 184, 185, 210 (Namco 175/340), 232.
+Nicht nachgebildet sind dort die Sprachchips (Mapper 18, 86) und die EEPROM-Speicherung der Bandai-Platinen
+(16, 159: diese Spiele können nicht speichern). Diese Mapper sind nur mit synthetischen Tests geprüft.
+
 Bei MMC3 (Mapper 4) ist standardmäßig die Revision MMC3B aktiv. Über das NES-2.0-Submapper
 lassen sich die Revisionen MMC3A (Submapper 4) und MMC6 (Submapper 1) wählen.
 
@@ -126,6 +132,22 @@ wirken Schreibzugriffe einen Dot später als Lesezugriffe desselben Zyklus) und 
 abschalten, während die Sprite-Logik das sekundäre OAM adressiert, überschreibt beim Wiedereinschalten eine
 OAM-Zeile mit Zeile 0). Beides ist für Tests und Homebrew gedacht und standardmäßig aus bzw. auf A.
 
+**Cheats:** Game-Genie-Codes (6 oder 8 Buchstaben) und RAM-Codes `AAAA:VV` über **CHEATS**; sie gelten pro Spiel
+und stehen nicht in Spielständen.
+
+**Aufnahme:** **F9** speichert das aktuelle Bild als PNG, **F8** nimmt Bild und Ton als WebM auf (wo der Browser
+`MediaRecorder` anbietet).
+
+**Debugger (F6):** Register, Disassembler, Einzelschritt (S), Bildschritt (N), Weiter (C), Breakpoints, Speicheransicht
+und PPU-Ansichten (Pattern-Tabellen, Nametables, Paletten, Sprites). Das Spiel bleibt nach dem Schließen pausiert,
+bis WEITER oder PAUSE gedrückt wird.
+
+**Netplay:** Zwei Browser spielen direkt miteinander (WebRTC, ohne eigenen Server). Beide laden dieselbe ROM; der
+Host erzeugt einen Code, der Gast antwortet mit einem zweiten, beide werden von Hand ausgetauscht. Der Host ist
+Spieler 1. Das Spiel läuft im Gleichschritt mit einstellbarer Eingabeverzögerung und wartet, wenn eine Eingabe
+fehlt. Während der Sitzung sind Zurückspulen, Schnellvorlauf, Spielstand laden, Cheats, Regionswechsel und
+Debugger gesperrt. Ohne TURN-Relay kommt in manchen Netzen keine Verbindung zustande.
+
 Hinweis: Spielstände liegen in der IndexedDB des Browsers (ersatzweise im `localStorage`),
 Battery Saves, FDS-Disketten und Einstellungen im `localStorage`. Sie
 bleiben nur im selben Browser und Profil erhalten. Browser-Speicher ist begrenzt. Ist er voll, erscheint eine Meldung.
@@ -148,12 +170,17 @@ js/cpu.js           6502-CPU
 js/ppu.js           Grafikeinheit (PPU), erzeugt den Bildpuffer
 js/apu.js           Audioeinheit (APU), Web-Audio-Ausgabe
 js/mappers.js       Speicher-Mapper (Cartridge-Bankschaltung, PRG-RAM)
+js/mappers2.js      Weitere Mapper (36 Platinen, siehe oben)
 js/controller.js    Controller-Register ($4016/$4017)
 js/nes.js           Emulator-Klasse: ROM laden, Speicherbus, Frame-Schritt, Spielstände
 js/input.js         Tasten- und Gamepad-Belegung
 js/storage.js       Spielstand-Slots (IndexedDB / localStorage), Export und Import
 js/rewind.js        Rückspulpuffer (komprimierte Snapshots)
 js/dialogs.js       Dialoge für Spielstände und Optionen
+js/cheats.js        Game-Genie- und RAM-Codes
+js/recorder.js      Screenshot und WebM-Aufnahme
+js/debugger.js      Debugger (Disassembler, Breakpoints, Speicher- und PPU-Ansichten)
+js/netplay.js       Netplay für zwei Spieler (WebRTC, Gleichschritt)
 js/main.js          Browser-Oberfläche: ROM-Laden, Frame-Takt, Eingaben,
                     Spielstände, Battery Saves, Statusmeldungen
 tools/headless.js            Testharness ohne Browser (Regression, Benchmark, Frame-Dump)
@@ -165,6 +192,9 @@ tools/mmc5-selftest.js       Selbsttest für MMC5 (Bankschaltung, Rendering, Sca
 tools/n163-vrc7-selftest.js  Selbsttest für Namco 163 (Mapper 19) und VRC7 (Mapper 85)
 tools/fds-selftest.js        Selbsttest für das Famicom Disk System (Register, Timer-IRQ, Disk-Format, Audio)
 tools/boards-selftest.js     Platinen-Details im ganzen Kern: VRC6-Nametables, VRC2-Latch, MMC5-Battery-RAM/PCM, VRC7-Hüllkurven
+tools/mappers2-selftest.js   Selbsttest der Mapper aus js/mappers2.js (Bankschaltung, IRQ-Zeitpunkte, Spielstände)
+tools/netplay-selftest.js    Netplay mit zwei echten Kernen über einen Kanal im Speicher
+tools/serve.js               Kleiner lokaler Dateiserver zum Ausprobieren (`node tools/serve.js`)
 tools/testroms.js            Runner für die öffentliche Test-ROM-Sammlung (PASS / FAIL / ...)
 tools/testroms.json          Manifest der Test-ROMs (Erkennungsmethode, Frame-Limits, Ausnahmen)
 tools/testroms-baseline.json Gespeicherter Status pro Test-ROM (für `--compare`)
@@ -194,6 +224,10 @@ Voraussetzung: Node.js. Alle Befehle werden im Projektwurzelverzeichnis ausgefü
   `node tools/boards-selftest.js`
 - Snapshot-Selbsttest für das Zurückspulen (ohne ROM nötig):
   `node tools/snapshot-selftest.js`
+- Selbsttest der weiteren Mapper und des Netplay (ohne ROM nötig):
+  `node tools/mappers2-selftest.js` und `node tools/netplay-selftest.js`
+
+Die Selbsttests ohne ROM laufen bei jedem Push automatisch (`.github/workflows/ci.yml`).
 - Regressionstest gegen gespeicherte Hashes (ROMs liegen im Projektwurzelverzeichnis):
   `node tools/headless.js --check tools/golden.json`
 - Test-ROM-Runner (benötigt die Test-ROM-Sammlung, siehe unten):

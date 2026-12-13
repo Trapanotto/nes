@@ -51,6 +51,7 @@ class CPU {
         // the DMC wants the bus, and the address to fetch.
         this.dmcDmaAt = Infinity;
         this.dmcDmaAddr = 0;
+        this.lastPoll = 0;         // cycle of the last instruction's interrupt poll (NES.stepFrame)
         // Internal RAM (shared with the NES object, which sets it)
         this.ram = (nes && nes.ram) ? nes.ram : new Uint8Array(2048);
     }
@@ -82,6 +83,7 @@ class CPU {
         this.oamDmaPage = -1;
         this.dmcDmaAt = Infinity;
         this.jammed = false;
+        this.lastPoll = 0;
         // 2 dummy reads of PC, 3 suppressed pushes (reads of the stack)
         this.cycles += 5;
         this.SP = (this.SP - 3) & 0xFF;
@@ -205,24 +207,47 @@ class CPU {
     }
 
     // OAM DMA: halt cycle, optional alignment cycle, 256 get/put pairs.
+    // Every put cycle is an ordinary $2004 write. While rendering is enabled
+    // on a visible or the pre-render line such a write stores nothing and only
+    // bumps OAMADDR by 4 (PPU.writeRegister), so if any put cycle can fall on
+    // a rendering line, each write runs the PPU to its own cycle and goes
+    // through writeRegister. Otherwise (rendering off, or the whole DMA inside
+    // lines 240 .. pre-render - 1: the usual DMA in vblank) the bytes go
+    // straight into OAM.
     oamDma() {
         const page = this.oamDmaPage << 8;
         this.oamDmaPage = -1;
-        const ppu = this.nes.ppu;
+        const nes = this.nes, ppu = nes.ppu;
         // A DMC DMA due by now shares the halt cycle (its halt cannot be earlier than this cycle)
         if (this.dmcDmaAt < this.cycles) this.dmcDmaAt = this.cycles;
         this.oamIdle();                                     // halt cycle
         if ((this.cycles & 1) === 0) this.oamIdle();        // alignment
+        let synced = false;
+        if ((ppu.mask & 0x18) !== 0) {
+            // Rendering on (PPUMASK cannot change while the CPU is halted):
+            // direct path only if the last put cycle (512 cycles plus up to
+            // two DMC fetches of 4 cycles) still lies before the pre-render line.
+            nes.syncPPUWrite();
+            const sl = ppu.scanline;
+            const left = (ppu.preLine - sl) * 341 - ppu.cycle;     // dots until the pre-render line
+            synced = sl < 240 || sl >= ppu.preLine || nes.dotForWrite(this.cycles + 524) - ppu.dotClock >= left;
+        }
         for (let i = 0; i < 256; i++) {
             // A DMC DMA takes a get cycle once its halt and dummy cycles (overlapping OAM DMA cycles)
             // have passed; one more cycle realigns the OAM DMA.
             if (this.cycles >= this.dmcDmaAt + 2) { this.dmcDmaAt = Infinity; this.dmcDmaRead(); this.cycles++; }
             const v = this.busRead(page | i);
-            ppu.oam[ppu.oamAddr] = v;
-            ppu.oamAddr = (ppu.oamAddr + 1) & 0xFF;
-            ppu.openBusWrite(v);
+            if (synced) {
+                nes.syncPPUWrite();                 // PPU at the put cycle (this.cycles)
+                ppu.writeRegister(0x2004, v);
+            } else {
+                ppu.oam[ppu.oamAddr] = v;
+                ppu.oamAddr = (ppu.oamAddr + 1) & 0xFF;
+                ppu.openBusWrite(v);
+            }
             this.cycles++;
         }
+        if (synced) nes.updateEventCycle();
         // A DMC DMA that was already halting the CPU during the OAM DMA finishes now
         // (its remaining halt/dummy cycles, alignment, read).
         if (this.cycles >= this.dmcDmaAt) {
@@ -327,6 +352,7 @@ class CPU {
         this.dmcDmaAt = (state.dmcDmaAt === undefined || state.dmcDmaAt < 0) ? Infinity : state.dmcDmaAt;
         this.dmcDmaAddr = state.dmcDmaAddr | 0;
         this.pollEarly = 0;
+        this.lastPoll = 0;
     }
 
     // Executes one instruction, or the interrupt sequence if the previous
@@ -368,7 +394,10 @@ class CPU {
         this.pollEarly = 0;
         const nes = this.nes;
         if (poll >= nes.eventCycle) nes.syncPPUTo(poll);
-        if (nes.apuCycle < poll) nes.syncAPU(poll);
+        // The APU is caught up once it may have raised an IRQ (nes.apuEventCycle;
+        // undefined before the first updateEventCycle: always)
+        if (!(poll < nes.apuEventCycle)) nes.syncAPU(poll);
+        this.lastPoll = poll;
         if (opcode === 0x00) return this.cycles - start;   // BRK (like IRQ/NMI) does not poll
         if (this.nmiPending) this.intPending = 2;
         else if ((this.irqLine !== 0 || this.irqPending) && !inhibit) this.intPending = 1;

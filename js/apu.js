@@ -74,6 +74,15 @@ const DMC_LOAD_DMA_DELAY_ODD = 4;
 // that clock decrements the counter (it works normally when the counter is 0 or does not change).
 // The channels keep `lenHaltOld` (-1 none, 0/1 old halt) and `lenReload` (0 none) for that one step.
 // ============================================================================
+// A down-counter that reloads `period` on the clock that finds it at 0
+// (pulse, triangle): its value after k clocks, and the number of reloads.
+function apuTimerAfter(value, period, k) {
+    return k <= value ? value - k : period - (k - value - 1) % (period + 1);
+}
+function apuReloads(value, period, k) {
+    return k <= value ? 0 : 1 + (((k - value - 1) / (period + 1)) | 0);
+}
+
 function apuLenLoad(ch, val) {
     if (!ch.enabled) return;
     const v = LENGTH_TABLE[(val >> 3) & 0x1F];
@@ -626,6 +635,84 @@ class APU {
             const e = this.expAudio.audioOutput();
             if (e !== this.expLast) { this.addDelta(e - this.expLast); this.expLast = e; }
         }
+    }
+
+    // n calls of step(). Stretches in which step() would do nothing but count
+    // timers down, reload idle channels' timers and emit output samples are
+    // done in one go: no frame-sequencer step or pending $4017 reset, no
+    // mixer change pending, no expansion audio, and no timer reload of a
+    // channel whose output could change (an idle channel - triangle with a
+    // halted sequencer, pulse / noise silenced by length counter or sweep with
+    // output 0 - only advances its duty position / shift register on a
+    // reload, which is done here). Every other cycle runs step().
+    stepMany(n) {
+        const p1 = this.pulse1, p2 = this.pulse2, tri = this.triangle, noi = this.noise, dmc = this.dmc;
+        while (n > 0) {
+            if (!this.mixDirty && this.fcReset === 0 && this.expAudio === null) {
+                let m = n;
+                // triangle: reload on the step that finds 0; while its sequencer
+                // is halted (length or linear counter 0) a reload changes nothing else
+                const triIdle = tri.lengthCounter === 0 || tri.linearCounterValue === 0;
+                if (!triIdle && tri.timerValue < m) m = tri.timerValue;
+                // noise and DMC: reload when --timer <= 0
+                const noiIdle = noi.lengthCounter === 0 && noi.out === 0 && noi.timerPeriod > 0;
+                if (!noiIdle && noi.timerValue - 1 < m) m = noi.timerValue - 1;
+                if (dmc.timerValue - 1 < m) m = dmc.timerValue - 1;
+                if (this.fcCountdown - 1 < m) m = this.fcCountdown - 1;
+                // pulse timers count on the steps that set oddCycle; the one
+                // that finds 0 is step 2 * timer + oddCycle + 1
+                const p1Idle = (p1.lengthCounter === 0 || p1.sweepMuting) && p1.out === 0;
+                const p2Idle = (p2.lengthCounter === 0 || p2.sweepMuting) && p2.out === 0;
+                if (!p1Idle && 2 * p1.timerValue + this.oddCycle < m) m = 2 * p1.timerValue + this.oddCycle;
+                if (!p2Idle && 2 * p2.timerValue + this.oddCycle < m) m = 2 * p2.timerValue + this.oddCycle;
+                if (m > 0) {
+                    // the resampler clock, one by one as step() does
+                    let st = this.sampleTimer, cps = this.cps;
+                    for (let i = 0; i < m; i++) {
+                        if (++st >= cps) {
+                            st -= cps;
+                            this.emitSample();
+                            cps = this.cps;     // a flush may adjust the rate
+                        }
+                    }
+                    this.sampleTimer = st;
+                    tri.timerValue = apuTimerAfter(tri.timerValue, tri.timerPeriod, m);
+                    if (noiIdle) {
+                        // reload when --timer <= 0: first at step max(timer, 1), then every period
+                        const e1 = noi.timerValue >= 1 ? noi.timerValue : 1, P = noi.timerPeriod;
+                        if (m < e1) noi.timerValue -= m;
+                        else {
+                            let r = 1 + (((m - e1) / P) | 0);
+                            noi.timerValue = P - (m - e1) % P;
+                            let sr = noi.shiftRegister;
+                            const tap = noi.mode ? 6 : 1;
+                            for (; r > 0; r--) sr = (sr >> 1) | (((sr & 1) ^ ((sr >> tap) & 1)) << 14);
+                            noi.shiftRegister = sr;
+                        }
+                    } else noi.timerValue -= m;
+                    dmc.timerValue -= m;
+                    this.fcCountdown -= m;
+                    const pc = (m + (this.oddCycle ^ 1)) >> 1;
+                    if (pc > 0) {
+                        p1.dutyPos = (p1.dutyPos + apuReloads(p1.timerValue, p1.timerPeriod, pc)) & 7;
+                        p1.timerValue = apuTimerAfter(p1.timerValue, p1.timerPeriod, pc);
+                        p2.dutyPos = (p2.dutyPos + apuReloads(p2.timerValue, p2.timerPeriod, pc)) & 7;
+                        p2.timerValue = apuTimerAfter(p2.timerValue, p2.timerPeriod, pc);
+                    }
+                    this.oddCycle ^= m & 1;
+                    n -= m;
+                    continue;
+                }
+            }
+            this.step();
+            n--;
+        }
+    }
+
+    // Steps until (and including) the next frame-sequencer step, the only one
+    // that can raise an IRQ by itself (the DMC IRQ comes with a DMA read).
+    stepsToFrameEvent() {
+        return this.fcReset > 0 && this.fcReset < this.fcCountdown ? this.fcReset : this.fcCountdown;
     }
 
     _mixKey() {
