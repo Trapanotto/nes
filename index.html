@@ -150,10 +150,12 @@
                     <button id="btn-disk" class="sys-btn hidden" title="Diskseite wechseln / Disk auswerfen">DISK: 1A</button>
                     <label for="bios-file" id="btn-bios" class="sys-btn bios-btn" title="FDS-BIOS (8 KB) laden, wird im Browser gespeichert">FDS-BIOS</label>
                     <input type="file" id="bios-file" accept=".bin,.rom">
-                    <!-- Speech chip of mappers 18 / 86 (only for those games): sample ROM per game -->
+                    <!-- Speech chip of mappers 18 / 72 / 86 / 92 (only for those games): sample ROM per game -->
                     <label for="speech-file" id="btn-speech" class="sys-btn bios-btn hidden" title="Sample-ROM des Sprachchips (µPD7755C/7756C) für dieses Spiel laden, wird im Browser gespeichert">SPRACH-ROM</label>
                     <input type="file" id="speech-file" accept=".bin,.rom">
                     <button id="btn-speech-remove" class="sys-btn speech-remove hidden" title="Sprach-ROM für dieses Spiel entfernen">✕</button>
+                    <!-- Datach barcode reader (mapper 157 only) -->
+                    <button id="btn-barcode" class="sys-btn hidden" title="Strichcode durch den Datach-Leser ziehen">STRICHCODE</button>
                 </div>
             </div>
 
@@ -323,6 +325,22 @@
         </div>
     </dialog>
 
+    <!-- Datach barcode reader: EAN-13 / EAN-8 digits -->
+    <dialog id="dlg-barcode" class="nes-dialog" aria-labelledby="dlg-barcode-title">
+        <div class="dlg-head">
+            <span class="dlg-title" id="dlg-barcode-title">STRICHCODE</span>
+            <button id="dlg-barcode-close" class="sys-btn dlg-close" title="Schließen (ESC)" aria-label="Schließen">✕</button>
+        </div>
+        <div class="dlg-body">
+            <p class="dlg-note">Die 13 oder 8 Ziffern unter dem Strichcode (EAN-13 / EAN-8, mit Prüfziffer). Der Code wird durch den Leser gezogen, sobald das Spiel weiterläuft.</p>
+            <div class="cheat-add">
+                <input type="text" id="barcode-digits" class="cheat-input" placeholder="ZIFFERN" maxlength="20" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="Ziffern">
+                <button id="btn-barcode-scan" class="sys-btn">EINLESEN</button>
+            </div>
+            <p id="barcode-msg" class="dlg-msg" aria-live="polite"></p>
+        </div>
+    </dialog>
+
     <!-- Debugger: CPU, memory, PPU (the game is paused while it is open) -->
     <dialog id="dlg-debug" class="nes-dialog wide" aria-labelledby="dlg-debug-title">
         <div class="dlg-head">
@@ -441,6 +459,8 @@
     <script src="js/apu.js"></script>
     <script src="js/mappers.js"></script>
     <script src="js/mappers2.js"></script>
+    <script src="js/mappers3.js"></script>
+    <script src="js/mappers4.js"></script>
     <script src="js/controller.js"></script>
     <script src="js/nes.js"></script>
     <script src="js/input.js"></script>

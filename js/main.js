@@ -17,7 +17,7 @@ const SRAM_SIZE = 8192;
 const FDS_BIOS_SIZE = 8192;              // Famicom Disk System BIOS, supplied by the user
 const FDS_BIOS_KEY = 'nes_fds_bios';     // localStorage key of the BIOS (base64)
 const FDS_SIDE_BYTES = 65500;
-const SPEECH_ROM_PREFIX = 'nes_speech_';  // + ROM hash: sample ROM of the speech chip of a mapper 18 / 86 game (base64)
+const SPEECH_ROM_PREFIX = 'nes_speech_';  // + ROM hash: sample ROM of the speech chip of a mapper 18 / 72 / 86 / 92 game (base64)
 const SPEECH_ROM_MAX = 131072;           // the largest uPD775x ROM (uPD7758: 1 Mbit)
 const OPTIONS_KEY = 'nes_options';       // {ffSpeed, rewindSeconds, volume, alignment, oamCorruption}
 const SLOT_KEY = 'nes_slot';             // current save-state slot
@@ -123,7 +123,7 @@ let diskTarget = 0;          // disk side chosen with the DISK button (0 = 1A, 1
 let lastDiskWrites = -1;     // nes.fdsWriteCount() at the last disk save
 let lastSavedDisk = '';      // JSON of the disk changes as last written to localStorage
 
-// Speech chip (uPD7755C/7756C on mappers 18 / 86)
+// Speech chip (uPD7755C/7756C on mappers 18 / 72 / 86 / 92)
 let speechRomLoaded = false; // the current game runs with a sample ROM
 
 // ----------------------------------------------------------------------------
@@ -154,6 +154,14 @@ function init() {
     $('bios-file').addEventListener('change', onBiosInputChange);
     $('speech-file').addEventListener('change', onSpeechInputChange);
     $('btn-speech-remove').addEventListener('click', removeSpeechRom);
+    $('btn-barcode').addEventListener('click', openBarcodeDialog);
+    $('btn-barcode-scan').addEventListener('click', scanBarcodeFromForm);
+    $('barcode-digits').addEventListener('keydown', (e) => {
+        if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+            e.preventDefault();
+            scanBarcodeFromForm();
+        }
+    });
     $('btn-disk').addEventListener('click', cycleDisk);
     $('btn-disk-mobile').addEventListener('click', cycleDisk);
     $('btn-ff').addEventListener('click', toggleFastForward);
@@ -170,6 +178,7 @@ function init() {
     loadStoredBios();
     updateBiosButton();
     updateDiskButtons();
+    updateBarcodeButton();
 
     bindings.load();
     loadOptions();
@@ -758,7 +767,7 @@ function loadRomData(name, buffer) {
     const hash = fnv1a32(new Uint8Array(buffer));
     const region = readRegionChoice(hash);
 
-    const speechRom = readSpeechRom(hash);   // speech chip samples of this game (mappers 18 / 86), if supplied
+    const speechRom = readSpeechRom(hash);   // speech chip samples of this game (mappers 18 / 72 / 86 / 92), if supplied
 
     let info;
     try {
@@ -796,6 +805,7 @@ function loadRomData(name, buffer) {
     updateDiskButtons();
     speechRomLoaded = !!speechRom && hasSpeechChip();
     updateSpeechButtons();
+    updateBarcodeButton();
     applyMute();
     applyVolume();
     applyAudioHold();
@@ -892,7 +902,7 @@ function updateBiosButton() {
 }
 
 // ----------------------------------------------------------------------------
-// Speech chip (NEC uPD7755C/7756C) of some mapper 18 / 86 games: its samples are in the chip's mask
+// Speech chip (NEC uPD7755C/7756C) of some mapper 18 / 72 / 86 / 92 games: its samples are in the chip's mask
 // ROM, not in the .nes file. The user picks a dump once per game; it is stored per ROM hash
 // (localStorage, like cheats) and attached at every load of that game (NES.loadROM opts.speechRom).
 // Without it the chip stays silent and the game runs as before.
@@ -972,6 +982,73 @@ function updateSpeechButtons() {
     btn.classList.toggle('loaded', show && speechRomLoaded);
     btn.textContent = show && speechRomLoaded ? 'SPRACH-ROM OK' : 'SPRACH-ROM';
     $('btn-speech-remove').classList.toggle('hidden', !(show && speechRomLoaded));
+}
+
+// ----------------------------------------------------------------------------
+// Datach barcode reader (mapper 157): STRICHCODE button (only for those games) and its dialog.
+// The digits go to the core (NES.inputBarcode), which swipes the code through the reader at
+// the current CPU cycle; the game sees it once it runs again (the dialog pauses it).
+// ----------------------------------------------------------------------------
+function hasBarcodeReader() {
+    return !!(nes && romHash && typeof nes.hasBarcodeReader === 'function' && nes.hasBarcodeReader());
+}
+
+function updateBarcodeButton() {
+    $('btn-barcode').classList.toggle('hidden', !hasBarcodeReader());
+}
+
+// '' for a valid EAN-13 / EAN-8 code (spaces and dashes allowed), else the message to show
+function barcodeError(text) {
+    const d = String(text).replace(/[\s-]/g, '');
+    if (d === '') return 'Bitte die Ziffern unter dem Strichcode eingeben.';
+    if (!/^\d+$/.test(d)) return 'Nur Ziffern eingeben.';
+    if (d.length !== 13 && d.length !== 8) return `13 oder 8 Ziffern nötig, eingegeben: ${d.length}.`;
+    let sum = 0;
+    for (let i = 0; i < d.length - 1; i++) sum += (d.charCodeAt(i) - 48) * ((d.length - 1 - i) & 1 ? 3 : 1);
+    const check = (10 - sum % 10) % 10;
+    if (check !== d.charCodeAt(d.length - 1) - 48) return `Prüfziffer falsch: die letzte Ziffer müsste ${check} sein.`;
+    return '';
+}
+
+function setBarcodeMsg(text, isError) {
+    const el = $('barcode-msg');
+    el.textContent = text;
+    el.classList.toggle('error', !!isError);
+}
+
+function openBarcodeDialog() {
+    if (!hasBarcodeReader()) return;
+    if (netplayActive()) {           // NETPLAY: the code would reach only this side
+        setStatus('Strichcodes gehen im Netzwerkspiel nicht', true);
+        return;
+    }
+    openDialog('dlg-barcode');
+}
+
+function renderBarcodeDialog() {
+    setBarcodeMsg('');
+    $('barcode-digits').focus();
+}
+
+function scanBarcodeFromForm() {
+    if (!hasBarcodeReader()) {
+        setBarcodeMsg('Dieses Spiel hat keinen Strichcodeleser.', true);
+        return;
+    }
+    const text = $('barcode-digits').value;
+    const err = barcodeError(text);
+    if (err) {
+        setBarcodeMsg(err, true);
+        return;
+    }
+    const digits = text.replace(/[\s-]/g, '');
+    if (!nes.inputBarcode(digits)) {
+        setBarcodeMsg('Der Leser hat den Code nicht angenommen.', true);
+        return;
+    }
+    $('barcode-digits').value = '';
+    closeDialog('dlg-barcode');
+    setStatus(`Strichcode ${digits} eingelesen`);
 }
 
 function isFdsGame() {

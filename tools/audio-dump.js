@@ -28,7 +28,7 @@ function buttonsFor(f) {
 }
 
 function newNES() {
-    const files = ['palette', 'cpu', 'ppu', 'apu', 'mappers', 'mappers2', 'controller', 'nes'].map(f =>
+    const files = ['palette', 'cpu', 'ppu', 'apu', 'mappers', 'mappers2', 'mappers3', 'mappers4', 'controller', 'nes'].map(f =>
         f === 'apu' ? apuFile : path.join(ROOT, 'js', f + '.js'));
     const code = files.map(f => fs.readFileSync(f, 'utf8')).join('\n;\n') + '\n;globalThis.__NES = NES;\n';
     const noop = () => {};

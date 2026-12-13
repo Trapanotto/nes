@@ -98,6 +98,8 @@ class PPU {
 
         // MMC5-style fetch hook (mapper with ntFetch(), or null)
         this.extMapper = null;
+        // PPU address bus hook outside rendering (mapper with ppuAddr(), or null; see setAddrHook)
+        this.addrMapper = null;
 
         this.powerOn();
     }
@@ -121,6 +123,20 @@ class PPU {
     //                           (the read at which it detects a scanline; IRQ armed)
     setExtHook(mapper) {
         this.extMapper = mapper;
+    }
+
+    // Optional PPU address bus hook (mapper 96, whose CHR latch watches the address lines):
+    // mapper.ppuAddr(addr) gets the 14-bit address the PPU puts on its bus outside the
+    // rendering fetches: v after a $2006 write, the address of a $2007 access and v after its
+    // increment, v when rendering is switched off on a rendering line and at the start of vblank
+    // (dot 1 of line 241). Not called while a rendering line is fetching (the fetch hooks of
+    // setExtHook see those addresses). Register accesses only - nothing on the dot path.
+    setAddrHook(mapper) {
+        this.addrMapper = mapper;
+    }
+
+    addrBus(addr) {
+        if (!this.renderingLine()) this.addrMapper.ppuAddr(addr & 0x3FFF);
     }
 
     // ---- mapper nametable hook (optional; N163 CHR-ROM nametables) ----
@@ -362,6 +378,7 @@ class PPU {
                 const v = this.v & 0x3FFF;
                 let value;
                 if (this.a12Mapper) this.a12Cpu(v);
+                if (this.addrMapper !== null) this.addrBus(v);
                 if (v < 0x3F00) {
                     value = this.dataBuffer;
                     this.dataBuffer = this.ppuRead(v);
@@ -372,6 +389,7 @@ class PPU {
                 }
                 this.dataIncrement();
                 if (this.a12Mapper) this.a12Cpu(this.v);
+                if (this.addrMapper !== null) this.addrBus(this.v);
                 this.openBusSet(value, v < 0x3F00 ? 0xFF : 0x3F);
                 this.lastDataValue = value;
                 return value;
@@ -401,6 +419,7 @@ class PPU {
                     this.mask = val;
                     if ((old ^ val) & 0xE1) this.updatePaletteColors();
                     if (this.a12Mapper !== null && wasRendering && (val & 0x18) === 0) this.a12Cpu(this.v);
+                    if (this.addrMapper !== null && wasRendering && (val & 0x18) === 0) this.addrBus(this.v);
                     if (this.oamCorruption) this.oamCorruptionCheck(old, val);
                 }
                 break;
@@ -439,14 +458,17 @@ class PPU {
                     this.v = this.t;
                     this.w = 0;
                     if (this.a12Mapper) this.a12Cpu(this.v);
+                    if (this.addrMapper !== null) this.addrBus(this.v);
                 }
                 break;
 
             case 0x2007: // PPUDATA
                 if (this.a12Mapper) this.a12Cpu(this.v);
+                if (this.addrMapper !== null) this.addrBus(this.v);
                 this.ppuWrite(this.v, val);
                 this.dataIncrement();
                 if (this.a12Mapper) this.a12Cpu(this.v);
+                if (this.addrMapper !== null) this.addrBus(this.v);
                 break;
         }
     }
@@ -869,6 +891,7 @@ class PPU {
             }
             this.vblSuppress = false;
             this.frameReady = true;
+            if (this.addrMapper !== null) this.addrMapper.ppuAddr(this.v & 0x3FFF);   // the bus shows v again
         }
 
         this.dotClock++;

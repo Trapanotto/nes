@@ -242,6 +242,55 @@
     }
 
     // ------------------------------------------------------------------------
+    // Mapper 72 - Jaleco JF-17 (Pinball Quest, Moero!! Juudou Warriors, Moero!!
+    // Pro Tennis) and mapper 92 - JF-19 (Moero!! Pro Soccer, Moero!! Pro Yakyuu
+    // '88).  $8000-$FFFF, bus conflicts: [PCRS DDDD].  P = 1 after P = 0 (rising
+    // edge of the previous write's bit 7) loads D as the 16 KB PRG bank: mapper
+    // 72 at $8000 ($C000 = last bank), mapper 92 at $C000 ($8000 = bank 0).  C
+    // = 1 after 0 loads D as the 8 KB CHR bank.  R / S drive /RESET and /START
+    // of the uPD7756C (Upd7756 above, as on mapper 86: 0 asserts), A4-A0 of the
+    // write address is the sample number.  Header mirroring, no PRG RAM.
+    // NESdev wiki; edges and the PRG layouts as in Mesen2 JalecoJf17_19 and
+    // MAME's nes_jf17 (which plays sample A4-A0 on (data & $30) = $20, the
+    // same polarity).  D uses all 4 bits on both boards (the wiki's PRG bit 4
+    // for mapper 92 would collide with S; 256 KB need only 4 bits).
+    // Without a sample ROM (NES.setSpeechRom) the chip stays silent.
+    // ------------------------------------------------------------------------
+    class Mapper72 extends LatchBoard {
+        constructor(nes, id) {
+            super(nes, id || 72, true);
+            this.jf19 = this.id === 92;
+            this.prg = 0; this.chr = 0;
+            this.speech = new Upd7756();
+        }
+        reset() { super.reset(); this.prg = 0; this.chr = 0; this.speech.powerOn(); }
+        setSpeechRom(bytes) { attachSpeechRom(this, bytes, true); }
+        updateBanks() {
+            if (this.jf19) { this.setPrg16(0, 0); this.setPrg16(1, this.prg); }
+            else { this.setPrg16(0, this.prg); this.setPrg16(1, this.prgBanks16 - 1); }
+            this.setChr8(this.chr);
+        }
+        writeRegister(addr, val) {
+            val &= this.cpuRead(addr);
+            const old = this.reg;
+            if ((val & 0x80) && !(old & 0x80)) this.prg = val & 0x0F;
+            if ((val & 0x40) && !(old & 0x40)) this.chr = val & 0x0F;
+            this.reg = val;
+            this.updateBanks();
+            const sp = this.speech;
+            sp.writePort(addr & 0x1F);
+            sp.setReset(val & 0x20);
+            sp.setStart(val & 0x10);
+        }
+        saveRegs() { return { reg: this.reg, prg: this.prg, chr: this.chr, speech: this.speech.save() }; }
+        loadRegs(r) {
+            this.reg = r.reg & 0xFF; this.prg = r.prg & 0x0F; this.chr = r.chr & 0x0F;
+            this.speech.load(r.speech);
+        }
+    }
+    class Mapper92 extends Mapper72 { constructor(nes) { super(nes, 92); } }
+
+    // ------------------------------------------------------------------------
     // Mapper 89 - Sunsoft-2 on Sunsoft-3 board (Tenka no Goikenban: Mito Koumon).
     // $8000-$FFFF [CPPP MCCC], bus conflicts: 16 KB PRG at $8000 (last fixed),
     // 8 KB CHR = bit 7 as bit 3 + bits 2-0, M = single screen (0 lower, 1 upper).
@@ -1497,8 +1546,9 @@
     // ------------------------------------------------------------------------
     // Mappers 16 / 159 - Bandai FCG-1/2 and LZ93D50 (Dragon Ball, SD Gundam,
     // Dragon Ball Z, ...).  Registers (mask $000F): $x000-$x007 1 KB CHR banks,
-    // $x008 16 KB PRG at $8000 (4 bits, last fixed), $x009 mirroring (0 H, 1 V,
-    // 2 single lower, 3 single upper), $x00A bit 0 IRQ counting + acknowledge,
+    // $x008 16 KB PRG at $8000 (4 bits, last fixed), $x009 mirroring (0 V, 1 H,
+    // 2 single lower, 3 single upper; the wiki's "0: horizontal arrangement" is
+    // vertical mirroring, as in Mesen2), $x00A bit 0 IRQ counting + acknowledge,
     // $x00B / $x00C IRQ low / high byte, $x00D EEPROM (ignored).
     // FCG-1/2 (16 submapper 4): registers at $6000-$7FFF, $x00B/C write the
     // counter directly.  LZ93D50 (16 submapper 5, mapper 159): registers at
@@ -1512,7 +1562,8 @@
     // (submapper 0 / 5) carries a 24C02 (256 bytes), mapper 159 (and the
     // deprecated 16.1) an X24C01 (128 bytes); FCG-1/2 (16.4) has none.  The
     // contents are exposed as `batteryExtra` (.sav) and are part of the savestate.
-    // No PRG RAM on these boards (mapper 153 is not here).
+    // No PRG RAM on these boards (mapper 153 with its battery RAM: Mapper153
+    // below; Datach 157: Mapper157 below).
     // ------------------------------------------------------------------------
     // Serial EEPROM state machines ported from Mesen2 (SourMesen/Mesen2,
     // Core/NES/Mappers/Bandai/Eeprom24C01.h, Eeprom24C02.h, BaseEeprom24C0X.h).
@@ -1542,6 +1593,9 @@
             this.prevScl = s.prevScl ? 1 : 0; this.prevSda = s.prevSda ? 1 : 0;
         }
         read() { return this.output; }
+        // one line alone (Datach 24C01: own SCL, shared SDA), as Mesen2's WriteScl / WriteSda
+        writeScl(scl) { this.write(scl, this.prevSda); }
+        writeSda(sda) { this.write(this.prevScl, sda); }
         // writes one bit into `cur`-like field (name) at the current counter position
         putBit(name, v) {
             if (this.counter >= 8) return;
@@ -1640,7 +1694,7 @@
         load(prgRom, chrRom, mirroring, fourScreen) {
             const sub = this.submapper | 0;
             this.lowRegs = this.id === 16 && sub !== 5;
-            this.highRegs = this.id === 159 || sub !== 4;
+            this.highRegs = this.id !== 16 || sub !== 4;
             super.load(prgRom, chrRom, mirroring, fourScreen);
             this.prgRamEnabled = false;
             // EEPROM: 159 and the deprecated 16.1 X24C01 (128 bytes), other LZ93D50 24C02 (256 bytes); fresh = $FF
@@ -1677,7 +1731,7 @@
             if (r < 8) { this.chr[r] = val; this.updateBanks(); return; }
             switch (r) {
                 case 8: this.prg = val & 0x0F; this.updateBanks(); break;
-                case 9: if (!this.fourScreen) this.mirroring = val & 3; break;
+                case 9: if (!this.fourScreen) this.mirroring = [1, 0, 2, 3][val & 3]; break;
                 case 10:
                     this.irqEnabled = (val & 1) !== 0;
                     if (lz) this.counter = this.latch;
@@ -1719,6 +1773,202 @@
     MapperBandai.KEYS = { chr: 0xFF, prg: 0x0F, irqEnabled: 0, counter: 0xFFFF, latch: 0xFFFF, eepromData: 0xFF };
     class Mapper16 extends MapperBandai { constructor(nes) { super(nes, 16); } }
     class Mapper159 extends MapperBandai { constructor(nes) { super(nes, 159); } }
+
+    // ------------------------------------------------------------------------
+    // Mapper 153 - Bandai LZ93D50 with 8 KB battery-backed WRAM (Famicom Jump
+    // II: Saikyou no 7-nin).  Registers at $8000-$FFFF (mask $800F) only:
+    // $x000-$x003 bit 0 = outer 256 KB PRG bank (A18) for all of $8000-$FFFF;
+    // $x008 inner 16 KB PRG bank at $8000 (4 bits), $C000 = inner bank 15 of
+    // the outer bank; $x009 mirroring, $x00A-$x00C IRQ as the LZ93D50 (latch
+    // copied into the counter by $x00A; see MapperBandai); $x00D bit 5 = WRAM
+    // chip enable (1 enables; power-on 0).  WRAM at $6000-$7FFF, disabled it
+    // reads open bus.  8 KB CHR RAM, unbanked ($x004-$x007 do nothing).
+    // NESdev wiki; the outer bit per Mesen2 BandaiFcg is recomputed on every
+    // CHR register write.
+    // Own assumption: the hardware picks the outer bit from the CHR register
+    // that the current PPU address selects (PA10/PA11; the wiki asks games to
+    // write the same value to all four); here the last write to $x000-$x003
+    // decides (Mesen2 ORs bit 0 of all eight registers).
+    // Left out: the WRAM is zero at power-on (the wiki notes the game freezes on
+    // zeroed WRAM until a soft reset - battery saves normally hold data).
+    // ------------------------------------------------------------------------
+    class Mapper153 extends MapperBandai {
+        constructor(nes) { super(nes, 153); this.outer = 0; }
+        load(prgRom, chrRom, mirroring, fourScreen) {
+            const battery = this.battery;
+            super.load(prgRom, chrRom, mirroring, fourScreen);
+            this.eeprom = null; this.eepromData = EMPTY_BATTERY;
+            this.battery = battery;
+            this.prgRamEnabled = false;
+        }
+        get batteryRam() { return this.prgRam; }
+        reset() { super.reset(); this.outer = 0; this.prgRamEnabled = false; }
+        updateBanks() {
+            const o = this.outer << 4;
+            this.setPrg16(0, o | this.prg);
+            this.setPrg16(1, o | 15);
+            this.setChr8(0);
+        }
+        cpuRead(addr) {
+            if (addr >= 0x8000) return this.prgRom[this.prgMap[(addr >> 13) & 3] + (addr & 0x1FFF)];
+            if (addr >= 0x6000 && this.prgRamEnabled) return this.prgRam[addr - 0x6000];
+            return openBus(this, addr);
+        }
+        cpuWrite(addr, val) {
+            if (addr >= 0x8000) this.reg(addr & 0x0F, val, true);
+            else if (addr >= 0x6000 && this.prgRamEnabled) this.prgRam[addr - 0x6000] = val;
+        }
+        reg(r, val, lz) {
+            if (r < 8) {
+                this.chr[r] = val;
+                if (r < 4) { this.outer = val & 1; this.updateBanks(); }
+                return;
+            }
+            if (r === 13) { this.prgRamEnabled = (val & 0x20) !== 0; return; }
+            super.reg(r, val, lz);
+        }
+        saveRegs() { const r = super.saveRegs(); r.outer = this.outer; r.prgRamEnabled = this.prgRamEnabled; return r; }
+        loadRegs(r) { super.loadRegs(r); this.outer = (r && r.outer) & 1; this.prgRamEnabled = !!(r && r.prgRamEnabled); }
+    }
+
+    // ------------------------------------------------------------------------
+    // Mapper 157 - Bandai Datach Joint ROM System (LZ93D50 in the main unit).
+    // Registers at $8000-$FFFF (mask $800F): $x008 16 KB PRG at $8000 ($C000
+    // last bank), $x009 mirroring, $x00A-$x00C IRQ as mapper 16 submapper 5
+    // (MapperBandai), $x000-$x007 no CHR banking (8 KB CHR RAM).
+    // EEPROMs (NESdev wiki): the main unit's 24C02 (256 bytes, all games): SCL =
+    // $x00D bit 5, SDA = $x00D bit 6 (bit 7 read enable, not gated).  The
+    // optional X24C01 on the game cartridge (128 bytes, Battle Rush): SCL = bit 3
+    // of writes to $x000-$x003, SDA = the same $x00D bit 6.  Reads at
+    // $6000-$7FFF: bit 4 = EEPROM data (both chips ANDed, open drain), bit 3 =
+    // barcode reader, other bits open bus.  The 24C01 is present for NES 2.0
+    // PRG-NVRAM = 128 bytes, and (as in Mesen2) for iNES headers - it only
+    // answers on its own clock line, so other games never see it.
+    // Battery: `batteryExtra` = 24C02 (256 bytes) followed by the 24C01 (128)
+    // when present - one .sav, not the two files the wiki suggests.
+    // Barcode reader (timing and bit stream per Mesen2 DatachBarcodeReader,
+    // which matches FCEUX; the wiki gives none): inputBarcode(digits) with 8
+    // (EAN-8) or 13 (EAN-13) digits and a valid check digit starts the scan at
+    // the current CPU cycle; every 1000 CPU cycles the next element appears on
+    // bit 3: 1 = light (space), 0 = dark (bar): 33 x light, guard 101, the
+    // digits (EAN-13: digit 1 picks the L/G parity of digits 2-7; EAN-8: four
+    // L digits), centre 01010, the right-hand R digits incl. the check digit,
+    // guard 101, 32 x light; afterwards (and before any scan) bit 3 reads 0.
+    // Left out: the X24C01 bit order follows the existing port (LSB first, see
+    // BandaiEeprom; the wiki says the chip is MSB first and the game sends LSB
+    // first - only the byte order inside the .sav differs); UPC-A/E input forms.
+    // ------------------------------------------------------------------------
+    const EAN_L = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
+    const EAN_PARITY = ['LLLLLL', 'LLGLGG', 'LLGGLG', 'LLGGGL', 'LGLLGG', 'LGGLLG', 'LGGGLL', 'LGLGLG', 'LGLGGL', 'LGGLGL'];
+    class Mapper157 extends MapperBandai {
+        constructor(nes) {
+            super(nes, 157);
+            this.eeprom2 = null;
+            this.barcodeBits = EMPTY_BATTERY;   // one element per 1000 CPU cycles: 8 = light, 0 = dark
+            this.barcodeStart = 0;              // CPU cycle of the first element
+        }
+        load(prgRom, chrRom, mirroring, fourScreen) {
+            super.load(prgRom, chrRom, mirroring, fourScreen);
+            const ext = this.prgNvramSize === 128 || this.prgNvramSize < 0;
+            this.eepromData = new Uint8Array(ext ? 384 : 256).fill(0xFF);
+            this.eeprom = new BandaiEeprom(2, this.eepromData.subarray(0, 256));
+            this.eeprom2 = ext ? new BandaiEeprom(1, this.eepromData.subarray(256)) : null;
+            this.battery = true;
+        }
+        reset() {
+            super.reset();
+            if (this.eeprom2) this.eeprom2.reset();
+            this.barcodeBits = EMPTY_BATTERY; this.barcodeStart = 0;
+        }
+        updateBanks() {
+            this.setPrg16(0, this.prg);
+            this.setPrg16(1, this.prgBanks16 - 1);
+            this.setChr8(0);
+        }
+        // Check digit of 7 or 12 digits (weights 3,1,3,... / 1,3,1,... from the left)
+        static eanCheckDigit(d) {
+            let sum = 0;
+            for (let i = 0; i < d.length; i++) sum += d[i] * ((d.length - i) & 1 ? 3 : 1);
+            return (10 - sum % 10) % 10;
+        }
+        // The element stream for an 8- or 13-digit code (string), or null if invalid
+        static barcodeStream(text) {
+            const s = String(text);
+            if (!/^(\d{8}|\d{13})$/.test(s)) return null;
+            const d = Array.from(s, c => c.charCodeAt(0) - 48);
+            if (Mapper157.eanCheckDigit(d.slice(0, -1)) !== d[d.length - 1]) return null;
+            let m = '';                                         // modules: 1 = bar, 0 = space
+            const R = k => EAN_L[k].replace(/./g, b => b === '1' ? '0' : '1');
+            const G = k => R(k).split('').reverse().join('');
+            m += '101';
+            if (d.length === 13) {
+                for (let i = 1; i <= 6; i++) m += EAN_PARITY[d[0]][i - 1] === 'L' ? EAN_L[d[i]] : G(d[i]);
+                m += '01010';
+                for (let i = 7; i <= 12; i++) m += R(d[i]);
+            } else {
+                for (let i = 0; i < 4; i++) m += EAN_L[d[i]];
+                m += '01010';
+                for (let i = 4; i < 8; i++) m += R(d[i]);
+            }
+            m += '101';
+            const out = new Uint8Array(33 + m.length + 32).fill(8);
+            for (let i = 0; i < m.length; i++) out[33 + i] = m[i] === '1' ? 0 : 8;
+            return out;
+        }
+        // Barcode reader: starts reading `digits` (8 or 13 characters) now; false if invalid
+        inputBarcode(digits) {
+            const bits = Mapper157.barcodeStream(digits);
+            if (!bits) return false;
+            this.barcodeBits = bits;
+            this.barcodeStart = this.nes && this.nes.cpu ? this.nes.cpu.cycles : 0;
+            return true;
+        }
+        barcodeBit() {
+            const bits = this.barcodeBits;
+            if (bits.length === 0) return 0;
+            const c = this.nes && this.nes.cpu ? this.nes.cpu.cycles : 0;
+            const i = Math.floor((c - this.barcodeStart) / 1000);
+            return i >= 0 && i < bits.length ? bits[i] : 0;
+        }
+        cpuRead(addr) {
+            if (addr >= 0x8000) return this.prgRom[this.prgMap[(addr >> 13) & 3] + (addr & 0x1FFF)];
+            if (addr < 0x6000) return openBus(this, addr);
+            const e = this.eeprom.read() & (this.eeprom2 ? this.eeprom2.read() : 1);
+            return (openBus(this, addr) & 0xE7) | (e << 4) | this.barcodeBit();
+        }
+        cpuWrite(addr, val) {
+            if (addr >= 0x8000) this.reg(addr & 0x0F, val, true);
+        }
+        reg(r, val, lz) {
+            if (r < 8) {
+                this.chr[r] = val;
+                if (r < 4 && this.eeprom2) this.eeprom2.writeScl((val >> 3) & 1);
+                return;
+            }
+            if (r === 13) {
+                const sda = (val >> 6) & 1;
+                this.eeprom.write((val >> 5) & 1, sda);
+                if (this.eeprom2) this.eeprom2.writeSda(sda);
+                return;
+            }
+            super.reg(r, val, lz);
+        }
+        saveRegs() {
+            const r = super.saveRegs();
+            r.ee2 = this.eeprom2 ? this.eeprom2.saveState() : null;
+            r.barcodeBits = stateArray(this.barcodeBits);
+            r.barcodeStart = this.barcodeStart;
+            return r;
+        }
+        loadRegs(r) {
+            super.loadRegs(r);
+            r = r || {};
+            if (this.eeprom2) this.eeprom2.loadState(r.ee2);
+            const b = r.barcodeBits;
+            this.barcodeBits = isStateArray(b) && b.length <= 1024 ? Uint8Array.from(b, v => v ? 8 : 0) : EMPTY_BATTERY;
+            this.barcodeStart = typeof r.barcodeStart === 'number' && Number.isFinite(r.barcodeStart) ? r.barcodeStart : 0;
+        }
+    }
 
     // ------------------------------------------------------------------------
     // Mapper 210 - Namco 175 (submapper 1) / Namco 340 (submapper 2).  Mask
@@ -1827,6 +2077,34 @@
     Mapper80.KEYS = { chr: 0xFF, prg: 0x3F, ramEnabled: 0 };
 
     // ------------------------------------------------------------------------
+    // Mapper 207 - Taito X1-005 with the chip's CHR A17 on CIRAM A10 (Fudou
+    // Myouou Den), as TLSROM (118) to MMC3: bit 7 of $7EF0 selects the CIRAM
+    // page of $2000/$2400, bit 7 of $7EF1 that of $2800/$2C00 (0 = page 0);
+    // $7EF0/$7EF1 CHR banks use bits 6-0; $7EF6 (mirroring) is ignored.
+    // Everything else (PRG, CHR $1000-$1FFF, the 128-byte RAM) as mapper 80.
+    // NESdev wiki; which register drives which pair as in Mesen2 TaitoX1005.
+    // ------------------------------------------------------------------------
+    class Mapper207 extends Mapper80 {
+        constructor(nes) {
+            super(nes);
+            this.id = 207;
+            this.ntMap = new Int32Array(4);
+            this.ntReadOnly = 0;
+        }
+        updateBanks() {
+            super.updateBanks();
+            const c = this.chr;
+            this.setChr1(0, c[0] & 0x7E); this.setChr1(1, (c[0] & 0x7F) | 1);
+            this.setChr1(2, c[1] & 0x7E); this.setChr1(3, (c[1] & 0x7F) | 1);
+            const a = (c[0] >> 7) << 10, b = (c[1] >> 7) << 10;
+            this.ntMap[0] = a; this.ntMap[1] = a; this.ntMap[2] = b; this.ntMap[3] = b;
+            this.mirroring = 5;
+            if (this.nes && this.nes.ppu) this.nes.ppu.nametablesChanged();
+        }
+        writeReg(r, val) { if (r !== 6) super.writeReg(r, val); }
+    }
+
+    // ------------------------------------------------------------------------
     // Mapper 82 - Taito X1-017 (SD Keiji Blader, Kyuukyoku Harikiri Stadium).
     // $7EF0/$7EF1 2 KB CHR (bit 0 ignored), $7EF2-$7EF5 1 KB CHR; $7EF6 bit 0
     // mirroring (0 V, 1 H), bit 1 CHR A12 inversion (0: 2 KB banks at $0000,
@@ -1900,11 +2178,11 @@
 
     Object.assign(MAPPER_CLASSES, {
         13: Mapper13, 16: Mapper16, 18: Mapper18, 32: Mapper32, 33: Mapper33, 48: Mapper48,
-        64: Mapper64, 65: Mapper65, 67: Mapper67, 68: Mapper68, 70: Mapper70, 73: Mapper73,
+        64: Mapper64, 65: Mapper65, 67: Mapper67, 68: Mapper68, 70: Mapper70, 72: Mapper72, 73: Mapper73,
         75: Mapper75, 76: Mapper76, 78: Mapper78, 79: Mapper79, 80: Mapper80, 82: Mapper82,
-        86: Mapper86, 88: Mapper88, 89: Mapper89, 93: Mapper93, 94: Mapper94, 95: Mapper95,
-        97: Mapper97, 118: Mapper118, 119: Mapper119, 140: Mapper140, 152: Mapper152,
-        154: Mapper154, 159: Mapper159, 180: Mapper180, 184: Mapper184, 185: Mapper185,
-        210: Mapper210, 232: Mapper232
+        86: Mapper86, 88: Mapper88, 89: Mapper89, 92: Mapper92, 93: Mapper93, 94: Mapper94, 95: Mapper95,
+        97: Mapper97, 118: Mapper118, 119: Mapper119, 140: Mapper140, 152: Mapper152, 153: Mapper153,
+        154: Mapper154, 157: Mapper157, 159: Mapper159, 180: Mapper180, 184: Mapper184, 185: Mapper185,
+        207: Mapper207, 210: Mapper210, 232: Mapper232
     });
 })();

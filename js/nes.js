@@ -157,6 +157,8 @@ class NES {
     reset() {
         this.syncPPUTo(this.cpu.cycles);
         this.syncAPU(this.cpu.cycles + 1);
+        // cartridge logic wired to the console's reset line (the CIC), e.g. multicart latches (37 / 47)
+        if (this.mapper && typeof this.mapper.warmReset === 'function') this.mapper.warmReset();
         this.ppu.reset();
         this.apu.reset(true);
         this.cpu.reset();
@@ -214,8 +216,9 @@ class NES {
         const nes20 = (flags7 & 0x0C) === 0x08;
         this.mapper.prgRamSize = nes20 ? ((header[10] & 15) ? 64 << (header[10] & 15) : 0) : -1;
         this.mapper.prgNvramSize = nes20 ? ((header[10] >> 4) ? 64 << (header[10] >> 4) : 0) : -1;
+        this.mapper.headerFlags6 = flags6;      // boards that read header bits 0 and 3 separately (30, 218)
         this.mapper.load(prgRom, chrRom, mirroring, fourScreen);
-        // Speech chip of the Jaleco boards (18, 86): its sample ROM is not in the .nes file (opts.speechRom,
+        // Speech chip of the Jaleco boards (18, 72, 86, 92): its sample ROM is not in the .nes file (opts.speechRom,
         // see setSpeechRom); attached before the hooks below, which it adds
         if (typeof this.mapper.setSpeechRom === 'function') this.mapper.setSpeechRom((opts && opts.speechRom) || null);
         // Optional per-instruction hook for mappers with CPU-cycle IRQ counters
@@ -229,6 +232,8 @@ class NES {
         this.ppu.setA12Hook(typeof this.mapper.a12Rise === 'function' ? this.mapper : null);
         // Optional PPU fetch hooks (MMC5: nametables, ExRAM, CHR sets, scanline IRQ)
         this.ppu.setExtHook(typeof this.mapper.ntFetch === 'function' ? this.mapper : null);
+        // Optional PPU address bus hook outside rendering (mapper 96: CHR latch on nametable addresses)
+        this.ppu.setAddrHook(typeof this.mapper.ppuAddr === 'function' ? this.mapper : null);
         // Optional readable registers in $4020-$5FFF (MMC5): readLow(addr) returns the value or -1 (open bus)
         this.mapperReadLow = typeof this.mapper.readLow === 'function';
         this.mapperRegs6000 = !!this.mapper.regs6000;
@@ -272,6 +277,7 @@ class NES {
         this.ppu.setA12Hook(null);
         // Clear the hooks a previously loaded cartridge (MMC5, N163) may have set
         this.ppu.setExtHook(null);
+        this.ppu.setAddrHook(null);
         this.mapperReadLow = false;
         this.mapperRegs6000 = false;
         this.ppu.setNametableMemory(null);
@@ -282,7 +288,7 @@ class NES {
     }
 
     // ---------------------------------------------------------------- uPD7755C/7756C speech ROM
-    // Mappers 18 and 86 may carry the NEC ADPCM speech chip (Upd7756 in mappers2.js), whose samples are in
+    // Mappers 18, 72, 86 and 92 may carry the NEC ADPCM speech chip (Upd7756 in mappers2.js), whose samples are in
     // its internal mask ROM - not part of the .nes file. loadROM(data, { speechRom }) attaches it at load;
     // setSpeechRom(bytes | null) attaches / removes it while the game runs (the chip restarts idle).
     // Without it the chip stays idle and silent. Returns false if the loaded board has no such chip.
@@ -301,6 +307,12 @@ class NES {
         this.updateApuEventCycle();
         return true;
     }
+
+    // ---------------------------------------------------------------- Datach barcode reader (mapper 157)
+    // inputBarcode(digits): an EAN-13 / EAN-8 code (string of 13 or 8 digits with a valid check digit) is
+    // swiped through the reader now; false if the board has no reader or the code is invalid.
+    hasBarcodeReader() { return !!(this.mapper && typeof this.mapper.inputBarcode === 'function'); }
+    inputBarcode(digits) { return this.hasBarcodeReader() ? this.mapper.inputBarcode(String(digits)) : false; }
 
     isFDS() { return this.mapper instanceof MapperFDS; }
     fdsSideCount() { return this.isFDS() ? this.mapper.sideCount() : 0; }

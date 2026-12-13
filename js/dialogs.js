@@ -4,13 +4,13 @@
 //    volume, fast-forward speed, rewind length
 //  * SPIELSTÄNDE: slots of the current game, state files, .sav, FDS disk
 //  * display: aspect ratio, integer scaling, smoothing, scanlines, overscan
-//  (the cheats, debugger and netplay dialogs are opened here too; their code is in js/cheats.js /
-//  js/debugger.js / js/netplay.js)
+//  (the cheats, debugger, netplay and barcode dialogs are opened here too; their code is in
+//  js/cheats.js / js/debugger.js / js/netplay.js / js/main.js)
 // ============================================================================
 
 const DISPLAY_KEY = 'nes_display';
 const DISPLAY_DEFAULTS = { aspect: 'square', integer: false, smooth: false, scanlines: false, overscan: false };
-const DIALOG_IDS = ['dlg-settings', 'dlg-saves', 'dlg-cheats', 'dlg-debug', 'dlg-netplay'];
+const DIALOG_IDS = ['dlg-settings', 'dlg-saves', 'dlg-cheats', 'dlg-debug', 'dlg-netplay', 'dlg-barcode'];
 const MODIFIER_CODES = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight'];
 
 let display = Object.assign({}, DISPLAY_DEFAULTS);
@@ -144,6 +144,8 @@ function openDialog(id) {
         renderDebugger();
     } else if (id === 'dlg-netplay') {
         renderNetplayDialog();
+    } else if (id === 'dlg-barcode') {
+        renderBarcodeDialog();            // js/main.js
     } else {
         renderSavesDialog();
         $('saves-msg').textContent = '';

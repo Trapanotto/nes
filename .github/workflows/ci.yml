@@ -51,5 +51,11 @@ jobs:
       - name: Further mappers self-test
         run: node tools/mappers2-selftest.js
 
+      - name: Licensed boards self-test
+        run: node tools/mappers3-selftest.js
+
+      - name: Homebrew boards self-test
+        run: node tools/mappers4-selftest.js
+
       - name: Netplay self-test
         run: node tools/netplay-selftest.js

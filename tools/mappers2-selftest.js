@@ -783,7 +783,7 @@ function bandai() {
         for (let i = 0; i < 8; i++) w(base + 0x10 * i + i, cv[i]);    // mask $000F
         checkChr(nes, cv, `${tag} CHR`);
         w(base + 8, 0x1B); checkPrg(nes, prg16(11, 15), `${tag} PRG`);
-        for (const [v, k] of [[0, 'H'], [1, 'V'], [2, 'A'], [3, 'B']]) { w(base + 9, v); checkNt(nes, k, `${tag} mirroring ${v}`); }
+        for (const [v, k] of [[0, 'V'], [1, 'H'], [2, 'A'], [3, 'B']]) { w(base + 9, v); checkNt(nes, k, `${tag} mirroring ${v}`); }
         // the other range does nothing (except for iNES mapper 16, which has both)
         const other = base === 0x6000 ? 0x8000 : 0x6000;
         w(other + 8, 0x02);

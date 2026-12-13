@@ -668,7 +668,7 @@ body.drop-target .main-layout {
     color: #8c8;
 }
 
-/* speech chip (mappers 18 / 86): narrow button that removes the game's sample ROM */
+/* speech chip (mappers 18 / 72 / 86 / 92): narrow button that removes the game's sample ROM */
 .sys-btn.speech-remove {
     flex: 0 0 auto;
 }

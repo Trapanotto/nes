@@ -53,6 +53,9 @@ Known gaps:
 - FDS: no DRAM refresh watchdog IRQ ($4030 bit 1); simplified drive motor model; no 4x envelope speed ($4083 bit 7).
 
 ## Optional mapper hooks
+- `headerFlags6`: set by the core before `load()` to the iNES flags 6 byte, for boards that read header bits 0 and 3 separately (30, 218).
+- `mappers4-selftest.js`: mappers 28, 30, 31, 111, 218 (js/mappers4.js), including the flash chip.
+- Known open point: `test-roms/suite/other/test28.nes` (mapper 28, not in the manifest) stops at "Fail! 2"; its check expects bank 0 at $8000 after $FF is written to the outer bank register over a ROM byte of $00, which only a bus conflict would give, while the wiki documents the board without bus conflicts. Unresolved.
 - `regs6000 = true`: the mapper has registers (not RAM) at $6000-$7FFF; the core then catches up the PPU and the mapper clock before such a write, as it does for $4020-$5FFF and $8000-$FFFF.
 
 The core probes the mapper object for these members (`nes.js` `loadROM`, `ppu.js`). A mapper implements only what it needs.
@@ -67,10 +70,13 @@ The core probes the mapper object for these members (`nes.js` `loadROM`, `ppu.js
 - `ntMem` / `ntMap` / `ntReadOnly` with mirroring 5 (`PPU.setNametableMemory`): mapper-defined nametables. `ntMap[0..3]` (multiples of $400) selects the memory per nametable; bit n of `ntReadOnly` makes nametable n ignore writes (N163 CHR-ROM nametables).
 - `batteryRam` (getter, default `prgRam`): the battery-backed RAM the front end saves (MMC5: NES 2.0 NVRAM size, else all 64 KB). `prgRamSize` / `prgNvramSize`: NES 2.0 header sizes in bytes, -1 when unknown (set before `load`, like `battery` and `submapper`).
 - `batteryExtra`: extra battery RAM, saved after the battery RAM (N163 internal 128-byte RAM).
+- `ppuAddr(addr)` (`PPU.setAddrHook`): the PPU address bus outside rendering - the second $2006 write, $2007 accesses before and after the increment, rendering switched off ($2001) and the vblank start (line 241, dot 1); during rendering the ext hooks above carry the fetch addresses (Oeka Kids, mapper 96, latches its CHR bank from them).
+- `warmReset()`: called by `NES.reset()` (reset button) before the PPU reset, for boards whose registers react to /RESET (multicart outer banks of mappers 37 / 47).
 - `boards-selftest.js`: full-core checks for VRC6 nametables (CIRAM layouts, CHR-ROM nametables through $2007 and rendering), the VRC2 latch, MMC5 battery RAM size and PCM read mode, and the VRC7 core (table values and envelope timing per emu2413).
 
 ## Coverage of the new self-tests
 
+- `mappers3-selftest.js`: mappers 37, 47, 72, 77, 92, 96, 153, 155, 157, 207 (js/mappers3.js and their relatives in js/mappers2.js) on synthetic ROMs through the whole core: banking of every register against wiki tables, mirroring / board nametable RAM, bus conflicts, RAM enable / protect, the 37 / 47 outer banks and the reset button, LZ93D50 IRQs to the cycle, Datach 24C02 / 24C01 round trips and the barcode bit stream of known EAN-13 / EAN-8 codes, the Oeka Kids CHR latch through $2006 / $2007 and during a rendered frame (pixel by pixel), the speech chip on 72 / 92, battery saves and savestate / snapshot round trips.
 - `expaudio-selftest.js`: tiny iNES images whose code sets VRC6 / Sunsoft 5B to a known period; checks the fundamental frequency against the NESdev formula (1 %), the amplitude against an APU pulse, and that a savestate load with non-zero expansion level keeps `apu.expLast` in sync.
 - `mmc5-selftest.js`: mapper level (PRG/CHR modes, RAM protect, nametables, fill, ExRAM, multiplier); whole core with a fake ROM, frames compared pixel by pixel with an independent model (8x16 sets, extended attributes, fill, ExRAM nametable, sprites) plus scanline IRQ timing; audio (pulses, $5015, PCM write mode and IRQ); savestate round trips.
 - `n163-vrc7-selftest.js`: Namco 163 (19) and VRC7 (85) on fake ROMs with random bytes; expectations are written from the NESdev wiki rules, not taken from the implementation.

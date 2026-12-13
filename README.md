@@ -103,6 +103,13 @@ Unterstützte Mapper: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 5 (MMC
 Dazu kommen aus `js/mappers2.js`: 13, 16 und 159 (Bandai FCG), 18 (Jaleco SS88006), 32 (Irem G-101), 33 und 48
 (Taito), 64 (RAMBO-1), 65 (Irem H3001), 67 und 68 (Sunsoft-3/-4), 70, 73 (VRC3), 75 (VRC1), 76, 78, 79, 80, 82, 86,
 88, 89, 93, 94, 95, 97, 118 (TxSROM), 119 (TQROM), 140, 152, 154, 180, 184, 185, 210 (Namco 175/340), 232.
+Weitere lizenzierte Platinen: 37 und 47 (MMC3-Sammelmodule), 72 und 92 (Jaleco, mit Sprachchip), 77 (Irem), 96 (Oeka
+Kids), 153 (Bandai mit Batterie-RAM), 155 (MMC1A), 157 (Bandai Datach) und 207 (Taito X1-005). Bei Datach-Spielen
+öffnet **STRICHCODE** eine Eingabe für EAN-13- oder EAN-8-Codes, die dem Spiel wie vom Lesegerät zugespielt werden.
+
+Für Homebrew (`js/mappers4.js`): 28 (Action 53), 30 (UNROM 512), 31, 111 (GTROM) und 218 (Magic Floor). Bei 30 und
+111 wird selbst beschriebener Flash-Speicher wie ein Battery Save abgelegt (höchstens 16 geänderte 4-KB-Sektoren).
+
 Die Bandai-Platinen speichern in ihr serielles EEPROM (Mapper 16: 24C02 mit 256 Bytes, Mapper 159: X24C01 mit
 128 Bytes); der Inhalt wird wie ein Battery Save abgelegt. Der Sprachchip µPD7755C/µPD7756C der Mapper 18 und 86
 ist nachgebildet (Ablauf und ADPCM nach MAME). Seine Samples liegen im Chip und nicht in der `.nes`-Datei: über
@@ -173,7 +180,9 @@ js/cpu.js           6502-CPU
 js/ppu.js           Grafikeinheit (PPU), erzeugt den Bildpuffer
 js/apu.js           Audioeinheit (APU), Web-Audio-Ausgabe
 js/mappers.js       Speicher-Mapper (Cartridge-Bankschaltung, PRG-RAM)
-js/mappers2.js      Weitere Mapper (36 Platinen, siehe oben)
+js/mappers2.js      Weitere Mapper (siehe oben)
+js/mappers3.js      Weitere lizenzierte Platinen (37, 47, 77, 96, 155)
+js/mappers4.js      Homebrew-Platinen (28, 30, 31, 111, 218) mit Flash-Speicher
 js/controller.js    Controller-Register ($4016/$4017)
 js/nes.js           Emulator-Klasse: ROM laden, Speicherbus, Frame-Schritt, Spielstände
 js/input.js         Tasten- und Gamepad-Belegung
@@ -228,7 +237,8 @@ Voraussetzung: Node.js. Alle Befehle werden im Projektwurzelverzeichnis ausgefü
 - Snapshot-Selbsttest für das Zurückspulen (ohne ROM nötig):
   `node tools/snapshot-selftest.js`
 - Selbsttest der weiteren Mapper und des Netplay (ohne ROM nötig):
-  `node tools/mappers2-selftest.js` und `node tools/netplay-selftest.js`
+  `node tools/mappers2-selftest.js`, `node tools/mappers3-selftest.js`, `node tools/mappers4-selftest.js` und
+  `node tools/netplay-selftest.js`
 
 Die Selbsttests ohne ROM laufen bei jedem Push automatisch (`.github/workflows/ci.yml`).
 - Regressionstest gegen gespeicherte Hashes (ROMs liegen im Projektwurzelverzeichnis):

@@ -144,6 +144,13 @@ class FakeNES {
         this.speechRom = bytes ? new Uint8Array(bytes) : null;
         return true;
     }
+    // ---- Datach barcode reader of mapper 157 (same API as js/nes.js) ----
+    hasBarcodeReader() { return this.barcodeReader === true; }
+    inputBarcode(digits) {
+        if (!this.hasBarcodeReader()) return false;
+        this.barcodes.push(String(digits));
+        return true;
+    }
     isFDS() { return !!this.fds; }
     fdsSideCount() { return this.fds ? this.fds.sides : 0; }
     fdsCurrentSide() { return this.fds ? this.fds.side : -1; }
@@ -172,7 +179,7 @@ class FakeNES {
             }
             const image = new Uint8Array(buffer.slice(0));
             this.fds = { sides: h[4], side: 0, writes: 0, changes: null, restored: undefined, inserts: [], ejects: 0, image };
-            this.speechChip = false; this.speechRom = null;
+            this.speechChip = false; this.speechRom = null; this.barcodeReader = false;
             this.mapper = { battery: false, prgRam: new Uint8Array(32768), cpuRead: (addr) => (addr * 3) & 0xFF };
             this.applyRegion('ntsc');
             return { prgSize: 0, chrSize: 0, mapper: 20, mirroring: 'FDS', region: this.region, fds: true, sides: h[4] };
@@ -183,7 +190,9 @@ class FakeNES {
         }
         // speech chip boards (mappers 18 / 86): the sample ROM comes with the load options
         const id = (h[6] >> 4) | (h[7] & 0xF0);
-        this.speechChip = id === 18 || id === 86;
+        this.speechChip = id === 18 || id === 72 || id === 86 || id === 92;
+        this.barcodeReader = id === 157;
+        this.barcodes = [];
         this.speechRom = this.speechChip && opts && opts.speechRom ? new Uint8Array(opts.speechRom) : null;
         this.mapper = { battery: !!(h[6] & 0x02), prgRam: new Uint8Array(8192), cpuRead: (addr) => (addr * 3) & 0xFF };
         if ((h[6] >> 4) === 5) {                                  // MMC5: 64 KB battery RAM, prgRam = its first 8 KB
@@ -994,6 +1003,85 @@ test('speech ROM: the remove button detaches it and deletes it from the browser'
     assert.strictEqual(env.document.getElementById('btn-speech-remove').classList.contains('hidden'), true);
     env.load(game, 'moepro.nes');
     assert.strictEqual(env.get('nes').loadCalls.at(-1).speechRom, null, 'not attached at the next load');
+});
+
+test('speech ROM: SPRACH-ROM also for the JF-17 / JF-19 boards (mappers 72 / 92)', () => {
+    const env = createEnv();
+    env.tick(0);
+    const btn = env.document.getElementById('btn-speech');
+    for (const id of [72, 92]) {
+        env.load(makeMapperRom(id, id), `m${id}.nes`);
+        assert.strictEqual(btn.classList.contains('hidden'), false, `shown for mapper ${id}`);
+        env.load(makeRom(3, false), 'plain.nes');
+        assert.strictEqual(btn.classList.contains('hidden'), true);
+    }
+});
+
+// ---------------------------------------------------------------- Datach barcode reader (mapper 157)
+test('barcode: STRICHCODE only for mapper 157; the dialog validates length, digits and check digit', () => {
+    const env = createEnv();
+    env.tick(0);
+    const btn = env.document.getElementById('btn-barcode');
+    const dlg = env.el('dlg-barcode');
+    const input = env.el('barcode-digits');
+    const msg = env.el('barcode-msg');
+    assert.strictEqual(btn.classList.contains('hidden'), true, 'hidden before a game is loaded');
+    env.load(makeRom(1, false), 'plain.nes');
+    assert.strictEqual(btn.classList.contains('hidden'), true, 'hidden for other boards');
+    env.click('btn-barcode');
+    assert.strictEqual(dlg.open, false, 'no dialog without a reader');
+
+    env.load(makeMapperRom(157, 5), 'datach.nes');
+    assert.strictEqual(btn.classList.contains('hidden'), false, 'shown for mapper 157');
+    env.click('btn-barcode');
+    assert.strictEqual(dlg.open, true, 'dialog opened');
+    assert.strictEqual(env.get('anyDialogOpen()'), true, 'counts as an open dialog (game keys off, game paused)');
+    const nes = env.get('nes');
+    const tryCode = (text) => { input.value = text; env.click('btn-barcode-scan'); return msg.textContent; };
+    assert.match(tryCode(''), /^Bitte die Ziffern/);
+    assert.match(tryCode('49012A4567894'), /^Nur Ziffern/);
+    assert.match(tryCode('123456789'), /^13 oder 8 Ziffern nötig, eingegeben: 9/);
+    assert.match(tryCode('4006381333932'), /^Prüfziffer falsch: die letzte Ziffer müsste 1 sein/);
+    assert.match(tryCode('96385075'), /^Prüfziffer falsch: die letzte Ziffer müsste 4 sein/);
+    assert.strictEqual(msg.classList.contains('error'), true);
+    assert.deepStrictEqual(nes.barcodes, [], 'nothing reached the reader');
+    assert.strictEqual(dlg.open, true, 'still open after errors');
+
+    input.value = '4 006381 333931';                     // EAN-13 as printed, with spaces
+    env.click('btn-barcode-scan');
+    assert.deepStrictEqual(nes.barcodes, ['4006381333931'], 'digits passed to the core');
+    assert.strictEqual(dlg.open, false, 'closed after a valid code');
+    assert.strictEqual(input.value, '');
+    assert.match(env.status().textContent, /^Strichcode 4006381333931 eingelesen/);
+
+    env.click('btn-barcode');
+    assert.strictEqual(msg.textContent, '', 'old message cleared when reopened');
+    input.value = '9638-5074';                           // EAN-8 with Enter
+    const ev = { code: 'Enter', prevented: false, preventDefault() { this.prevented = true; } };
+    input.dispatch('keydown', ev);
+    assert.strictEqual(ev.prevented, true);
+    assert.deepStrictEqual(nes.barcodes, ['4006381333931', '96385074']);
+    assert.strictEqual(dlg.open, false);
+
+    env.load(makeRom(2, false), 'plain2.nes');
+    assert.strictEqual(btn.classList.contains('hidden'), true, 'hidden again for the next game');
+});
+
+test('barcode: typing digits in the dialog does not press game buttons; ESC-style close resumes', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.load(makeMapperRom(157, 6), 'datach.nes');
+    env.run(60, 200);
+    env.click('btn-barcode');
+    const framesOpen = env.get('nes').frames;
+    env.key('KeyX', { target: { tagName: 'INPUT' } });
+    assert.strictEqual(env.get('nes').controller1.buttons, 0, 'no game button from the text field');
+    env.run(60, 300);
+    assert.strictEqual(env.get('nes').frames, framesOpen, 'game paused while the dialog is open');
+    env.click('dlg-barcode-close');
+    assert.strictEqual(env.el('dlg-barcode').open, false);
+    env.run(60, 300);
+    assert.ok(env.get('nes').frames > framesOpen, 'game runs again after closing');
 });
 
 test('FDS: DISK button only for FDS games; cycles 1A -> 1B -> eject -> 1A', () => {
