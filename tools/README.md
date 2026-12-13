@@ -18,6 +18,8 @@ Each ROM runs 600 frames with scripted input (Start at frames 120-125, 240-245, 
 - FDS images: `--fds-bios <file>` (env `NES_FDS_BIOS`, 8 KB, not in the repo). Without it `.fds` files in the ROM
   directory are skipped. Dump example:
   `node tools/headless.js --rom-dir <dir> --fds-bios <bios> --dump-frame N --out <dir> --fb-format abgr`
+- Speech chip of mappers 18 / 86: `--speech-rom <file>` (env `NES_SPEECH_ROM`, the uPD7755C/7756C sample ROM, not in
+  the repo) is attached to every ROM of those mappers; without it the chip stays silent.
 - Extras: `--frames N` (default 600), `--rom <substring>` to filter ROMs.
 
 The ROM file name is passed to `loadROM` (region auto-detection as in the front end): `DuckTales (Europe).nes` runs as

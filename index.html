@@ -150,6 +150,10 @@
                     <button id="btn-disk" class="sys-btn hidden" title="Diskseite wechseln / Disk auswerfen">DISK: 1A</button>
                     <label for="bios-file" id="btn-bios" class="sys-btn bios-btn" title="FDS-BIOS (8 KB) laden, wird im Browser gespeichert">FDS-BIOS</label>
                     <input type="file" id="bios-file" accept=".bin,.rom">
+                    <!-- Speech chip of mappers 18 / 86 (only for those games): sample ROM per game -->
+                    <label for="speech-file" id="btn-speech" class="sys-btn bios-btn hidden" title="Sample-ROM des Sprachchips (µPD7755C/7756C) für dieses Spiel laden, wird im Browser gespeichert">SPRACH-ROM</label>
+                    <input type="file" id="speech-file" accept=".bin,.rom">
+                    <button id="btn-speech-remove" class="sys-btn speech-remove hidden" title="Sprach-ROM für dieses Spiel entfernen">✕</button>
                 </div>
             </div>
 

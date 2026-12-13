@@ -17,6 +17,8 @@ const SRAM_SIZE = 8192;
 const FDS_BIOS_SIZE = 8192;              // Famicom Disk System BIOS, supplied by the user
 const FDS_BIOS_KEY = 'nes_fds_bios';     // localStorage key of the BIOS (base64)
 const FDS_SIDE_BYTES = 65500;
+const SPEECH_ROM_PREFIX = 'nes_speech_';  // + ROM hash: sample ROM of the speech chip of a mapper 18 / 86 game (base64)
+const SPEECH_ROM_MAX = 131072;           // the largest uPD775x ROM (uPD7758: 1 Mbit)
 const OPTIONS_KEY = 'nes_options';       // {ffSpeed, rewindSeconds, volume, alignment, oamCorruption}
 const SLOT_KEY = 'nes_slot';             // current save-state slot
 
@@ -121,6 +123,9 @@ let diskTarget = 0;          // disk side chosen with the DISK button (0 = 1A, 1
 let lastDiskWrites = -1;     // nes.fdsWriteCount() at the last disk save
 let lastSavedDisk = '';      // JSON of the disk changes as last written to localStorage
 
+// Speech chip (uPD7755C/7756C on mappers 18 / 86)
+let speechRomLoaded = false; // the current game runs with a sample ROM
+
 // ----------------------------------------------------------------------------
 // Setup
 // ----------------------------------------------------------------------------
@@ -147,6 +152,8 @@ function init() {
     $('btn-fullscreen').addEventListener('click', toggleFullscreen);
     $('btn-region').addEventListener('click', cycleRegion);
     $('bios-file').addEventListener('change', onBiosInputChange);
+    $('speech-file').addEventListener('change', onSpeechInputChange);
+    $('btn-speech-remove').addEventListener('click', removeSpeechRom);
     $('btn-disk').addEventListener('click', cycleDisk);
     $('btn-disk-mobile').addEventListener('click', cycleDisk);
     $('btn-ff').addEventListener('click', toggleFastForward);
@@ -751,9 +758,11 @@ function loadRomData(name, buffer) {
     const hash = fnv1a32(new Uint8Array(buffer));
     const region = readRegionChoice(hash);
 
+    const speechRom = readSpeechRom(hash);   // speech chip samples of this game (mappers 18 / 86), if supplied
+
     let info;
     try {
-        info = nes.loadROM(buffer, { region, name });
+        info = nes.loadROM(buffer, { region, name, speechRom });
     } catch (err) {
         if (err && err.code === 'FDS_BIOS_MISSING') {
             // Started automatically once the BIOS is supplied
@@ -785,6 +794,8 @@ function loadRomData(name, buffer) {
     diskTarget = 0;              // the core starts FDS games with disk 1 side A inserted
     restoreDisk();
     updateDiskButtons();
+    speechRomLoaded = !!speechRom && hasSpeechChip();
+    updateSpeechButtons();
     applyMute();
     applyVolume();
     applyAudioHold();
@@ -878,6 +889,89 @@ function updateBiosButton() {
     const btn = $('btn-bios');
     btn.classList.toggle('loaded', !!fdsBios);
     btn.textContent = fdsBios ? 'FDS-BIOS OK' : 'FDS-BIOS';
+}
+
+// ----------------------------------------------------------------------------
+// Speech chip (NEC uPD7755C/7756C) of some mapper 18 / 86 games: its samples are in the chip's mask
+// ROM, not in the .nes file. The user picks a dump once per game; it is stored per ROM hash
+// (localStorage, like cheats) and attached at every load of that game (NES.loadROM opts.speechRom).
+// Without it the chip stays silent and the game runs as before.
+// ----------------------------------------------------------------------------
+function speechRomKey(hash) {
+    return SPEECH_ROM_PREFIX + hash;
+}
+
+// Plausibility only: the sample table header of these chips (byte 0 = last sample, then 5A A5 69 55)
+function isSpeechRom(bytes) {
+    return bytes.length >= 7 && bytes.length <= SPEECH_ROM_MAX &&
+        bytes[1] === 0x5A && bytes[2] === 0xA5 && bytes[3] === 0x69 && bytes[4] === 0x55;
+}
+
+function readSpeechRom(hash) {
+    try {
+        const stored = localStorage.getItem(speechRomKey(hash));
+        if (stored) {
+            const bytes = base64ToBytes(stored);
+            if (isSpeechRom(bytes)) return bytes;
+        }
+    } catch (err) {
+        console.warn('Ignoring unreadable speech ROM', err);
+    }
+    return null;
+}
+
+// The loaded game's board can carry the chip (mapper 18 or 86)
+function hasSpeechChip() {
+    return !!(nes && romHash && typeof nes.hasSpeechChip === 'function' && nes.hasSpeechChip());
+}
+
+function onSpeechInputChange(e) {
+    const input = e.target;
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file || !hasSpeechChip()) return;
+    const hash = romHash;
+    readFile(file, (buffer) => {
+        const bytes = new Uint8Array(buffer);
+        if (!isSpeechRom(bytes)) {
+            setStatus('Kein Sprach-ROM: ' + file.name + ' (erwartet: Sample-ROM des µPD7755C/7756C, ' +
+                'beginnt mit xx 5A A5 69 55, höchstens 128 KB)', true);
+            return;
+        }
+        if (hash !== romHash || !hasSpeechChip()) return;   // another game was loaded meanwhile
+        nes.setSpeechRom(bytes);
+        speechRomLoaded = true;
+        updateSpeechButtons();
+        try {
+            localStorage.setItem(speechRomKey(hash), bytesToBase64(bytes));
+            setStatus('Sprach-ROM geladen (' + file.name + ') und für dieses Spiel gespeichert');
+        } catch (err) {
+            setStatus('Sprach-ROM geladen, aber nicht gespeichert: ' + storageErrorText(err), true);
+        }
+    });
+}
+
+function removeSpeechRom() {
+    if (!hasSpeechChip()) return;
+    nes.setSpeechRom(null);
+    speechRomLoaded = false;
+    updateSpeechButtons();
+    try {
+        localStorage.removeItem(speechRomKey(romHash));
+    } catch (err) {
+        console.warn('Could not remove the stored speech ROM', err);
+    }
+    setStatus('Sprach-ROM für dieses Spiel entfernt');
+}
+
+// SPRACH-ROM only for games whose board can carry the chip; the remove button only while one is attached
+function updateSpeechButtons() {
+    const show = hasSpeechChip();
+    const btn = $('btn-speech');
+    btn.classList.toggle('hidden', !show);
+    btn.classList.toggle('loaded', show && speechRomLoaded);
+    btn.textContent = show && speechRomLoaded ? 'SPRACH-ROM OK' : 'SPRACH-ROM';
+    $('btn-speech-remove').classList.toggle('hidden', !(show && speechRomLoaded));
 }
 
 function isFdsGame() {
@@ -1095,7 +1189,7 @@ function sramKey() {
 
 function hasBatterySram() {
     const mapper = nes && nes.mapper;
-    return !!(mapper && mapper.battery && batteryRam(mapper).length >= SRAM_SIZE);
+    return !!(mapper && mapper.battery && (batteryRam(mapper).length >= SRAM_SIZE || mapper.batteryExtra));
 }
 
 // The cartridge's battery-backed RAM: 8 KB PRG RAM, more on boards that have it (MMC5: up to 64 KB)

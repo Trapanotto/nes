@@ -215,6 +215,9 @@ class NES {
         this.mapper.prgRamSize = nes20 ? ((header[10] & 15) ? 64 << (header[10] & 15) : 0) : -1;
         this.mapper.prgNvramSize = nes20 ? ((header[10] >> 4) ? 64 << (header[10] >> 4) : 0) : -1;
         this.mapper.load(prgRom, chrRom, mirroring, fourScreen);
+        // Speech chip of the Jaleco boards (18, 86): its sample ROM is not in the .nes file (opts.speechRom,
+        // see setSpeechRom); attached before the hooks below, which it adds
+        if (typeof this.mapper.setSpeechRom === 'function') this.mapper.setSpeechRom((opts && opts.speechRom) || null);
         // Optional per-instruction hook for mappers with CPU-cycle IRQ counters
         this.mapperClock = typeof this.mapper.cpuClock === 'function';
         this.cpu.romSideEffects = !!this.mapper.readSideEffects;
@@ -276,6 +279,27 @@ class NES {
         this.setRegion(opts && opts.region && opts.region !== 'auto' ? opts.region : 'ntsc');
         this.powerOn();
         return { prgSize: 0, chrSize: 0, mapper: 20, region: this.region, mirroring: 'FDS', fds: true, sides: sides.length };
+    }
+
+    // ---------------------------------------------------------------- uPD7755C/7756C speech ROM
+    // Mappers 18 and 86 may carry the NEC ADPCM speech chip (Upd7756 in mappers2.js), whose samples are in
+    // its internal mask ROM - not part of the .nes file. loadROM(data, { speechRom }) attaches it at load;
+    // setSpeechRom(bytes | null) attaches / removes it while the game runs (the chip restarts idle).
+    // Without it the chip stays idle and silent. Returns false if the loaded board has no such chip.
+    hasSpeechChip() { return !!(this.mapper && typeof this.mapper.setSpeechRom === 'function'); }
+    setSpeechRom(bytes) {
+        if (!this.hasSpeechChip()) return false;
+        const apu = this.apu;
+        this.mapper.setSpeechRom(bytes ? (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)) : null);
+        // the ROM decides whether the board has an audio output (and on 86 a clock hook)
+        this.mapperClock = typeof this.mapper.cpuClock === 'function';
+        const old = apu.expAudio ? apu.expLast : 0;
+        apu.expAudio = typeof this.mapper.audioOutput === 'function' ? this.mapper : null;
+        const now = apu.expAudio ? apu.expAudio.audioOutput() : 0;
+        if (now !== old) apu.addDelta(now - old);
+        apu.expLast = now;
+        this.updateApuEventCycle();
+        return true;
     }
 
     isFDS() { return this.mapper instanceof MapperFDS; }

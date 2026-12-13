@@ -63,6 +63,22 @@ function makeBios(resetVector = 0xE000) {
     return bytes;
 }
 
+// iNES image of another mapper (header nibbles), body as makeRom
+function makeMapperRom(mapper, seed) {
+    const bytes = makeRom(seed, false);
+    bytes[6] = (mapper & 0x0F) << 4;
+    bytes[7] = mapper & 0xF0;
+    return bytes;
+}
+
+// Stand-in for a uPD7756C sample ROM: the header the chip reads (last sample, 5A A5 69 55), then our own bytes
+function makeSpeechRom(size = 64) {
+    const bytes = new Uint8Array(size);
+    for (let i = 0; i < size; i++) bytes[i] = (i * 11 + 5) & 0xff;
+    bytes.set([2, 0x5A, 0xA5, 0x69, 0x55]);
+    return bytes;
+}
+
 const NTSC_FRAME_RATE = 60.0988;
 const PAL_FRAME_RATE = 50.007;
 
@@ -121,6 +137,13 @@ class FakeNES {
         if (bytes.length !== 8192) throw new Error('FDS BIOS must be 8192 bytes');
         this.bios = bytes;
     }
+    // ---- speech chip of mappers 18 / 86 (same API as js/nes.js) ----
+    hasSpeechChip() { return this.speechChip === true; }
+    setSpeechRom(bytes) {
+        if (!this.hasSpeechChip()) return false;
+        this.speechRom = bytes ? new Uint8Array(bytes) : null;
+        return true;
+    }
     isFDS() { return !!this.fds; }
     fdsSideCount() { return this.fds ? this.fds.sides : 0; }
     fdsCurrentSide() { return this.fds ? this.fds.side : -1; }
@@ -149,6 +172,7 @@ class FakeNES {
             }
             const image = new Uint8Array(buffer.slice(0));
             this.fds = { sides: h[4], side: 0, writes: 0, changes: null, restored: undefined, inserts: [], ejects: 0, image };
+            this.speechChip = false; this.speechRom = null;
             this.mapper = { battery: false, prgRam: new Uint8Array(32768), cpuRead: (addr) => (addr * 3) & 0xFF };
             this.applyRegion('ntsc');
             return { prgSize: 0, chrSize: 0, mapper: 20, mirroring: 'FDS', region: this.region, fds: true, sides: h[4] };
@@ -157,6 +181,10 @@ class FakeNES {
         if (h[0] !== 0x4e || h[1] !== 0x45 || h[2] !== 0x53 || h[3] !== 0x1a) {
             throw new Error('Invalid NES file');
         }
+        // speech chip boards (mappers 18 / 86): the sample ROM comes with the load options
+        const id = (h[6] >> 4) | (h[7] & 0xF0);
+        this.speechChip = id === 18 || id === 86;
+        this.speechRom = this.speechChip && opts && opts.speechRom ? new Uint8Array(opts.speechRom) : null;
         this.mapper = { battery: !!(h[6] & 0x02), prgRam: new Uint8Array(8192), cpuRead: (addr) => (addr * 3) & 0xFF };
         if ((h[6] >> 4) === 5) {                                  // MMC5: 64 KB battery RAM, prgRam = its first 8 KB
             const all = new Uint8Array(65536);
@@ -884,6 +912,88 @@ test('FDS: the BIOS picker rejects wrong files and accepts an 8 KB BIOS', () => 
     assert.ok(env.localStorage.getItem('nes_fds_bios'));
     assert.match(env.status().textContent, /^FDS-BIOS geladen \(bios\.bin\)/);
     assert.strictEqual(env.status().classList.contains('error'), false);
+});
+
+// ---------------------------------------------------------------- speech chip (mappers 18 / 86)
+test('speech ROM: SPRACH-ROM only for mapper 18 / 86 games; a picked sample ROM is attached and stored per game', () => {
+    const env = createEnv();
+    env.tick(0);
+    const btn = env.document.getElementById('btn-speech');
+    const remove = env.document.getElementById('btn-speech-remove');
+    env.load(makeRom(1, false), 'plain.nes');
+    assert.strictEqual(btn.classList.contains('hidden'), true, 'hidden for other boards');
+    assert.strictEqual(remove.classList.contains('hidden'), true);
+
+    const game = makeMapperRom(18, 4);
+    env.load(game, 'moepro.nes');
+    assert.strictEqual(btn.classList.contains('hidden'), false, 'shown for mapper 18');
+    assert.strictEqual(btn.textContent, 'SPRACH-ROM');
+    assert.strictEqual(remove.classList.contains('hidden'), true, 'nothing to remove yet');
+    assert.strictEqual(env.get('nes').speechRom, null);
+    assert.strictEqual(env.get('nes').loadCalls.at(-1).speechRom, null, 'loaded without sample ROM');
+
+    const voice = makeSpeechRom();
+    env.pick('speech-file', voice, 'voice.bin');
+    assert.deepStrictEqual(Array.from(env.get('nes').speechRom), Array.from(voice), 'attached to the running game');
+    assert.strictEqual(env.localStorage.getItem('nes_speech_' + fnv1a32(game)), Buffer.from(voice).toString('base64'));
+    assert.match(env.status().textContent, /^Sprach-ROM geladen \(voice\.bin\) und für dieses Spiel gespeichert/);
+    assert.strictEqual(env.status().classList.contains('error'), false);
+    assert.strictEqual(btn.textContent, 'SPRACH-ROM OK');
+    assert.strictEqual(btn.classList.contains('loaded'), true);
+    assert.strictEqual(remove.classList.contains('hidden'), false);
+
+    env.load(makeMapperRom(86, 9), 'jf13.nes');          // another game: its own (empty) entry
+    assert.strictEqual(btn.classList.contains('hidden'), false, 'shown for mapper 86');
+    assert.strictEqual(btn.textContent, 'SPRACH-ROM');
+    assert.strictEqual(env.get('nes').speechRom, null);
+    env.load(game, 'moepro.nes');                         // back: attached again at load
+    assert.deepStrictEqual(Array.from(env.get('nes').loadCalls.at(-1).speechRom), Array.from(voice));
+    assert.strictEqual(btn.textContent, 'SPRACH-ROM OK');
+    env.load(makeRom(2, false), 'plain2.nes');
+    assert.strictEqual(btn.classList.contains('hidden'), true);
+    assert.strictEqual(remove.classList.contains('hidden'), true);
+});
+
+test('speech ROM: wrong files are rejected; a stored ROM is used on the next visit', () => {
+    const env = createEnv();
+    env.tick(0);
+    const game = makeMapperRom(86, 6);
+    env.load(game, 'jf13.nes');
+    env.pick('speech-file', game, 'jf13.nes');            // the game itself is no sample ROM
+    assert.match(env.status().textContent, /^Kein Sprach-ROM: jf13\.nes/);
+    assert.strictEqual(env.status().classList.contains('error'), true);
+    env.pick('speech-file', makeSpeechRom(131073), 'big.bin');
+    assert.match(env.status().textContent, /^Kein Sprach-ROM: big\.bin/);
+    assert.strictEqual(env.localStorage.getItem('nes_speech_' + fnv1a32(game)), null);
+    assert.strictEqual(env.get('nes').speechRom, null);
+    assert.strictEqual(env.document.getElementById('btn-speech').textContent, 'SPRACH-ROM');
+
+    const voice = makeSpeechRom(32768);
+    const env2 = createEnv({ ['nes_speech_' + fnv1a32(game)]: Buffer.from(voice).toString('base64') });
+    env2.tick(0);
+    env2.load(game, 'jf13.nes');
+    assert.deepStrictEqual(Array.from(env2.get('nes').loadCalls.at(-1).speechRom), Array.from(voice), 'stored ROM passed to loadROM');
+    assert.strictEqual(env2.get('nes').speechRom.length, 32768);
+    assert.strictEqual(env2.document.getElementById('btn-speech').textContent, 'SPRACH-ROM OK');
+    assert.strictEqual(env2.document.getElementById('btn-speech-remove').classList.contains('hidden'), false);
+});
+
+test('speech ROM: the remove button detaches it and deletes it from the browser', () => {
+    const game = makeMapperRom(18, 7);
+    const key = 'nes_speech_' + fnv1a32(game);
+    const env = createEnv({ [key]: Buffer.from(makeSpeechRom()).toString('base64') });
+    env.tick(0);
+    env.load(game, 'moepro.nes');
+    assert.ok(env.get('nes').speechRom);
+    env.click('btn-speech-remove');
+    assert.strictEqual(env.get('nes').speechRom, null, 'detached from the running game');
+    assert.strictEqual(env.localStorage.getItem(key), null);
+    assert.ok(env.localStorage.removed.includes(key));
+    assert.match(env.status().textContent, /^Sprach-ROM für dieses Spiel entfernt/);
+    assert.strictEqual(env.document.getElementById('btn-speech').textContent, 'SPRACH-ROM');
+    assert.strictEqual(env.document.getElementById('btn-speech-remove').classList.contains('hidden'), true);
+    env.load(game, 'moepro.nes');
+    assert.strictEqual(env.get('nes').loadCalls.at(-1).speechRom, null, 'not attached at the next load');
 });
 
 test('FDS: DISK button only for FDS games; cycles 1A -> 1B -> eject -> 1A', () => {

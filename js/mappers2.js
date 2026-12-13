@@ -212,19 +212,33 @@
     // ------------------------------------------------------------------------
     // Mapper 86 - Jaleco JF-13 (Moero!! Pro Yakyuu).  $6000-$6FFF [.CPP ..CC]:
     // PP = 32 KB PRG, CHR 8 KB = C (bit 6) as bit 2, CC bits 1-0.  $7000-$7FFF
-    // controls the uPD7756C speech chip: NOT emulated (writes ignored, no
-    // samples).  No PRG RAM, no bus conflicts, header mirroring.
+    // [..RS TTTT] uPD7756C speech chip (Upd7756 below), the lines as wired:
+    // T = sample number (data port), S = /START (0 asserted), R = /RESET (0
+    // asserted) - wiki "..RP TTTT"; MAME's NES driver plays T on (v & $30) =
+    // $20.  No PRG RAM, no bus conflicts, header mirroring.
     // ------------------------------------------------------------------------
     class Mapper86 extends LatchBoard {
-        constructor(nes) { super(nes, 86, false); }
+        constructor(nes) { super(nes, 86, false); this.speech = new Upd7756(); }
+        reset() { super.reset(); this.speech.powerOn(); }
+        // Sample ROM of the speech chip (Uint8Array or null), see NES.setSpeechRom;
+        // with a ROM the board gets a cpuClock hook (chip clock) and audio output
+        setSpeechRom(bytes) { attachSpeechRom(this, bytes, true); }
         updateBanks() {
             this.setPrg32((this.reg >> 4) & 3);
             this.setChr8(((this.reg >> 4) & 4) | (this.reg & 3));
         }
         writeRegister() {}
         writeLow(addr, val) {
-            if (addr < 0x7000) { lowSync(this); this.reg = val; this.updateBanks(); lowSyncDone(this); }
+            if (addr < 0x7000) { lowSync(this); this.reg = val; this.updateBanks(); lowSyncDone(this); return; }
+            const sp = this.speech, clocked = sp.rom !== null;
+            if (clocked) lowSync(this);         // the chip is ticked up to this write's cycle
+            sp.writePort(val & 0x0F);
+            sp.setReset(val & 0x20);
+            sp.setStart(val & 0x10);
+            if (clocked) lowSyncDone(this);
         }
+        saveRegs() { return { reg: this.reg, speech: this.speech.save() }; }
+        loadRegs(r) { this.reg = r.reg & 0xFF; this.speech.load(r.speech); }
     }
 
     // ------------------------------------------------------------------------
@@ -679,6 +693,276 @@
     }
     Mapper75.KEYS = { prg: 0x0F, chr: 0x1F };
 
+    // ========================================================================
+    // NEC uPD7755C / uPD7756C ADPCM speech chip of the Jaleco boards (mapper
+    // 18 $F003, mapper 86 $7000).  Port of the standalone ("master") mode of
+    // MAME's src/devices/sound/upd7759.cpp (upd775x_device / upd7756_device,
+    // BSD-3-Clause, by J. Buchmueller, M. Balfour, H. Cohen, O. Galibert and
+    // A. Giles): the step and state tables, update_adpcm, the advance_state
+    // machine with its clock counts (incl. the DRQ drop states the 7756 keeps
+    // for timing), the RESET / START line edges and busy_r.  As in MAME's
+    // 7756 the sample offsets are not shifted and there is no start delay.
+    //   Sample ROM = the chip's internal mask ROM (not in the .nes file, the
+    //   user supplies it, see NES.setSpeechRom): byte 0 = number of the last
+    //   sample, bytes 1-4 = $5A $A5 $69 $55, then a big-endian word per sample
+    //   at 5 + 2n = its offset; the byte at the offset is skipped (MAME's
+    //   DUMMY2), the block headers follow:  $00 after a non-zero header = end;
+    //   00dddddd = silence of (d + 1) * 1024 clocks (resets the decoder);
+    //   01ffffff = 256 nibbles;  10ffffff nn = nn + 1 nibbles (an odd last
+    //   nibble is dropped);  11---rrr = the next block is played r + 1 times.
+    //   One nibble every 4 * (f + 1) clocks.
+    //   Clock: 640 kHz (MAME's STANDARD_CLOCK), i.e. 160 kHz / (f + 1) per
+    //   nibble.  The chip runs from its own resonator, so a phase accumulator
+    //   turns CPU cycles (cpuClock hook, cpuHz = the APU's CPU clock of the
+    //   region) into chip clocks.  As in MAME it only counts while busy.
+    //   Without a sample ROM START is ignored: the chip stays idle (not busy)
+    //   and silent.  BUSY is not readable by the CPU on these boards.
+    //   Output: 0 while idle, else the ADPCM accumulator (int16, unclamped
+    //   as in MAME; the real DAC has 9 bits) times UPD7756_UNIT.
+    // ========================================================================
+    const UPD7756_STEP = new Int16Array([
+        0, 0, 1, 2, 3, 5, 7, 10, 0, 0, -1, -2, -3, -5, -7, -10,
+        0, 1, 2, 3, 4, 6, 8, 13, 0, -1, -2, -3, -4, -6, -8, -13,
+        0, 1, 2, 4, 5, 7, 10, 15, 0, -1, -2, -4, -5, -7, -10, -15,
+        0, 1, 3, 4, 6, 9, 13, 19, 0, -1, -3, -4, -6, -9, -13, -19,
+        0, 2, 3, 5, 8, 11, 15, 23, 0, -2, -3, -5, -8, -11, -15, -23,
+        0, 2, 4, 7, 10, 14, 19, 29, 0, -2, -4, -7, -10, -14, -19, -29,
+        0, 3, 5, 8, 12, 16, 22, 33, 0, -3, -5, -8, -12, -16, -22, -33,
+        1, 4, 7, 10, 15, 20, 29, 43, -1, -4, -7, -10, -15, -20, -29, -43,
+        1, 4, 8, 13, 18, 25, 35, 53, -1, -4, -8, -13, -18, -25, -35, -53,
+        1, 6, 10, 16, 22, 31, 43, 64, -1, -6, -10, -16, -22, -31, -43, -64,
+        2, 7, 12, 19, 27, 37, 51, 76, -2, -7, -12, -19, -27, -37, -51, -76,
+        2, 9, 16, 24, 34, 46, 64, 96, -2, -9, -16, -24, -34, -46, -64, -96,
+        3, 11, 19, 29, 41, 57, 79, 117, -3, -11, -19, -29, -41, -57, -79, -117,
+        4, 13, 24, 36, 50, 69, 96, 143, -4, -13, -24, -36, -50, -69, -96, -143,
+        4, 16, 29, 44, 62, 85, 118, 175, -4, -16, -29, -44, -62, -85, -118, -175,
+        6, 20, 36, 54, 76, 104, 144, 214, -6, -20, -36, -54, -76, -104, -144, -214]);
+    const UPD7756_STATE = new Int8Array([-1, -1, 0, 0, 1, 2, 2, 3, -1, -1, 0, 0, 1, 2, 2, 3]);
+    const UPD7756_CLOCK = 640000;
+    // Mixer level per accumulator step.  Not measured: full scale of the
+    // 9-bit DAC (+-256) = +-0.25, about 1.7 APU pulses at volume 15.
+    const UPD7756_UNIT = 1 / 1024;
+    // chip states (MAME's enum order)
+    const UPD_IDLE = 0, UPD_DROP_DRQ = 1, UPD_START = 2, UPD_FIRST_REQ = 3, UPD_LAST_SAMPLE = 4,
+        UPD_DUMMY1 = 5, UPD_ADDR_MSB = 6, UPD_ADDR_LSB = 7, UPD_DUMMY2 = 8, UPD_BLOCK_HEADER = 9,
+        UPD_NIBBLE_COUNT = 10, UPD_NIBBLE_MSN = 11, UPD_NIBBLE_LSN = 12;
+
+    class Upd7756 {
+        constructor() {
+            this.rom = null;
+            this.powerOn();
+        }
+        // Lines high (RESET / START not asserted), as MAME's constructor
+        powerOn() {
+            this.fifoIn = 0; this.resetLine = 1; this.startLine = 1;
+            this.deviceReset();
+        }
+        // MAME device_reset (upd775x + upd7756: DRQ low)
+        deviceReset() {
+            this.state = UPD_IDLE; this.clocksLeft = 0; this.nibblesLeft = 0; this.repeatCount = 0;
+            this.postDrqState = UPD_IDLE; this.postDrqClocks = 0; this.reqSample = 0; this.lastSample = 0;
+            this.blockHeader = 0; this.sampleRate = 0; this.firstValidHeader = 0; this.offset = 0;
+            this.repeatOffset = 0; this.adpcmState = 0; this.adpcmData = 0; this.sample = 0; this.drq = 0;
+            this.phase = 0;              // MAME m_pos
+            this.level = 0;
+        }
+        // Sample ROM (Uint8Array or null); the chip starts idle
+        setRom(bytes) {
+            this.rom = bytes && bytes.length ? new Uint8Array(bytes) : null;
+            this.deviceReset();
+        }
+        busy() { return this.state !== UPD_IDLE; }
+        readByte(a) { const r = this.rom; return a < r.length ? r[a] : 0; }
+
+        // ---- lines (MAME port_w / reset_w / start_w, applied at once) ----
+        writePort(v) { this.fifoIn = v & 0xFF; }
+        // level 0 = asserted; a falling edge resets the chip
+        setReset(level) {
+            const old = this.resetLine;
+            this.resetLine = level ? 1 : 0;
+            if (old && !this.resetLine) this.deviceReset();
+        }
+        // a falling edge while idle and out of reset starts sample fifoIn
+        setStart(level) {
+            const old = this.startLine;
+            this.startLine = level ? 1 : 0;
+            if (this.state === UPD_IDLE && old && !this.startLine && this.resetLine && this.rom) this.state = UPD_START;
+        }
+
+        updateAdpcm(d) {
+            this.sample = ((this.sample + UPD7756_STEP[this.adpcmState * 16 + d]) << 16) >> 16;
+            const s = this.adpcmState + UPD7756_STATE[d];
+            this.adpcmState = s < 0 ? 0 : s > 15 ? 15 : s;
+        }
+
+        // MAME advance_state, standalone mode
+        advance() {
+            switch (this.state) {
+                case UPD_IDLE:
+                    this.clocksLeft = 4;
+                    break;
+                case UPD_DROP_DRQ:
+                    this.drq = 0;
+                    this.clocksLeft = this.postDrqClocks;
+                    this.state = this.postDrqState;
+                    break;
+                case UPD_START:
+                    this.reqSample = this.fifoIn;
+                    this.clocksLeft = 70;
+                    this.state = UPD_FIRST_REQ;
+                    break;
+                case UPD_FIRST_REQ:
+                    this.drq = 1;
+                    this.clocksLeft = 44;
+                    this.state = UPD_LAST_SAMPLE;
+                    break;
+                case UPD_LAST_SAMPLE:
+                    this.lastSample = this.readByte(0);
+                    this.drq = 1;
+                    this.clocksLeft = 28;
+                    this.state = this.reqSample > this.lastSample ? UPD_IDLE : UPD_DUMMY1;
+                    break;
+                case UPD_DUMMY1:
+                    this.drq = 1;
+                    this.clocksLeft = 32;
+                    this.state = UPD_ADDR_MSB;
+                    break;
+                case UPD_ADDR_MSB:
+                    this.offset = this.readByte(this.reqSample * 2 + 5) << 8;
+                    this.drq = 1;
+                    this.clocksLeft = 44;
+                    this.state = UPD_ADDR_LSB;
+                    break;
+                case UPD_ADDR_LSB:
+                    this.offset |= this.readByte(this.reqSample * 2 + 6);
+                    this.drq = 1;
+                    this.clocksLeft = 36;
+                    this.state = UPD_DUMMY2;
+                    break;
+                case UPD_DUMMY2:
+                    this.offset++;
+                    this.firstValidHeader = 0;
+                    this.drq = 1;
+                    this.clocksLeft = 36;
+                    this.state = UPD_BLOCK_HEADER;
+                    break;
+                case UPD_BLOCK_HEADER: {
+                    if (this.repeatCount) { this.repeatCount--; this.offset = this.repeatOffset; }
+                    const h = this.blockHeader = this.readByte(this.offset++);
+                    this.drq = 1;
+                    switch (h & 0xC0) {
+                        case 0x00:      // silence
+                            this.clocksLeft = 1024 * ((h & 0x3F) + 1);
+                            this.state = (h === 0 && this.firstValidHeader) ? UPD_IDLE : UPD_BLOCK_HEADER;
+                            this.sample = 0;
+                            this.adpcmState = 0;
+                            break;
+                        case 0x40:      // 256 nibbles
+                            this.sampleRate = (h & 0x3F) + 1;
+                            this.nibblesLeft = 256;
+                            this.clocksLeft = 36;
+                            this.state = UPD_NIBBLE_MSN;
+                            break;
+                        case 0x80:      // n nibbles
+                            this.sampleRate = (h & 0x3F) + 1;
+                            this.clocksLeft = 36;
+                            this.state = UPD_NIBBLE_COUNT;
+                            break;
+                        default:        // repeat loop
+                            this.repeatCount = (h & 7) + 1;
+                            this.repeatOffset = this.offset;
+                            this.clocksLeft = 36;
+                            this.state = UPD_BLOCK_HEADER;
+                            break;
+                    }
+                    if (h !== 0) this.firstValidHeader = 1;
+                    break;
+                }
+                case UPD_NIBBLE_COUNT:
+                    this.nibblesLeft = this.readByte(this.offset++) + 1;
+                    this.drq = 1;
+                    this.clocksLeft = 36;
+                    this.state = UPD_NIBBLE_MSN;
+                    break;
+                case UPD_NIBBLE_MSN:
+                    this.adpcmData = this.readByte(this.offset++);
+                    this.updateAdpcm(this.adpcmData >> 4);
+                    this.drq = 1;
+                    this.clocksLeft = this.sampleRate * 4;
+                    this.state = --this.nibblesLeft === 0 ? UPD_BLOCK_HEADER : UPD_NIBBLE_LSN;
+                    break;
+                case UPD_NIBBLE_LSN:
+                    this.updateAdpcm(this.adpcmData & 15);
+                    this.clocksLeft = this.sampleRate * 4;
+                    this.state = --this.nibblesLeft === 0 ? UPD_BLOCK_HEADER : UPD_NIBBLE_MSN;
+                    break;
+            }
+            if (this.drq) {
+                this.postDrqState = this.state;
+                this.postDrqClocks = this.clocksLeft - 21;
+                this.state = UPD_DROP_DRQ;
+                this.clocksLeft = 21;
+            }
+        }
+
+        // n CPU cycles at cpuHz.  Per chip clock: one count down; at 0 the
+        // next state (a negative count, MAME's postDrqClocks < 0, is carried
+        // into the next state as MAME's sound_stream_update does).
+        clock(n, cpuHz) {
+            if (this.state === UPD_IDLE) return;
+            let ph = this.phase + n * UPD7756_CLOCK;
+            if (ph < cpuHz) { this.phase = ph; return; }
+            do {
+                ph -= cpuHz;
+                let left = this.clocksLeft - 1;
+                while (left <= 0) {
+                    this.clocksLeft = left;
+                    this.advance();
+                    if (this.state === UPD_IDLE) { left = 0; break; }
+                    left += this.clocksLeft;
+                }
+                this.clocksLeft = left;
+                if (this.state === UPD_IDLE) { ph = 0; break; }
+            } while (ph >= cpuHz);
+            this.phase = ph;
+            this.level = this.state === UPD_IDLE ? 0 : this.sample * UPD7756_UNIT;
+        }
+
+        save() { return saveKeys(this, Upd7756.KEYS); }
+        load(r) {
+            if (!r || typeof r !== 'object') { this.powerOn(); return; }
+            loadKeys(this, r, Upd7756.KEYS);
+            if (this.state > UPD_NIBBLE_LSN) this.state = UPD_IDLE;
+            if (this.postDrqState > UPD_NIBBLE_LSN) this.postDrqState = UPD_IDLE;
+            this.sample = (this.sample << 16) >> 16;
+            if (!(this.phase >= 0)) this.phase = 0;
+            if (!this.rom) this.deviceReset();
+            this.level = this.state === UPD_IDLE ? 0 : this.sample * UPD7756_UNIT;
+        }
+    }
+    Upd7756.KEYS = { fifoIn: 0xFF, resetLine: 1, startLine: 1, drq: 1, state: 0x0F, clocksLeft: -1,
+        nibblesLeft: 0x1FF, repeatCount: 0x0F, postDrqState: 0x0F, postDrqClocks: -1, reqSample: 0xFF,
+        lastSample: 0xFF, blockHeader: 0xFF, sampleRate: 0x7F, firstValidHeader: 1, offset: 0x1FFFF,
+        repeatOffset: 0x1FFFF, adpcmState: 0x0F, adpcmData: 0xFF, sample: -1, phase: -1 };
+    // Hooks installed on a mapper with the chip while a sample ROM is attached
+    // (no ROM: no audio hook, and mapper 86 keeps running without cpuClock)
+    function speechCpuHz(m) {
+        const apu = m.nes && m.nes.apu;
+        return (apu && apu.cpuClockRate) || 1789773;
+    }
+    function speechAudioOutput() { return this.speech.level; }
+    function speechCpuClock(n) { this.speech.clock(n, speechCpuHz(this)); }
+    function attachSpeechRom(m, bytes, ownClock) {
+        m.speech.setRom(bytes);
+        if (m.speech.rom) {
+            m.audioOutput = speechAudioOutput;
+            if (ownClock) m.cpuClock = speechCpuClock;
+        } else {
+            delete m.audioOutput;
+            if (ownClock) delete m.cpuClock;
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Mapper 18 - Jaleco SS88006.  Registers decoded with mask $F003, all
     // 4-bit nibbles:  $8000/$8001 PRG $8000 (low nibble / high 2 bits),
@@ -690,8 +974,11 @@
     // 16-bit) + acknowledge;  $F002 mirroring 0 H, 1 V, 2 single lower, 3 single
     // upper.  IRQ: while E, every CPU cycle the low `size` bits of the counter
     // count down (higher bits untouched); a wrap of that part raises the IRQ.
-    // Left out: $F003 uPD7755C/7756C ADPCM speech (no samples).  Simplification:
-    // PRG RAM starts enabled and writable (power-on value of $9002 unknown).
+    // $F003 [NNNN NNSR] uPD7755C/7756C speech (some boards, e.g. JF-23/24/29/
+    // 33; Upd7756 above): N = sample number (chip data port), S = 1 asserts
+    // START, R = 1 asserts RESET (NESdev wiki; MAME's NES driver plays
+    // sample N when the low bits are 10).  Simplification: PRG RAM starts
+    // enabled and writable (power-on value of $9002 unknown).
     // ------------------------------------------------------------------------
     class Mapper18 extends Mapper {
         constructor(nes) {
@@ -700,13 +987,17 @@
             this.prg = new Uint8Array(3);
             this.chr = new Uint8Array(8);
             this.reload = 0; this.counter = 0; this.ctl = 0;
+            this.speech = new Upd7756();
         }
         reset() {
             this.prg.fill(0); this.chr.fill(0);
             this.reload = 0; this.counter = 0; this.ctl = 0;
             this.prgRamEnabled = true; this.prgRamWritable = true;
+            this.speech.powerOn();
             setIrqLine(this, false);
         }
+        // Sample ROM of the speech chip (Uint8Array or null), see NES.setSpeechRom
+        setSpeechRom(bytes) { attachSpeechRom(this, bytes, false); }
         updateBanks() {
             for (let i = 0; i < 3; i++) this.setPrg8(i, this.prg[i]);
             this.setPrg8(3, this.prgBanks8 - 1);
@@ -736,11 +1027,19 @@
                 case 0xF000: this.counter = this.reload; setIrqLine(this, false); return;
                 case 0xF001: this.ctl = v; setIrqLine(this, false); return;
                 case 0xF002: if (!this.fourScreen) this.mirroring = val & 3; return;
-                default: return;      // $9003, $F003 (speech)
+                case 0xF003: {        // speech: data port, then RESET, then START
+                    const sp = this.speech;
+                    sp.writePort(val >> 2);
+                    sp.setReset(!(val & 1));
+                    sp.setStart(!(val & 2));
+                    return;
+                }
+                default: return;      // $9003
             }
             this.updateBanks();
         }
         cpuClock(n) {
+            if (this.speech.rom !== null) this.speech.clock(n, speechCpuHz(this));
             const c = this.ctl;
             if (!(c & 1)) return;
             const mask = (c & 8) ? 0x000F : (c & 4) ? 0x00FF : (c & 2) ? 0x0FFF : 0xFFFF;
@@ -750,8 +1049,8 @@
                 this.counter = (this.counter & ~mask & 0xFFFF) | ((low - 1) & mask);
             }
         }
-        saveRegs() { return saveKeys(this, Mapper18.KEYS); }
-        loadRegs(r) { loadKeys(this, r, Mapper18.KEYS); }
+        saveRegs() { const r = saveKeys(this, Mapper18.KEYS); r.speech = this.speech.save(); return r; }
+        loadRegs(r) { loadKeys(this, r, Mapper18.KEYS); this.speech.load(r.speech); }
     }
     Mapper18.KEYS = { prg: 0x3F, chr: 0xFF, reload: 0xFFFF, counter: 0xFFFF, ctl: 0x0F,
         prgRamEnabled: 0, prgRamWritable: 0 };
@@ -1208,10 +1507,126 @@
     // behaviour (each game uses only its own range).
     // IRQ: while counting, every CPU cycle: IRQ if the counter holds 0, then
     // decrement (wrapping); enabling with a zero counter raises it at once.
-    // Left out: the 24C02 (16.5) / X24C01 (159) serial EEPROM - saves of those
-    // games are not kept, and $6000-$7FFF reads return open bus instead of the
-    // EEPROM data bit.  No PRG RAM on these boards (mapper 153 is not here).
+    // EEPROM (LZ93D50 only): $x00D write bit 7 read enable, bit 6 SDA, bit 5 SCL;
+    // $6000-$7FFF read bit 4 = EEPROM data out, other bits open bus.  Mapper 16
+    // (submapper 0 / 5) carries a 24C02 (256 bytes), mapper 159 (and the
+    // deprecated 16.1) an X24C01 (128 bytes); FCG-1/2 (16.4) has none.  The
+    // contents are exposed as `batteryExtra` (.sav) and are part of the savestate.
+    // No PRG RAM on these boards (mapper 153 is not here).
     // ------------------------------------------------------------------------
+    // Serial EEPROM state machines ported from Mesen2 (SourMesen/Mesen2,
+    // Core/NES/Mappers/Bandai/Eeprom24C01.h, Eeprom24C02.h, BaseEeprom24C0X.h).
+    // kind 2: 24C02 (chip address byte, word address, MSB first);
+    // kind 1: X24C01 (7-bit address + R/W bit, LSB first, no chip address).
+    const EE_IDLE = 0, EE_CHIPADDR = 1, EE_ADDR = 2, EE_READ = 3, EE_WRITE = 4, EE_SENDACK = 5, EE_WAITACK = 6;
+    class BandaiEeprom {
+        constructor(kind, data) {
+            this.kind = kind; this.data = data;
+            this.reset();
+        }
+        reset() {
+            this.mode = EE_IDLE; this.nextMode = EE_IDLE;
+            this.chipAddress = 0; this.address = 0; this.cur = 0;
+            this.counter = 0; this.output = 1;
+            this.prevScl = 0; this.prevSda = 0;
+        }
+        saveState() {
+            return { mode: this.mode, nextMode: this.nextMode, chipAddress: this.chipAddress, address: this.address,
+                cur: this.cur, counter: this.counter, output: this.output, prevScl: this.prevScl, prevSda: this.prevSda };
+        }
+        loadState(s) {
+            s = s || {};
+            this.mode = (s.mode | 0) % 7; this.nextMode = (s.nextMode | 0) % 7;
+            this.chipAddress = s.chipAddress & 0xFF; this.address = s.address & 0xFF; this.cur = s.cur & 0xFF;
+            this.counter = Math.min(8, s.counter | 0) & 15; this.output = s.output ? 1 : 0;
+            this.prevScl = s.prevScl ? 1 : 0; this.prevSda = s.prevSda ? 1 : 0;
+        }
+        read() { return this.output; }
+        // writes one bit into `cur`-like field (name) at the current counter position
+        putBit(name, v) {
+            if (this.counter >= 8) return;
+            const sh = this.kind === 2 ? 7 - this.counter : this.counter;
+            this[name] = (this[name] & ~(1 << sh) & 0xFF) | (v << sh);
+            this.counter++;
+        }
+        getBit() {
+            if (this.counter >= 8) return;
+            const sh = this.kind === 2 ? 7 - this.counter : this.counter;
+            this.output = (this.cur >> sh) & 1;
+            this.counter++;
+        }
+        write(scl, sda) {
+            const k2 = this.kind === 2, mask = k2 ? 0xFF : 0x7F;
+            if (this.prevScl && scl && sda < this.prevSda) {              // START
+                this.mode = k2 ? EE_CHIPADDR : EE_ADDR;
+                if (!k2) this.address = 0;
+                this.counter = 0; this.output = 1;
+            } else if (this.prevScl && scl && sda > this.prevSda) {       // STOP
+                this.mode = EE_IDLE; this.output = 1;
+            } else if (scl > this.prevScl) {                              // clock rise
+                switch (this.mode) {
+                    case EE_CHIPADDR: this.putBit('chipAddress', sda); break;
+                    case EE_ADDR:
+                        if (k2) this.putBit('address', sda);
+                        else if (this.counter < 7) this.putBit('address', sda);
+                        else if (this.counter === 7) {                    // 8th bit: R/W
+                            this.counter = 8;
+                            if (sda) { this.nextMode = EE_READ; this.cur = this.data[this.address & mask]; }
+                            else this.nextMode = EE_WRITE;
+                        }
+                        break;
+                    case EE_READ: this.getBit(); break;
+                    case EE_WRITE: this.putBit('cur', sda); break;
+                    case EE_SENDACK: this.output = 0; break;
+                    case EE_WAITACK:
+                        // as in Mesen2: 24C02 ACK (SDA low) continues the sequential read;
+                        // X24C01 returns to idle on SDA low (kept as ported, see report)
+                        if (!sda) {
+                            if (k2) { this.nextMode = EE_READ; this.cur = this.data[this.address & mask]; }
+                            else this.nextMode = EE_IDLE;
+                        }
+                        break;
+                }
+            } else if (scl < this.prevScl) {                              // clock fall
+                switch (this.mode) {
+                    case EE_CHIPADDR:
+                        if (this.counter === 8) {
+                            if ((this.chipAddress & 0xA0) === 0xA0) {
+                                this.mode = EE_SENDACK; this.counter = 0; this.output = 1;
+                                if (this.chipAddress & 1) { this.nextMode = EE_READ; this.cur = this.data[this.address & mask]; }
+                                else this.nextMode = EE_ADDR;
+                            } else { this.mode = EE_IDLE; this.counter = 0; this.output = 1; }
+                        }
+                        break;
+                    case EE_ADDR:
+                        if (this.counter === 8) {
+                            if (k2) { this.counter = 0; this.mode = EE_SENDACK; this.nextMode = EE_WRITE; }
+                            else this.mode = EE_SENDACK;
+                            this.output = 1;
+                        }
+                        break;
+                    case EE_READ:
+                        if (this.counter === 8) { this.mode = EE_WAITACK; this.address = (this.address + 1) & mask; }
+                        break;
+                    case EE_WRITE:
+                        if (this.counter === 8) {
+                            this.data[this.address & mask] = this.cur;
+                            this.address = (this.address + 1) & mask;
+                            this.mode = EE_SENDACK; this.nextMode = k2 ? EE_WRITE : EE_IDLE;
+                            if (k2) this.counter = 0;
+                        }
+                        break;
+                    case EE_SENDACK:
+                    case EE_WAITACK:
+                        this.mode = this.nextMode; this.counter = 0; this.output = 1;
+                        break;
+                }
+            }
+            this.prevScl = scl; this.prevSda = sda;
+        }
+    }
+    const EMPTY_BATTERY = new Uint8Array(0);
+
     class MapperBandai extends Mapper {
         constructor(nes, id) {
             super(nes);
@@ -1220,6 +1635,7 @@
             this.prg = 0;
             this.irqEnabled = false; this.counter = 0; this.latch = 0;
             this.lowRegs = true; this.highRegs = true;
+            this.eeprom = null; this.eepromData = EMPTY_BATTERY;
         }
         load(prgRom, chrRom, mirroring, fourScreen) {
             const sub = this.submapper | 0;
@@ -1227,8 +1643,18 @@
             this.highRegs = this.id === 159 || sub !== 4;
             super.load(prgRom, chrRom, mirroring, fourScreen);
             this.prgRamEnabled = false;
+            // EEPROM: 159 and the deprecated 16.1 X24C01 (128 bytes), other LZ93D50 24C02 (256 bytes); fresh = $FF
+            if (this.highRegs) {
+                const kind = (this.id === 159 || sub === 1) ? 1 : 2;
+                this.eepromData = new Uint8Array(kind === 1 ? 128 : 256).fill(0xFF);
+                this.eeprom = new BandaiEeprom(kind, this.eepromData);
+                this.battery = true;             // the front end persists batteryExtra only for battery boards
+            } else { this.eeprom = null; this.eepromData = EMPTY_BATTERY; }
         }
+        get batteryRam() { return EMPTY_BATTERY; }
+        get batteryExtra() { return this.eeprom ? this.eepromData : null; }
         reset() {
+            if (this.eeprom) this.eeprom.reset();
             this.chr.fill(0); this.prg = 0;
             this.irqEnabled = false; this.counter = 0; this.latch = 0;
             setIrqLine(this, false);
@@ -1240,6 +1666,7 @@
         }
         cpuRead(addr) {
             if (addr >= 0x8000) return this.prgRom[this.prgMap[(addr >> 13) & 3] + (addr & 0x1FFF)];
+            if (addr >= 0x6000 && this.eeprom) return (openBus(this, addr) & 0xEF) | (this.eeprom.read() << 4);
             return openBus(this, addr);
         }
         cpuWrite(addr, val) {
@@ -1264,6 +1691,10 @@
                     if (lz) this.latch = (this.latch & 0x00FF) | (val << 8);
                     else this.counter = (this.counter & 0x00FF) | (val << 8);
                     break;
+                case 13:
+                    // bit 7 read enable (not gated here: the data bit is always returned), bit 6 SDA, bit 5 SCL
+                    if (lz && this.eeprom) this.eeprom.write((val >> 5) & 1, (val >> 6) & 1);
+                    break;
             }
         }
         cpuClock(n) {
@@ -1273,10 +1704,19 @@
                 this.counter = (this.counter - 1) & 0xFFFF;
             }
         }
-        saveRegs() { return saveKeys(this, MapperBandai.KEYS); }
-        loadRegs(r) { loadKeys(this, r, MapperBandai.KEYS); }
+        saveRegs() {
+            const r = saveKeys(this, MapperBandai.KEYS);
+            r.ee = this.eeprom ? this.eeprom.saveState() : null;
+            return r;
+        }
+        loadRegs(r) {
+            const keep = this.eeprom && !(r && isStateArray(r.eepromData)) ? this.eepromData.slice() : null;
+            loadKeys(this, r, MapperBandai.KEYS);
+            if (keep) this.eepromData.set(keep);        // a state without EEPROM data leaves the save alone
+            if (this.eeprom) this.eeprom.loadState(r && r.ee);
+        }
     }
-    MapperBandai.KEYS = { chr: 0xFF, prg: 0x0F, irqEnabled: 0, counter: 0xFFFF, latch: 0xFFFF };
+    MapperBandai.KEYS = { chr: 0xFF, prg: 0x0F, irqEnabled: 0, counter: 0xFFFF, latch: 0xFFFF, eepromData: 0xFF };
     class Mapper16 extends MapperBandai { constructor(nes) { super(nes, 16); } }
     class Mapper159 extends MapperBandai { constructor(nes) { super(nes, 159); } }
 

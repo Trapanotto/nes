@@ -103,8 +103,11 @@ Unterstützte Mapper: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 5 (MMC
 Dazu kommen aus `js/mappers2.js`: 13, 16 und 159 (Bandai FCG), 18 (Jaleco SS88006), 32 (Irem G-101), 33 und 48
 (Taito), 64 (RAMBO-1), 65 (Irem H3001), 67 und 68 (Sunsoft-3/-4), 70, 73 (VRC3), 75 (VRC1), 76, 78, 79, 80, 82, 86,
 88, 89, 93, 94, 95, 97, 118 (TxSROM), 119 (TQROM), 140, 152, 154, 180, 184, 185, 210 (Namco 175/340), 232.
-Nicht nachgebildet sind dort die Sprachchips (Mapper 18, 86) und die EEPROM-Speicherung der Bandai-Platinen
-(16, 159: diese Spiele können nicht speichern). Diese Mapper sind nur mit synthetischen Tests geprüft.
+Die Bandai-Platinen speichern in ihr serielles EEPROM (Mapper 16: 24C02 mit 256 Bytes, Mapper 159: X24C01 mit
+128 Bytes); der Inhalt wird wie ein Battery Save abgelegt. Der Sprachchip µPD7755C/µPD7756C der Mapper 18 und 86
+ist nachgebildet (Ablauf und ADPCM nach MAME). Seine Samples liegen im Chip und nicht in der `.nes`-Datei: über
+**SPRACH-ROM** lädst du deinen eigenen Abzug, er wird pro Spiel im Browser gespeichert; ohne ihn bleibt die Sprache
+stumm. Diese Mapper sind nur mit synthetischen Tests geprüft.
 
 Bei MMC3 (Mapper 4) ist standardmäßig die Revision MMC3B aktiv. Über das NES-2.0-Submapper
 lassen sich die Revisionen MMC3A (Submapper 4) und MMC6 (Submapper 1) wählen.

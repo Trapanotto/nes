@@ -29,6 +29,9 @@ const romFilter = opt('--rom');
 // FDS: BIOS file for *.fds images (without it, .fds files in the ROM directory are skipped)
 const fdsBiosPath = opt('--fds-bios') || process.env.NES_FDS_BIOS;
 const fdsBios = fdsBiosPath ? new Uint8Array(fs.readFileSync(fdsBiosPath)) : null;
+// uPD7755C/7756C sample ROM for the speech chip of mappers 18 / 86 (without it the chip is silent)
+const speechRomPath = opt('--speech-rom') || process.env.NES_SPEECH_ROM;
+const speechRom = speechRomPath ? new Uint8Array(fs.readFileSync(speechRomPath)) : null;
 
 const CHECKPOINTS = [60, 180, 300, 450, 600];
 function loadSource() {
@@ -69,7 +72,7 @@ function loadRom(code, file) {
     const buf = fs.readFileSync(file);
     const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     if (fdsBios) nes.setFdsBios(fdsBios);
-    nes.loadROM(ab, { name: path.basename(file) });   // region: auto (header, then file name)
+    nes.loadROM(ab, { name: path.basename(file), speechRom });   // region: auto (header, then file name)
     nes.running = true;
     nes.paused = false;
     return nes;

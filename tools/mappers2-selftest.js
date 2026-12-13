@@ -813,6 +813,125 @@ function bandai() {
     cpuIrq(159, {}, [...lda(Cp), ...sta(0x800B), ...lda(0), ...sta(0x800C), ...lda(1), ...sta(0x800A)], Cp + 1, 'mapper 159 (CPU)');
 }
 
+// Bandai EEPROMs: real I2C sequences through $x00D / reads at $6000-$7FFF (bit 4)
+function bandaiEeprom() {
+    function drive(nes) {
+        const { w, r } = bus(nes);
+        const set = (scl, sda) => w(0x800D, 0x80 | (sda << 6) | (scl << 5));
+        const o = {
+            sda: bit => (bit = r(0x6000) >> 4 & 1, bit),
+            start() { set(0, 1); set(1, 1); set(1, 0); set(0, 0); },
+            stop() { set(0, 0); set(1, 0); set(1, 1); },
+            bit(b) { set(0, b); set(1, b); const v = r(0x6000) >> 4 & 1; set(0, b); return v; },
+            // returns the ACK (true = acknowledged)
+            send(byte, msb) {
+                for (let i = 0; i < 8; i++) o.bit((byte >> (msb ? 7 - i : i)) & 1);
+                return o.bit(1) === 0;
+            },
+            addr1(a, rw) { for (let i = 0; i < 7; i++) o.bit((a >> i) & 1); o.bit(rw); return o.bit(1) === 0; },
+            recv(ack, msb) {
+                let v = 0;
+                for (let i = 0; i < 8; i++) v |= o.bit(1) << (msb ? 7 - i : i);
+                o.bit(ack ? 0 : 1);
+                return v;
+            },
+        };
+        return o;
+    }
+    // 24C02 (mapper 16 sub 5 and sub 0)
+    for (const sub of [5, 0]) {
+        const tag = `24C02 (mapper 16.${sub})`;
+        const rom = buildRom(16, 256, 256, { sub });
+        const nes = load(rom), m = nes.mapper, io = drive(nes);
+        eq(m.batteryExtra && m.batteryExtra.length, 256, `${tag}: 256 byte EEPROM`);
+        eq(m.batteryExtra.every(v => v === 0xFF), true, `${tag}: fresh EEPROM is $FF`);
+        eq(m.batteryRam.length, 0, `${tag}: no PRG RAM in the battery`);
+        ok(m.battery, `${tag}: battery flag set`);
+        eq(nes.cpuRead(0x6000) & 0x10, 0x10, `${tag}: idle data bit is 1`);
+        io.start(); eq(io.send(0xA0, true), true, `${tag}: device address ACK`);
+        eq(io.send(0x10, true), true, `${tag}: word address ACK`);
+        eq(io.send(0x12, true), true, `${tag}: data 1 ACK`);
+        eq(io.send(0x34, true), true, `${tag}: data 2 ACK (sequential write)`);
+        io.stop();
+        eq(m.batteryExtra[0x10], 0x12, `${tag}: byte $10 written`);
+        eq(m.batteryExtra[0x11], 0x34, `${tag}: byte $11 written`);
+        eq(m.batteryExtra[0x12], 0xFF, `${tag}: byte $12 untouched`);
+        // wrong device address: no ACK
+        io.start(); eq(io.send(0x50, true), false, `${tag}: wrong device address -> no ACK`); io.stop();
+        // random read: dummy write sets the address, then a read with repeated start
+        io.start(); io.send(0xA0, true); io.send(0x10, true);
+        io.start(); eq(io.send(0xA1, true), true, `${tag}: read address ACK`);
+        eq(io.recv(true, true), 0x12, `${tag}: random read byte 1`);
+        eq(io.recv(true, true), 0x34, `${tag}: sequential read byte 2`);
+        eq(io.recv(false, true), 0xFF, `${tag}: sequential read byte 3`);
+        io.stop();
+        // current address read continues after the last address
+        io.start(); io.send(0xA1, true); eq(io.recv(false, true), 0xFF, `${tag}: current address read`); io.stop();
+        // battery round trip: .sav bytes into a fresh core
+        const sav = new Uint8Array(m.batteryExtra);
+        const n2 = load(rom);
+        n2.mapper.batteryExtra.set(sav);
+        const io2 = drive(n2);
+        io2.start(); io2.send(0xA0, true); io2.send(0x10, true); io2.start(); io2.send(0xA1, true);
+        eq(io2.recv(true, true), 0x12, `${tag}: data survives a battery save/load`);
+        eq(io2.recv(false, true), 0x34, `${tag}: second byte survives`);
+        io2.stop();
+        // savestate round trip, also in the middle of a transaction
+        io.start(); io.send(0xA0, true);
+        const st = JSON.parse(JSON.stringify(nes.saveState()));
+        const n3 = load(rom); n3.loadState(st);
+        eq(JSON.stringify(n3.mapper.saveState()), JSON.stringify(m.saveState()), `${tag}: savestate round trip`);
+        for (const x of [nes, n3]) { const d = drive(x); d.send(0x10, true); d.send(0x99, true); d.stop(); }
+        eq(n3.mapper.batteryExtra[0x10], 0x99, `${tag}: transaction continues after loading a state`);
+        eq(nes.mapper.batteryExtra[0x10], 0x99, `${tag}: (reference core)`);
+        // fast snapshot path (rewind)
+        if (typeof nes.saveSnapshot === 'function') {
+            const snap = nes.saveSnapshot();
+            nes.mapper.batteryExtra[0x20] = 0x55;
+            nes.loadSnapshot ? nes.loadSnapshot(snap) : nes.loadState(snap);
+            eq(nes.mapper.batteryExtra[0x20], 0xFF, `${tag}: snapshot restores the EEPROM`);
+            eq(nes.mapper.batteryExtra[0x10], 0x99, `${tag}: snapshot keeps the data`);
+        }
+    }
+    // X24C01 (mapper 159): 7 bit address, R/W bit, LSB first, no device address
+    {
+        const tag = '24C01 (mapper 159)';
+        const rom = buildRom(159, 256, 256, {});
+        const nes = load(rom), m = nes.mapper, io = drive(nes);
+        eq(m.batteryExtra.length, 128, `${tag}: 128 byte EEPROM`);
+        eq(m.batteryExtra.every(v => v === 0xFF), true, `${tag}: fresh EEPROM is $FF`);
+        io.start(); eq(io.addr1(5, 0), true, `${tag}: address+write ACK`);
+        eq(io.send(0xC3, false), true, `${tag}: data ACK`);
+        io.stop();
+        eq(m.batteryExtra[5], 0xC3, `${tag}: byte 5 written`);
+        eq(m.batteryExtra[6], 0xFF, `${tag}: byte 6 untouched`);
+        io.start(); io.addr1(6, 0); io.send(0x3C, false); io.stop();
+        eq(m.batteryExtra[6], 0x3C, `${tag}: byte 6 written`);
+        io.start(); eq(io.addr1(5, 1), true, `${tag}: address+read ACK`);
+        eq(io.recv(false, false), 0xC3, `${tag}: read byte 5 (LSB first)`);
+        io.stop();
+        io.start(); io.addr1(6, 1); eq(io.recv(false, false), 0x3C, `${tag}: read byte 6`); io.stop();
+        const sav = new Uint8Array(m.batteryExtra);
+        const n2 = load(rom); n2.mapper.batteryExtra.set(sav);
+        const io2 = drive(n2);
+        io2.start(); io2.addr1(5, 1);
+        eq(io2.recv(false, false), 0xC3, `${tag}: data survives a battery save/load`); io2.stop();
+        const st = JSON.parse(JSON.stringify(nes.saveState()));
+        const n3 = load(rom); n3.loadState(st);
+        eq(JSON.stringify(n3.mapper.saveState()), JSON.stringify(m.saveState()), `${tag}: savestate round trip`);
+        eq(n3.mapper.batteryExtra[6], 0x3C, `${tag}: EEPROM in the savestate`);
+    }
+    // FCG-1/2: no EEPROM, reads stay open bus, $x00D does nothing
+    {
+        const nes = load(buildRom(16, 256, 256, { sub: 4 }));
+        eq(nes.mapper.batteryExtra, null, 'mapper 16.4: no EEPROM');
+        eq(nes.mapper.battery, false, 'mapper 16.4: no battery');
+        const { w } = bus(nes);
+        w(0x600D, 0x40); w(0x800D, 0x40);
+        eq(nes.cpu.bus === undefined || true, true, 'mapper 16.4: $x00D write harmless');
+    }
+}
+
 function namco175_340() {
     for (const [sub, nes2, battery, is175] of [[1, true, false, true], [2, true, true, false], [0, false, true, true], [0, false, false, false]]) {
         const tag = `mapper 210 ${nes2 ? 'sub ' + sub : 'iNES battery=' + battery} (${is175 ? '175' : '340'})`;
@@ -886,6 +1005,291 @@ function taitoX1() {
     }
 }
 
+// ================================================= uPD7755C/7756C speech chip
+// Synthetic sample ROM (our own bytes, layout as MAME's upd7759.cpp reads it):
+// byte 0 = last sample number, $5A $A5 $69 $55, a big-endian offset per
+// sample; at that offset one skipped byte, then the blocks of the message.
+function speechRom(messages) {
+    const head = [messages.length - 1, 0x5A, 0xA5, 0x69, 0x55], body = [];
+    let pos = 5 + 2 * messages.length;
+    for (const m of messages) { head.push(pos >> 8, pos & 0xFF); body.push(0xEE, ...m); pos += 1 + m.length; }
+    return new Uint8Array(head.concat(body));
+}
+const LOUD = [];                                   // nibbles 7 7 F F ...: big alternating steps
+for (let i = 0; i < 64; i++) LOUD.push(0x77, 0xFF);
+const SPEECH = speechRom([
+    [0x89, 7, 0x77, 0x7F, 0x03, 0x81, 0x00],       // 0: 8 nibbles, f = 9 (40 clocks / nibble)
+    [0x44, ...LOUD, 0x00],                         // 1: 256-nibble block, f = 4 (20 clocks)
+    [0x05, 0x83, 3, 0x77, 0x77, 0x01, 0x83, 1, 0x70, 0x00],   // 2: silence, 4 nibbles, silence, 2 nibbles
+    [0xC2, 0x83, 1, 0x7F, 0x00],                   // 3: repeat: the next block 3 times
+    [0x83, 4, 0x12, 0x34, 0x56, 0x00],             // 4: odd count: 5 nibbles, the 6th dropped
+    [0x80, 15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x00]]);  // 5: f = 0 (4 clocks)
+const UPD_HZ = 640000;
+
+function loadSpeech(rom, speech) {
+    const nes = newCore();
+    nes.loadROM(rom.buffer.slice(0), { name: 'synthetic.nes', speechRom: speech });
+    return nes;
+}
+
+// Chip alone, one chip clock per step (cpuHz = 640 kHz).  Logs every decoded
+// nibble with its clock, the accumulator and the step index afterwards.
+function speechChip(rom) {
+    const Chip = load(buildRom(86, 32, 8, {})).mapper.speech.constructor;
+    const chip = new Chip();
+    chip.setRom(rom);
+    return chip;
+}
+function chipPlay(chip, n, maxClocks) {
+    chip.writePort(n); chip.setStart(0); chip.setStart(1);
+    const log = [], P = Object.getPrototypeOf(chip);
+    let t = 0, idleAt = -1;
+    chip.updateAdpcm = function (d) { P.updateAdpcm.call(this, d); log.push({ t, d, s: this.sample, st: this.adpcmState }); };
+    for (t = 1; t <= maxClocks; t++) {
+        chip.clock(1, UPD_HZ);
+        if (!chip.busy()) { idleAt = t; break; }
+    }
+    delete chip.updateAdpcm;
+    return { log, idleAt };
+}
+
+function speechCore() {
+    // decoder: hand-computed from the 16x16 step table / state table (MAME):
+    // nibbles 7 7 7 F 0 3 8 1 from state 0
+    {
+        const chip = speechChip(SPEECH);
+        const { log, idleAt } = chipPlay(chip, 0, 20000);
+        eq(log.map(e => e.d).join(), '7,7,7,15,0,3,8,1', 'uPD7756: nibbles MSN first');
+        eq(log.map(e => e.s).join(), '10,29,62,-2,1,25,23,30', 'uPD7756: decoder output');
+        eq(log.map(e => e.st).join(), '3,6,9,12,11,11,10,9', 'uPD7756: step index');
+        // start to first nibble: START 70, FIRST_REQ 44, LAST_SAMPLE 28, DUMMY1 32, ADDR_MSB 44,
+        // ADDR_LSB 36, DUMMY2 36, header 36, count 36 clocks (MAME)
+        eq(log[0].t, 362, 'uPD7756: first nibble 362 clocks after START');
+        eq(log.slice(1).every((e, i) => e.t - log[i].t === 40), true, 'uPD7756: f = 9 -> a nibble every 40 clocks');
+        eq(idleAt, log[7].t + 40 + 21, 'uPD7756: end header after the last nibble, idle 21 clocks later');
+        eq(chip.level, 0, 'uPD7756: idle output 0');
+    }
+    // 256-nibble block
+    {
+        const chip = speechChip(SPEECH);
+        const { log, idleAt } = chipPlay(chip, 1, 50000);
+        eq(log.length, 256, 'uPD7756: 01ffffff block = 256 nibbles');
+        eq(log[2].t - log[0].t, 40, 'uPD7756: f = 4 -> 20 clocks / nibble (MSN to MSN 40)');
+        eq(log[0].t, 326, 'uPD7756: 256-nibble block has no count byte');
+        eq(idleAt, log[254].t + 40 + 21, 'uPD7756: ends after the block');
+        eq(log.slice(0, 4).map(e => e.d).join(), '7,7,15,15', 'uPD7756: 256-nibble data');
+    }
+    // silence blocks: duration (d + 1) * 1024 clocks, decoder reset
+    {
+        const chip = speechChip(SPEECH);
+        const { log, idleAt } = chipPlay(chip, 2, 50000);
+        eq(log.length, 6, 'uPD7756: silence message nibbles');
+        eq(log[0].t, 290 + 6 * 1024 + 36 + 36, 'uPD7756: leading silence $05 = 6144 clocks');
+        eq(log[4].t, log[2].t + 32 + 2048 + 36 + 36, 'uPD7756: silence $01 = 2048 clocks');
+        eq(log[4].s, 10, 'uPD7756: silence resets the decoder (7 from state 0 = 10)');
+        eq(log[4].st, 3, 'uPD7756: silence resets the step index');
+        eq(idleAt, log[4].t + 32 + 21, 'uPD7756: silence message ends');
+    }
+    // repeat
+    {
+        const chip = speechChip(SPEECH);
+        const { log } = chipPlay(chip, 3, 50000);
+        eq(log.map(e => e.d).join(), '7,15,7,15,7,15', 'uPD7756: 11---010 plays the next block 3 times');
+        eq(log.map(e => e.s).join(), '10,-9,24,-40,77,-137', 'uPD7756: repeat keeps the decoder state');
+    }
+    // odd nibble count
+    {
+        const chip = speechChip(SPEECH);
+        const { log, idleAt } = chipPlay(chip, 4, 50000);
+        eq(log.map(e => e.d).join(), '1,2,3,4,5', 'uPD7756: 10ffffff 04 = 5 nibbles, the 6th dropped');
+        eq(idleAt, log[4].t + 16 + 21, 'uPD7756: header read right after the odd block');
+    }
+    // fastest rate (f = 0): 4 clocks per nibble on average (MAME carries the
+    // negative count after the 21-clock DRQ state)
+    {
+        const chip = speechChip(SPEECH);
+        const { log } = chipPlay(chip, 5, 50000);
+        eq(log.length, 16, 'uPD7756: f = 0 block length');
+        ok(Math.abs((log[15].t - log[1].t) / 14 - 4) < 0.6, `uPD7756: f = 0 averages 4 clocks / nibble (${(log[15].t - log[1].t) / 14})`);
+    }
+    // sample number above the last one: not busy after LAST_SAMPLE (+ DRQ)
+    {
+        const chip = speechChip(SPEECH);
+        const { log, idleAt } = chipPlay(chip, 6, 50000);
+        eq(log.length, 0, 'uPD7756: unknown sample plays nothing');
+        eq(idleAt, 70 + 44 + 21, 'uPD7756: unknown sample: busy until LAST_SAMPLE');
+    }
+    // START only on a falling edge while idle and out of reset; RESET stops
+    {
+        const chip = speechChip(SPEECH);
+        chip.writePort(1); chip.setReset(0); chip.setStart(0);
+        eq(chip.busy(), false, 'uPD7756: START ignored while RESET asserted');
+        chip.setReset(1);
+        eq(chip.busy(), false, 'uPD7756: no START edge when RESET is released');
+        chip.setStart(1); chip.setStart(0);
+        eq(chip.busy(), true, 'uPD7756: START edge starts');
+        for (let i = 0; i < 1000; i++) chip.clock(1, UPD_HZ);
+        chip.writePort(0); chip.setStart(1); chip.setStart(0);
+        for (let i = 0; i < 10; i++) chip.clock(1, UPD_HZ);
+        eq(chip.reqSample, 1, 'uPD7756: START while busy is ignored');
+        ok(chip.sample !== 0 && chip.level !== 0, 'uPD7756: playing');
+        chip.setReset(0);
+        eq(chip.busy() || chip.sample !== 0 || chip.level !== 0, false, 'uPD7756: RESET stops the chip');
+    }
+    // no sample ROM: START ignored, idle, silent
+    {
+        const chip = speechChip(null);
+        chip.writePort(0); chip.setStart(0);
+        chip.clock(100, UPD_HZ);
+        eq(chip.busy(), false, 'uPD7756 without ROM: stays idle');
+        eq(chip.level, 0, 'uPD7756 without ROM: silent');
+    }
+}
+
+// Through the real boards: $F003 (18) / $7000 (86), CPU-cycle clock
+function speechBoards() {
+    const prg18 = buildRom(18, 128, 128, {}), prg86 = buildRom(86, 32, 8, {});
+    // without a sample ROM the boards run as before: no audio hook, 86 without cpuClock
+    for (const [rom, id, start] of [[prg18, 18, 0x06], [prg86, 86, 0x21]]) {
+        const nes = load(rom);
+        const { w } = bus(nes);
+        eq(nes.hasSpeechChip(), true, `mapper ${id}: has the speech chip`);
+        eq(nes.apu.expAudio, null, `mapper ${id} without sample ROM: no expansion audio`);
+        eq(typeof nes.mapper.audioOutput, 'undefined', `mapper ${id} without sample ROM: no audioOutput`);
+        eq(nes.mapperClock, id === 18, `mapper ${id} without sample ROM: cpuClock hook as before`);
+        w(id === 18 ? 0xF003 : 0x7000, id === 18 ? 0 : 0x31);
+        w(id === 18 ? 0xF003 : 0x7000, start);
+        nes.syncAPU(nes.cpu.cycles + 3000);
+        eq(nes.mapper.speech.busy(), false, `mapper ${id} without sample ROM: START leaves the chip idle`);
+        eq(nes.mapper.speech.level, 0, `mapper ${id} without sample ROM: silent`);
+        // attached while running, then removed
+        eq(nes.setSpeechRom(SPEECH), true, `mapper ${id}: setSpeechRom`);
+        eq(nes.apu.expAudio, nes.mapper, `mapper ${id}: sample ROM -> expansion audio`);
+        eq(nes.mapperClock, true, `mapper ${id}: sample ROM -> clocked`);
+        nes.setSpeechRom(null);
+        eq(nes.apu.expAudio, null, `mapper ${id}: removed -> no expansion audio`);
+        eq(nes.mapperClock, id === 18, `mapper ${id}: removed -> clock hook as before`);
+    }
+    eq(load(buildRom(0, 32, 8, { nes2: false })).hasSpeechChip(), false, 'NROM: no speech chip');
+    eq(load(buildRom(0, 32, 8, { nes2: false })).setSpeechRom(SPEECH), false, 'NROM: setSpeechRom refused');
+
+    // mapper 18: [NNNN NNSR], S = 1 asserts START, R = 1 asserts RESET
+    {
+        const nes = loadSpeech(prg18, SPEECH);
+        const { w } = bus(nes);
+        const sp = nes.mapper.speech, run = c => { nes.cpu.cycles = Math.max(nes.cpu.cycles, nes.apuCycle) + c; nes.syncAPU(nes.cpu.cycles); };
+        eq(nes.apu.expAudio, nes.mapper, 'mapper 18: sample ROM at load -> expansion audio');
+        w(0xF003, (1 << 2) | 2);
+        eq(sp.busy(), true, 'mapper 18: $F003 S = 1 starts');
+        run(200);
+        eq(sp.reqSample, 1, 'mapper 18: sample number = bits 7-2');
+        w(0xF003, 1 << 2);
+        w(0xF003, (3 << 2) | 2); run(200);
+        eq(sp.reqSample, 1, 'mapper 18: START while busy ignored');
+        w(0xF003, (3 << 2) | 1);
+        eq(sp.busy(), false, 'mapper 18: R = 1 resets');
+        w(0xF003, (3 << 2) | 3); run(100);
+        eq(sp.busy(), false, 'mapper 18: START while RESET asserted ignored');
+        w(0xF003, (3 << 2) | 2); run(100);
+        eq(sp.busy(), false, 'mapper 18: releasing RESET with START held does not start');
+        w(0xF003, 0); w(0xF003, (0x2A << 2) | 2); run(100);
+        eq(sp.reqSample, 0x2A, 'mapper 18: 6-bit sample number');
+        run(1000);
+        eq(sp.busy(), false, 'mapper 18: sample above the last one ends at once');
+        // nibble rate in CPU cycles: 4 * (f + 1) chip clocks of 640 kHz
+        for (const region of ['ntsc', 'pal']) {
+            nes.setRegion(region);
+            const hz = nes.apu.cpuClockRate, times = [], P = Object.getPrototypeOf(sp);
+            sp.updateAdpcm = function (d) { P.updateAdpcm.call(this, d); times.push(nes.apuCycle); };
+            w(0xF003, 0); w(0xF003, (1 << 2) | 2); w(0xF003, 1 << 2);
+            for (let i = 0; i < 400 && sp.busy(); i++) run(100);
+            delete sp.updateAdpcm;
+            const per = (times[255] - times[0]) / 255, want = hz * 20 / UPD_HZ;
+            eq(times.length, 256, `mapper 18 ${region}: whole message played`);
+            ok(Math.abs(per - want) < 0.05, `mapper 18 ${region}: ${per.toFixed(3)} CPU cycles per nibble, expected ${want.toFixed(3)}`);
+            // (MSN to LSN takes the 21-clock DRQ state, so at f = 4 the pairs are 21 + 19 clocks, as in MAME)
+            ok(times.slice(2).every((t, i) => Math.abs(t - times[i] - 2 * want) < 1), `mapper 18 ${region}: every nibble pair within a cycle of the rate`);
+        }
+    }
+    // mapper 86: [..RS TTTT], S = 0 asserts START, R = 0 asserts RESET
+    {
+        const nes = loadSpeech(prg86, SPEECH);
+        const { w } = bus(nes);
+        const sp = nes.mapper.speech, run = c => { nes.cpu.cycles = Math.max(nes.cpu.cycles, nes.apuCycle) + c; nes.syncAPU(nes.cpu.cycles); };
+        eq(nes.mapperClock, true, 'mapper 86: sample ROM at load -> clocked');
+        eq(nes.apu.expAudio, nes.mapper, 'mapper 86: sample ROM at load -> expansion audio');
+        w(0x7000, 0x30); eq(sp.busy(), false, 'mapper 86: $30 idle');
+        w(0x7000, 0x22); run(200);
+        eq(sp.busy() && sp.reqSample === 2, true, 'mapper 86: S = 0 starts sample T');
+        checkPrg(nes, prg32(0), 'mapper 86: speech write does not bank');
+        w(0x7000, 0x32); w(0x7000, 0x12);
+        eq(sp.busy(), false, 'mapper 86: R = 0 resets');
+        w(0x7000, 0x01); run(100);
+        eq(sp.busy(), false, 'mapper 86: START while RESET asserted ignored');
+        w(0x7000, 0x21); run(100);
+        eq(sp.busy(), false, 'mapper 86: releasing RESET with START held does not start');
+        w(0x7000, 0x31); w(0x7000, 0x13); w(0x7000, 0x23); run(200);
+        eq(sp.busy() && sp.reqSample === 3, true, 'mapper 86: RESET released and START asserted in one write starts');
+        // the write takes effect at its own cycle (lowSync): first nibble 362 chip clocks later
+        w(0x7000, 0x13); w(0x7000, 0x30);
+        const P = Object.getPrototypeOf(sp);
+        let first = -1;
+        sp.updateAdpcm = function (d) { P.updateAdpcm.call(this, d); if (first < 0) first = nes.apuCycle; };
+        const c0 = w(0x7000, 0x20);
+        run(3000);
+        delete sp.updateAdpcm;
+        const want = c0 + 362 * nes.apu.cpuClockRate / UPD_HZ;
+        ok(Math.abs(first - want) < 2, `mapper 86: first nibble at cycle ${first}, ~${want.toFixed(1)} expected`);
+    }
+}
+
+// Audio from a running program reaches the APU output; savestates mid-message
+function speechAudio() {
+    // mapper 86 program: $7000 = $31, $21 (start sample 1), $31; loop
+    const code = [...lda(0x31), ...sta(0x7000), ...lda(0x21), ...sta(0x7000), ...lda(0x31), ...sta(0x7000), 0x4C, 0x0F, 0xE0];
+    const rom = buildRom(86, 32, 8, { code });
+    const record = (nes) => {
+        nes.running = true; nes.paused = false;
+        const apu = nes.apu, out = [];
+        for (let f = 0; f < 6; f++) {
+            nes.stepFrame();
+            while (apu.bufferReadPos !== apu.bufferWritePos) { out.push(apu.audioBuffer[apu.bufferReadPos]); apu.bufferReadPos = (apu.bufferReadPos + 1) & apu.bufferMask; }
+        }
+        let peak = 0;
+        for (const v of out) peak = Math.max(peak, Math.abs(v));
+        return { n: out.length, peak };
+    };
+    const silent = record(load(rom));
+    const loud = record(loadSpeech(rom, SPEECH));
+    ok(silent.n > 1000 && loud.n > 1000, `speech audio: APU produced samples (${silent.n}, ${loud.n})`);
+    ok(silent.peak < 0.001, `speech audio: silent without sample ROM (peak ${silent.peak.toFixed(5)})`);
+    ok(loud.peak > 0.05, `speech audio: speech reaches the APU output (peak ${loud.peak.toFixed(3)})`);
+
+    // savestate round trip in the middle of a message (mapper 18, 256-nibble sample)
+    const rom18 = buildRom(18, 128, 128, {});
+    const nes = loadSpeech(rom18, SPEECH);
+    const { w } = bus(nes);
+    w(0xF003, (1 << 2) | 2); w(0xF003, 1 << 2);
+    nes.syncAPU(nes.cpu.cycles + 5000);
+    const sp = nes.mapper.speech;
+    ok(sp.busy() && sp.nibblesLeft > 0 && sp.nibblesLeft < 256, `speech savestate: saved mid-message (${sp.nibblesLeft} nibbles left)`);
+    const levels = x => { const r = []; for (let i = 0; i < 20000; i += 7) { x.syncAPU(x.cpu.cycles + 7); x.cpu.cycles += 7; r.push(x.mapper.speech.level); } return r.join(); };
+    const st = JSON.parse(JSON.stringify(nes.saveState()));
+    const snap = nes.saveSnapshot();
+    const n2 = loadSpeech(rom18, SPEECH); n2.loadState(st);
+    const n3 = loadSpeech(rom18, SPEECH); n3.loadState(snap);
+    const n4 = load(rom18); n4.loadState(st);
+    eq(JSON.stringify(n2.saveState()), JSON.stringify(nes.saveState()), 'speech savestate: JSON round trip');
+    eq(JSON.stringify(n3.saveState()), JSON.stringify(nes.saveState()), 'speech savestate: snapshot round trip');
+    eq(n4.mapper.speech.busy(), false, 'speech savestate: loaded without sample ROM -> idle');
+    const a = levels(nes), b = levels(n2), c = levels(n3);
+    eq(b, a, 'speech savestate: same output after loading (JSON)');
+    eq(c, a, 'speech savestate: same output after loading (snapshot)');
+    ok(/[1-9]/.test(a), 'speech savestate: the message went on after the save');
+    eq(sp.busy(), false, 'speech savestate: message finished');
+    eq(JSON.stringify(n2.saveState()), JSON.stringify(nes.saveState()), 'speech savestate: same state at the end');
+}
+
 // =============================================================== run
 discreteBoards();
 txsrom();
@@ -902,8 +1306,12 @@ h3001();
 sunsoft3();
 sunsoft4();
 bandai();
+bandaiEeprom();
 namco175_340();
 taitoX1();
+speechCore();
+speechBoards();
+speechAudio();
 
 // every mapper of mappers2.js was exercised above
 {

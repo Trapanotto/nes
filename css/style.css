@@ -668,6 +668,11 @@ body.drop-target .main-layout {
     color: #8c8;
 }
 
+/* speech chip (mappers 18 / 86): narrow button that removes the game's sample ROM */
+.sys-btn.speech-remove {
+    flex: 0 0 auto;
+}
+
 /* ---- comfort features: slots, volume, fast-forward / rewind, dialogs ---- */
 .sys-btn:focus-visible,
 .file-btn:focus-visible,
