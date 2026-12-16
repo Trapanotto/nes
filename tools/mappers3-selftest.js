@@ -238,8 +238,8 @@ function jaleco() {
         w(0x8003, 0x20); run(200);
         eq(sp.busy() && sp.reqSample === 3, true, `${tag}: S = 0 starts the sample of A4-A0 (3)`);
         checkPrg(nes, id === 72 ? prg16(0, 7) : prg16(0, 0), `${tag}: speech write does not bank`);
-        w(0x8003, 0x10); eq(sp.busy(), false, `${tag}: R = 0 resets`);
-        w(0x8001, 0x30); w(0x9FE2, 0x20); run(200);
+        w(0x8003, 0x10); run(40); eq(sp.busy(), false, `${tag}: R = 0 resets`);
+        w(0x8001, 0x30); run(30); w(0x9FE2, 0x20); run(200);
         eq(sp.reqSample, 2, `${tag}: sample number from A4-A0 of $9FE2`);
         run(20000);
         eq(sp.busy(), false, `${tag}: message ends`);
@@ -605,7 +605,27 @@ function datach() {
         for (const bad of ['4006381333932', '400638133393', '96385075', '9638507', 'ABCDEFGH', '']) {
             eq(nes.inputBarcode(bad), false, `Datach barcode: '${bad}' rejected`);
         }
+        for (const bad of ['04252615', '24252614', '0425261', '042100005264']) {
+            eq(nes.inputBarcode(bad, 'upce'), false, `Datach barcode: UPC-E '${bad}' rejected`);
+        }
+        eq(nes.inputBarcode('042100005265'), false, 'Datach barcode: UPC-A with a wrong check digit rejected');
         eq(nes.mapper.barcodeBits.length, 0, 'Datach barcode: nothing loaded by rejected codes');
+        const shown = () => Array.from(nes.mapper.barcodeBits, v => v ? '1' : '0').join('');
+        // UPC-A = EAN-13 with a leading 0; its UPC-E form 0 425261 4 (check digit 4: even, odd, even, even, odd, odd)
+        eq(nes.inputBarcode('042100005264'), true, 'Datach barcode: UPC-A accepted');
+        eq(shown(), expectedStream('0042100005264'), 'Datach barcode: UPC-A = EAN-13 with a leading 0');
+        const upce = par => '1'.repeat(33) + ('101' + [4, 2, 5, 2, 6, 1].map((k, i) => (par[i] === 'E' ? EAN_B : EAN_A)[k]).join('') + '010101')
+            .replace(/[01]/g, b => b === '1' ? '0' : '1') + '1'.repeat(32);
+        eq(nes.inputBarcode('04252614', 'upce'), true, 'Datach barcode: UPC-E accepted');
+        eq(shown(), upce('EOEEOO'), 'Datach barcode: UPC-E, number system 0');
+        // number system 1: UPC-A 1 42100 00526 1, parity of check digit 1 (EEOEOO) inverted
+        eq(nes.inputBarcode('14252611', 'upce'), true, 'Datach barcode: UPC-E, number system 1 accepted');
+        eq(shown(), upce('OOEOEE'), 'Datach barcode: UPC-E, number system 1');
+        // the other expansions (last digit 3, 4, 5-9)
+        const C = nes.mapper.constructor;
+        eq(C.upceExpand('01234530'), '012300000450', 'UPC-E ...3');
+        eq(C.upceExpand('01234540'), '012340000050', 'UPC-E ...4');
+        eq(C.upceExpand('01234570'), '012345000070', 'UPC-E ...7');
         // savestate in the middle of a scan
         nes.cpu.cycles = 5000;
         nes.inputBarcode('4902030187590');

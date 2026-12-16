@@ -832,7 +832,7 @@ function netplayStarted(session, resync) {
     setNetplayStatus(`Verbunden. Du bist ${who}.`);
     showOsd('NETPLAY: ' + who, 2500);
     // the debugger could step frames outside the lockstep, the cheats list is set aside: close them too
-    for (const id of ['dlg-netplay', 'dlg-debug', 'dlg-cheats']) closeDialog(id);
+    for (const id of ['dlg-netplay', 'dlg-debug', 'dlg-cheats', 'dlg-more']) closeDialog(id);
 }
 
 function netplayEnded(why, session) {

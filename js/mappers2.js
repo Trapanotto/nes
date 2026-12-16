@@ -766,6 +766,13 @@
     //   region) into chip clocks.  As in MAME it only counts while busy.
     //   Without a sample ROM START is ignored: the chip stays idle (not busy)
     //   and silent.  BUSY is not readable by the CPU on these boards.
+    //   Line timing (not in MAME; NESdev wiki, mappers 18 / 72 / 86), counted in
+    //   CPU cycles: RESET acts once it has been asserted for 34 cycles (19 us), a
+    //   shorter pulse does nothing; START is ignored until 23 cycles after RESET
+    //   was released.  Own assumption: a START still asserted at that point then
+    //   starts the sample (games that release RESET and assert START in one write).
+    //   Left out: a START held past the end of a sample starting a random one
+    //   (wiki, mapper 18 only).
     //   Output: 0 while idle, else the ADPCM accumulator (int16, unclamped
     //   as in MAME; the real DAC has 9 bits) times UPD7756_UNIT.
     // ========================================================================
@@ -788,6 +795,7 @@
         6, 20, 36, 54, 76, 104, 144, 214, -6, -20, -36, -54, -76, -104, -144, -214]);
     const UPD7756_STATE = new Int8Array([-1, -1, 0, 0, 1, 2, 2, 3, -1, -1, 0, 0, 1, 2, 2, 3]);
     const UPD7756_CLOCK = 640000;
+    const UPD7756_RESET_HOLD = 34, UPD7756_START_LOCK = 23;     // CPU cycles
     // Mixer level per accumulator step.  Not measured: full scale of the
     // 9-bit DAC (+-256) = +-0.25, about 1.7 APU pulses at volume 15.
     const UPD7756_UNIT = 1 / 1024;
@@ -804,6 +812,8 @@
         // Lines high (RESET / START not asserted), as MAME's constructor
         powerOn() {
             this.fifoIn = 0; this.resetLine = 1; this.startLine = 1;
+            this.resetHold = 0;          // CPU cycles until an asserted RESET acts
+            this.startLock = 0;          // CPU cycles until START is accepted after RESET
             this.deviceReset();
         }
         // MAME device_reset (upd775x + upd7756: DRQ low)
@@ -817,6 +827,7 @@
         }
         // Sample ROM (Uint8Array or null); the chip starts idle
         setRom(bytes) {
+            this.resetHold = 0; this.startLock = 0;
             this.rom = bytes && bytes.length ? new Uint8Array(bytes) : null;
             this.deviceReset();
         }
@@ -825,17 +836,27 @@
 
         // ---- lines (MAME port_w / reset_w / start_w, applied at once) ----
         writePort(v) { this.fifoIn = v & 0xFF; }
-        // level 0 = asserted; a falling edge resets the chip
+        // level 0 = asserted; resets the chip after UPD7756_RESET_HOLD cycles (lineClock)
         setReset(level) {
             const old = this.resetLine;
             this.resetLine = level ? 1 : 0;
-            if (old && !this.resetLine) this.deviceReset();
+            if (!this.rom || old === this.resetLine) return;
+            if (old) { this.resetHold = UPD7756_RESET_HOLD; this.startLock = 0; }
+            else { this.resetHold = 0; this.startLock = UPD7756_START_LOCK; }
         }
         // a falling edge while idle and out of reset starts sample fifoIn
         setStart(level) {
             const old = this.startLine;
             this.startLine = level ? 1 : 0;
-            if (this.state === UPD_IDLE && old && !this.startLine && this.resetLine && this.rom) this.state = UPD_START;
+            if (old && !this.startLine && this.startLock === 0) this.tryStart();
+        }
+        tryStart() {
+            if (this.state === UPD_IDLE && !this.startLine && this.resetLine && this.rom) this.state = UPD_START;
+        }
+        // one CPU cycle of the RESET / START line timers
+        lineClock() {
+            if (this.resetHold > 0 && --this.resetHold === 0) this.deviceReset();
+            if (this.startLock > 0 && --this.startLock === 0) this.tryStart();
         }
 
         updateAdpcm(d) {
@@ -958,6 +979,14 @@
         // next state (a negative count, MAME's postDrqClocks < 0, is carried
         // into the next state as MAME's sound_stream_update does).
         clock(n, cpuHz) {
+            while (n > 0 && (this.resetHold | this.startLock) !== 0) {
+                this.chipClock(1, cpuHz);
+                this.lineClock();
+                n--;
+            }
+            if (n > 0) this.chipClock(n, cpuHz);
+        }
+        chipClock(n, cpuHz) {
             if (this.state === UPD_IDLE) return;
             let ph = this.phase + n * UPD7756_CLOCK;
             if (ph < cpuHz) { this.phase = ph; return; }
@@ -989,7 +1018,7 @@
             this.level = this.state === UPD_IDLE ? 0 : this.sample * UPD7756_UNIT;
         }
     }
-    Upd7756.KEYS = { fifoIn: 0xFF, resetLine: 1, startLine: 1, drq: 1, state: 0x0F, clocksLeft: -1,
+    Upd7756.KEYS = { fifoIn: 0xFF, resetLine: 1, startLine: 1, resetHold: 0x3F, startLock: 0x1F, drq: 1, state: 0x0F, clocksLeft: -1,
         nibblesLeft: 0x1FF, repeatCount: 0x0F, postDrqState: 0x0F, postDrqClocks: -1, reqSample: 0xFF,
         lastSample: 0xFF, blockHeader: 0xFF, sampleRate: 0x7F, firstValidHeader: 1, offset: 0x1FFFF,
         repeatOffset: 0x1FFFF, adpcmState: 0x0F, adpcmData: 0xFF, sample: -1, phase: -1 };
@@ -1848,18 +1877,24 @@
     // when present - one .sav, not the two files the wiki suggests.
     // Barcode reader (timing and bit stream per Mesen2 DatachBarcodeReader,
     // which matches FCEUX; the wiki gives none): inputBarcode(digits) with 8
-    // (EAN-8) or 13 (EAN-13) digits and a valid check digit starts the scan at
+    // (EAN-8), 13 (EAN-13) or 12 (UPC-A = EAN-13 with a leading 0) digits, or
+    // inputBarcode(digits, 'upce') with 8 (UPC-E: number system 0 / 1, six
+    // digits, check digit), and a valid check digit starts the scan at
     // the current CPU cycle; every 1000 CPU cycles the next element appears on
     // bit 3: 1 = light (space), 0 = dark (bar): 33 x light, guard 101, the
     // digits (EAN-13: digit 1 picks the L/G parity of digits 2-7; EAN-8: four
     // L digits), centre 01010, the right-hand R digits incl. the check digit,
-    // guard 101, 32 x light; afterwards (and before any scan) bit 3 reads 0.
+    // guard 101, 32 x light (UPC-E: guard 101, six digits whose L/G parity
+    // encodes number system and check digit, end guard 010101); afterwards (and before any scan) bit 3 reads 0.
     // Left out: the X24C01 bit order follows the existing port (LSB first, see
     // BandaiEeprom; the wiki says the chip is MSB first and the game sends LSB
-    // first - only the byte order inside the .sav differs); UPC-A/E input forms.
+    // first - only the byte order inside the .sav differs).  No source says which symbologies the games accept
+    // (Mesen2 offers EAN-8 / EAN-13 only).
     // ------------------------------------------------------------------------
     const EAN_L = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
     const EAN_PARITY = ['LLLLLL', 'LLGLGG', 'LLGGLG', 'LLGGGL', 'LGLLGG', 'LGGLLG', 'LGGGLL', 'LGLGLG', 'LGLGGL', 'LGGLGL'];
+    // UPC-E parity for number system 0 by check digit (number system 1: L and G swapped)
+    const UPCE_PARITY = ['GGGLLL', 'GGLGLL', 'GGLLGL', 'GGLLLG', 'GLGGLL', 'GLLGGL', 'GLLLGG', 'GLGLGL', 'GLGLLG', 'GLLGLG'];
     class Mapper157 extends MapperBandai {
         constructor(nes) {
             super(nes, 157);
@@ -1891,9 +1926,36 @@
             for (let i = 0; i < d.length; i++) sum += d[i] * ((d.length - i) & 1 ? 3 : 1);
             return (10 - sum % 10) % 10;
         }
-        // The element stream for an 8- or 13-digit code (string), or null if invalid
-        static barcodeStream(text) {
-            const s = String(text);
+        // UPC-E (8 digits) -> the 12 digits of its UPC-A code (check digit as given), or null
+        static upceExpand(s) {
+            if (!/^[01]\d{7}$/.test(s)) return null;
+            const d = s.slice(1, 7), x = d[5];
+            const body = x <= '2' ? d.slice(0, 2) + x + '0000' + d.slice(2, 5) :
+                x === '3' ? d.slice(0, 3) + '00000' + d.slice(3, 5) :
+                    x === '4' ? d.slice(0, 4) + '00000' + d[4] : d.slice(0, 5) + '0000' + x;
+            return s[0] + body + s[7];
+        }
+        static elements(m) {                                    // modules -> reader elements with the light margins
+            const out = new Uint8Array(33 + m.length + 32).fill(8);
+            for (let i = 0; i < m.length; i++) out[33 + i] = m[i] === '1' ? 0 : 8;
+            return out;
+        }
+        static upceStream(s) {
+            const a = Mapper157.upceExpand(s);
+            if (!a || Mapper157.barcodeStream(a) === null) return null;     // wrong check digit
+            const R = k => EAN_L[k].replace(/./g, b => b === '1' ? '0' : '1');
+            let m = '101';
+            for (let i = 0; i < 6; i++) {
+                const k = +s[i + 1], even = (UPCE_PARITY[+s[7]][i] === 'G') === (s[0] === '0');
+                m += even ? R(k).split('').reverse().join('') : EAN_L[k];
+            }
+            return Mapper157.elements(m + '010101');
+        }
+        // The element stream for an 8-, 12- or 13-digit code (string), or null if invalid
+        static barcodeStream(text, kind) {
+            let s = String(text);
+            if (kind === 'upce') return Mapper157.upceStream(s);
+            if (/^\d{12}$/.test(s)) s = '0' + s;                // UPC-A
             if (!/^(\d{8}|\d{13})$/.test(s)) return null;
             const d = Array.from(s, c => c.charCodeAt(0) - 48);
             if (Mapper157.eanCheckDigit(d.slice(0, -1)) !== d[d.length - 1]) return null;
@@ -1911,13 +1973,11 @@
                 for (let i = 4; i < 8; i++) m += R(d[i]);
             }
             m += '101';
-            const out = new Uint8Array(33 + m.length + 32).fill(8);
-            for (let i = 0; i < m.length; i++) out[33 + i] = m[i] === '1' ? 0 : 8;
-            return out;
+            return Mapper157.elements(m);
         }
-        // Barcode reader: starts reading `digits` (8 or 13 characters) now; false if invalid
-        inputBarcode(digits) {
-            const bits = Mapper157.barcodeStream(digits);
+        // Barcode reader: starts reading `digits` now; false if invalid
+        inputBarcode(digits, kind) {
+            const bits = Mapper157.barcodeStream(digits, kind);
             if (!bits) return false;
             this.barcodeBits = bits;
             this.barcodeStart = this.nes && this.nes.cpu ? this.nes.cpu.cycles : 0;

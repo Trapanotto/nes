@@ -18,6 +18,7 @@
             <button id="btn-saves-mobile" class="file-btn mobile header-btn" title="Spielstände">💾</button>
             <button id="btn-settings-mobile" class="file-btn mobile header-btn" title="Einstellungen">⚙</button>
             <button id="btn-netplay-mobile" class="file-btn mobile header-btn" title="Netplay: zu zweit über das Internet spielen">⇄</button>
+            <button id="btn-more-mobile" class="file-btn mobile header-btn" title="Mehr: Cheats, Debugger, Screenshot, Aufnahme" aria-label="Mehr">⋯</button>
         </div>
 
         <div class="screen-column">
@@ -325,15 +326,41 @@
         </div>
     </dialog>
 
-    <!-- Datach barcode reader: EAN-13 / EAN-8 digits -->
+    <!-- Mobile: the sidebar functions without a button of their own in the mobile layout -->
+    <dialog id="dlg-more" class="nes-dialog" aria-labelledby="dlg-more-title">
+        <div class="dlg-head">
+            <span class="dlg-title" id="dlg-more-title">MEHR</span>
+            <button id="dlg-more-close" class="sys-btn dlg-close" title="Schließen (ESC)" aria-label="Schließen">✕</button>
+        </div>
+        <div class="dlg-body">
+            <div class="sys-btn-row">
+                <button id="btn-cheats-mobile" class="sys-btn">CHEATS</button>
+                <button id="btn-debug-mobile" class="sys-btn">DEBUGGER</button>
+            </div>
+            <div class="sys-btn-row" style="margin-top: 10px;">
+                <button id="btn-screenshot-mobile" class="sys-btn">SCREENSHOT</button>
+                <button id="btn-record-mobile" class="sys-btn">● AUFNAHME</button>
+            </div>
+            <div class="sys-btn-row" style="margin-top: 10px;">
+                <button id="btn-barcode-mobile" class="sys-btn hidden">STRICHCODE</button>
+                <button id="btn-speech-mobile" class="sys-btn hidden">SPRACH-ROM</button>
+            </div>
+        </div>
+    </dialog>
+
+    <!-- Datach barcode reader: EAN-13 / EAN-8 / UPC digits -->
     <dialog id="dlg-barcode" class="nes-dialog" aria-labelledby="dlg-barcode-title">
         <div class="dlg-head">
             <span class="dlg-title" id="dlg-barcode-title">STRICHCODE</span>
             <button id="dlg-barcode-close" class="sys-btn dlg-close" title="Schließen (ESC)" aria-label="Schließen">✕</button>
         </div>
         <div class="dlg-body">
-            <p class="dlg-note">Die 13 oder 8 Ziffern unter dem Strichcode (EAN-13 / EAN-8, mit Prüfziffer). Der Code wird durch den Leser gezogen, sobald das Spiel weiterläuft.</p>
+            <p class="dlg-note">Alle Ziffern unter dem Strichcode, mit Prüfziffer: EAN-13, EAN-8, UPC-A (12 Ziffern) oder UPC-E (8 Ziffern). Der Code wird durch den Leser gezogen, sobald das Spiel weiterläuft.</p>
             <div class="cheat-add">
+                <select id="barcode-kind" class="sys-btn opt-select" aria-label="Art des Strichcodes">
+                    <option value="ean" selected>EAN / UPC-A</option>
+                    <option value="upce">UPC-E</option>
+                </select>
                 <input type="text" id="barcode-digits" class="cheat-input" placeholder="ZIFFERN" maxlength="20" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="Ziffern">
                 <button id="btn-barcode-scan" class="sys-btn">EINLESEN</button>
             </div>

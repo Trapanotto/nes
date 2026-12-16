@@ -105,7 +105,7 @@ Dazu kommen aus `js/mappers2.js`: 13, 16 und 159 (Bandai FCG), 18 (Jaleco SS8800
 88, 89, 93, 94, 95, 97, 118 (TxSROM), 119 (TQROM), 140, 152, 154, 180, 184, 185, 210 (Namco 175/340), 232.
 Weitere lizenzierte Platinen: 37 und 47 (MMC3-Sammelmodule), 72 und 92 (Jaleco, mit Sprachchip), 77 (Irem), 96 (Oeka
 Kids), 153 (Bandai mit Batterie-RAM), 155 (MMC1A), 157 (Bandai Datach) und 207 (Taito X1-005). Bei Datach-Spielen
-öffnet **STRICHCODE** eine Eingabe für EAN-13- oder EAN-8-Codes, die dem Spiel wie vom Lesegerät zugespielt werden.
+öffnet **STRICHCODE** eine Eingabe für EAN-13-, EAN-8-, UPC-A- oder UPC-E-Codes, die dem Spiel wie vom Lesegerät zugespielt werden.
 
 Für Homebrew (`js/mappers4.js`): 28 (Action 53), 30 (UNROM 512), 31, 111 (GTROM) und 218 (Magic Floor). Bei 30 und
 111 wird selbst beschriebener Flash-Speicher wie ein Battery Save abgelegt (höchstens 16 geänderte 4-KB-Sektoren).
@@ -147,6 +147,8 @@ und stehen nicht in Spielständen.
 
 **Aufnahme:** **F9** speichert das aktuelle Bild als PNG, **F8** nimmt Bild und Ton als WebM auf (wo der Browser
 `MediaRecorder` anbietet).
+
+In der mobilen Ansicht liegen Cheats, Debugger, Screenshot, Aufnahme, Strichcode und Sprach-ROM hinter dem Knopf **⋯**.
 
 **Debugger (F6):** Register, Disassembler, Einzelschritt (S), Bildschritt (N), Weiter (C), Breakpoints, Speicheransicht
 und PPU-Ansichten (Pattern-Tabellen, Nametables, Paletten, Sprites). Das Spiel bleibt nach dem Schließen pausiert,

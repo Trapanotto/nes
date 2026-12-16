@@ -146,9 +146,9 @@ class FakeNES {
     }
     // ---- Datach barcode reader of mapper 157 (same API as js/nes.js) ----
     hasBarcodeReader() { return this.barcodeReader === true; }
-    inputBarcode(digits) {
+    inputBarcode(digits, kind) {
         if (!this.hasBarcodeReader()) return false;
-        this.barcodes.push(String(digits));
+        this.barcodes.push(String(digits) + (kind === 'upce' ? ' upce' : ''));
         return true;
     }
     isFDS() { return !!this.fds; }
@@ -1040,7 +1040,7 @@ test('barcode: STRICHCODE only for mapper 157; the dialog validates length, digi
     const tryCode = (text) => { input.value = text; env.click('btn-barcode-scan'); return msg.textContent; };
     assert.match(tryCode(''), /^Bitte die Ziffern/);
     assert.match(tryCode('49012A4567894'), /^Nur Ziffern/);
-    assert.match(tryCode('123456789'), /^13 oder 8 Ziffern nötig, eingegeben: 9/);
+    assert.match(tryCode('123456789'), /^13, 12 oder 8 Ziffern nötig, eingegeben: 9/);
     assert.match(tryCode('4006381333932'), /^Prüfziffer falsch: die letzte Ziffer müsste 1 sein/);
     assert.match(tryCode('96385075'), /^Prüfziffer falsch: die letzte Ziffer müsste 4 sein/);
     assert.strictEqual(msg.classList.contains('error'), true);
@@ -1063,8 +1063,52 @@ test('barcode: STRICHCODE only for mapper 157; the dialog validates length, digi
     assert.deepStrictEqual(nes.barcodes, ['4006381333931', '96385074']);
     assert.strictEqual(dlg.open, false);
 
+    // UPC-A (12 digits) and UPC-E (8 digits, own choice in the list)
+    env.click('btn-barcode');
+    input.value = '0 42100 00526 4';
+    env.click('btn-barcode-scan');
+    env.click('btn-barcode');
+    env.el('barcode-kind').value = 'upce';
+    assert.match(tryCode('0425261'), /^UPC-E: 8 Ziffern nötig, eingegeben: 7/);
+    assert.match(tryCode('94252614'), /^UPC-E beginnt mit 0 oder 1/);
+    assert.match(tryCode('04252615'), /^Prüfziffer falsch: die letzte Ziffer müsste 4 sein/);
+    input.value = '0 425261 4';
+    env.click('btn-barcode-scan');
+    assert.deepStrictEqual(nes.barcodes.slice(2), ['042100005264', '04252614 upce']);
+    assert.strictEqual(dlg.open, false);
+
     env.load(makeRom(2, false), 'plain2.nes');
     assert.strictEqual(btn.classList.contains('hidden'), true, 'hidden again for the next game');
+});
+
+test('mobile: MEHR offers cheats, debugger, screenshot, recording and the board buttons', () => {
+    const env = createEnv();
+    env.tick(0);
+    env.click('btn-more-mobile');
+    assert.strictEqual(env.el('dlg-more').open, true);
+    assert.strictEqual(env.el('btn-cheats-mobile').disabled, true, 'disabled without a game, like the sidebar button');
+    assert.strictEqual(env.el('btn-barcode-mobile').classList.contains('hidden'), true);
+    env.click('dlg-more-close');
+    env.load(makeMapperRom(157, 5), 'datach.nes');
+    for (const [id, dlg] of [['btn-cheats', 'dlg-cheats'], ['btn-debug', 'dlg-debug'], ['btn-barcode', 'dlg-barcode']]) {
+        env.click('btn-more-mobile');
+        assert.strictEqual(env.el(id + '-mobile').disabled, false);
+        assert.strictEqual(env.el(id + '-mobile').classList.contains('hidden'), false);
+        env.click(id + '-mobile');
+        assert.strictEqual(env.el('dlg-more').open, false, id + ': MEHR closed');
+        assert.strictEqual(env.el(dlg).open, true, id + ': ' + dlg + ' opened');
+        env.click(dlg + '-close');
+    }
+    let shots = 0, records = 0;
+    env.el('btn-screenshot').addEventListener('click', () => shots++);
+    env.el('btn-record').addEventListener('click', () => records++);
+    env.click('btn-more-mobile');
+    assert.strictEqual(env.el('btn-record-mobile').textContent, env.el('btn-record').textContent);
+    env.click('btn-screenshot-mobile');
+    env.click('btn-more-mobile');
+    assert.strictEqual(env.el('btn-speech-mobile').classList.contains('hidden'), true, 'no speech chip on this board');
+    env.click('dlg-more-close');
+    assert.deepStrictEqual([shots, records], [1, 0]);
 });
 
 test('barcode: typing digits in the dialog does not press game buttons; ESC-style close resumes', () => {

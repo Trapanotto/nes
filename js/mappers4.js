@@ -367,8 +367,9 @@
     // go to the SST39SF040 (FlashChip above; chip address = bank << 14 | A13-A0)
     // and in software ID mode reads of $8000-$FFFF return the ID.  The changed
     // sectors persist through `batteryExtra` (format at FlashChip) and savestates.
-    // Left out: the LED register; the four-screen scratch RAM at $3000-$3EFF
-    // (the PPU mirrors it to $2000-$2EFF; needs a core change); CHR ROM in the
+    // Four-screen: $3000-$3EFF is separate scratch RAM = RAM $7000-$7EFF (ntHigh;
+    // the wiki names the RAM but not its address, this is the straight wiring).
+    // Left out: the LED register; CHR ROM in the
     // file is ignored (the board has none); the CHR RAM size of NES 2.0 headers
     // (always 32 KB); real flash timing.
     // ------------------------------------------------------------------------
@@ -384,6 +385,7 @@
             this.ntMem = null;
             this.ntMap = new Int32Array(4);
             this.ntReadOnly = 0;
+            this.ntHigh = 0;
         }
         load(prgRom, chrRom, mirroring, fourScreen) {
             const sub = this.submapper | 0, bat = !!this.battery;
@@ -417,6 +419,7 @@
                 case 3: this.mirroring = (reg & 0x80) ? 1 : 0; break;
                 case 2:
                     for (let i = 0; i < 4; i++) this.ntMap[i] = 4096 + 0x6000 + (i << 10);
+                    this.ntHigh = 4096 + 0x7000;
                     this.mirroring = 5;
                     nametablesChanged(this);
                     break;
@@ -505,9 +508,9 @@
     // unlock addresses), reads of $8000-$FFFF return the ID in software ID mode.
     // Always a "battery" board here (the front end persists the changed sectors
     // through `batteryExtra`; format at FlashChip) and in savestates.
-    // Left out: the "bonus RAM" at $3000-$3EFF (the PPU mirrors it to
-    // $2000-$2EFF; needs a core change), CHR ROM in the file (ignored; the board
-    // has none), the GTMP3 serial audio (bit 7), real flash timing.
+    // $3000-$3EFF is separate "bonus RAM", the upper 4 KB of the nametable page
+    // (ntHigh); its last 256 bytes lie under the palette and cannot be written.
+    // Left out: CHR ROM in the file (ignored; the board has none), the GTMP3 serial audio (bit 7), real flash timing.
     // ------------------------------------------------------------------------
     class Mapper111 extends Mapper {
         constructor(nes) {
@@ -519,6 +522,7 @@
             this.ntMem = null;
             this.ntMap = new Int32Array(4);
             this.ntReadOnly = 0;
+            this.ntHigh = 0;
         }
         load(prgRom, chrRom, mirroring, fourScreen) {
             this.chrRam = new Uint8Array(16384);
@@ -538,6 +542,7 @@
             this.setChr8((reg >> 4) & 1);
             const base = 4096 + ((reg >> 5) & 1) * 8192;
             for (let i = 0; i < 4; i++) this.ntMap[i] = base + (i << 10);
+            this.ntHigh = base + 4096;
             this.mirroring = 5;
             nametablesChanged(this);
         }

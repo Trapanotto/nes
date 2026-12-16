@@ -53,6 +53,7 @@ Known gaps:
 - FDS: no DRAM refresh watchdog IRQ ($4030 bit 1); simplified drive motor model; no 4x envelope speed ($4083 bit 7).
 
 ## Optional mapper hooks
+- `ntHigh`: with mirroring 5, offset in `ntMem` of 4 KB of separate RAM at PPU $3000-$3FFF instead of the mirror of $2000-$2EFF (mappers 30 four-screen, 111); only $2007 reaches it.
 - `headerFlags6`: set by the core before `load()` to the iNES flags 6 byte, for boards that read header bits 0 and 3 separately (30, 218).
 - `mappers4-selftest.js`: mappers 28, 30, 31, 111, 218 (js/mappers4.js), including the flash chip.
 - Known open point: `test-roms/suite/other/test28.nes` (mapper 28, not in the manifest) stops at "Fail! 2"; its check expects bank 0 at $8000 after $FF is written to the outer bank register over a ROM byte of $00, which only a bus conflict would give, while the wiki documents the board without bus conflicts. Unresolved.

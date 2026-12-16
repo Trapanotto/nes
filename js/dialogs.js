@@ -10,7 +10,9 @@
 
 const DISPLAY_KEY = 'nes_display';
 const DISPLAY_DEFAULTS = { aspect: 'square', integer: false, smooth: false, scanlines: false, overscan: false };
-const DIALOG_IDS = ['dlg-settings', 'dlg-saves', 'dlg-cheats', 'dlg-debug', 'dlg-netplay', 'dlg-barcode'];
+const DIALOG_IDS = ['dlg-settings', 'dlg-saves', 'dlg-cheats', 'dlg-debug', 'dlg-netplay', 'dlg-barcode', 'dlg-more'];
+// "MEHR" dialog of the mobile layout: its buttons press the sidebar button of the same name
+const MORE_BUTTONS = ['btn-cheats', 'btn-debug', 'btn-screenshot', 'btn-record', 'btn-barcode', 'btn-speech'];
 const MODIFIER_CODES = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight'];
 
 let display = Object.assign({}, DISPLAY_DEFAULTS);
@@ -46,6 +48,13 @@ function initDialogs() {
 
     for (const id of ['btn-settings', 'btn-settings-mobile']) $(id).addEventListener('click', () => openDialog('dlg-settings'));
     for (const id of ['btn-saves', 'btn-saves-mobile']) $(id).addEventListener('click', () => openDialog('dlg-saves'));
+    $('btn-more-mobile').addEventListener('click', () => openDialog('dlg-more'));
+    for (const id of MORE_BUTTONS) {
+        $(id + '-mobile').addEventListener('click', () => {
+            closeDialog('dlg-more');
+            $(id === 'btn-speech' ? 'speech-file' : id).click();        // btn-speech is the label of the file input
+        });
+    }
     for (const id of DIALOG_IDS) {
         const dlg = $(id);
         $(id + '-close').addEventListener('click', () => closeDialog(id));
@@ -146,6 +155,8 @@ function openDialog(id) {
         renderNetplayDialog();
     } else if (id === 'dlg-barcode') {
         renderBarcodeDialog();            // js/main.js
+    } else if (id === 'dlg-more') {
+        renderMoreDialog();
     } else {
         renderSavesDialog();
         $('saves-msg').textContent = '';
@@ -153,6 +164,17 @@ function openDialog(id) {
     }
     if (dlg.showModal) dlg.showModal();
     else { dlg.open = true; dlg.setAttribute('open', ''); }
+}
+
+// Label, state and visibility as the sidebar buttons have them right now
+function renderMoreDialog() {
+    for (const id of MORE_BUTTONS) {
+        const from = $(id), to = $(id + '-mobile');
+        to.textContent = from.textContent;
+        to.title = from.title;
+        to.disabled = !!from.disabled;
+        to.classList.toggle('hidden', from.classList.contains('hidden'));
+    }
 }
 
 function closeDialog(id) {

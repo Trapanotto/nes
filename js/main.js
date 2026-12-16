@@ -997,12 +997,28 @@ function updateBarcodeButton() {
     $('btn-barcode').classList.toggle('hidden', !hasBarcodeReader());
 }
 
-// '' for a valid EAN-13 / EAN-8 code (spaces and dashes allowed), else the message to show
-function barcodeError(text) {
-    const d = String(text).replace(/[\s-]/g, '');
+// UPC-E (8 digits) -> the 12 digits of its UPC-A code, whose check digit it carries
+function upceToUpca(s) {
+    const d = s.slice(1, 7), x = d[5];
+    const body = x <= '2' ? d.slice(0, 2) + x + '0000' + d.slice(2, 5) :
+        x === '3' ? d.slice(0, 3) + '00000' + d.slice(3, 5) :
+            x === '4' ? d.slice(0, 4) + '00000' + d[4] : d.slice(0, 5) + '0000' + x;
+    return s[0] + body + s[7];
+}
+
+// '' for a valid EAN-13 / EAN-8 / UPC-A code, or UPC-E with kind 'upce' (spaces and dashes
+// allowed), else the message to show
+function barcodeError(text, kind) {
+    let d = String(text).replace(/[\s-]/g, '');
     if (d === '') return 'Bitte die Ziffern unter dem Strichcode eingeben.';
     if (!/^\d+$/.test(d)) return 'Nur Ziffern eingeben.';
-    if (d.length !== 13 && d.length !== 8) return `13 oder 8 Ziffern nötig, eingegeben: ${d.length}.`;
+    if (kind === 'upce') {
+        if (d.length !== 8) return `UPC-E: 8 Ziffern nötig, eingegeben: ${d.length}.`;
+        if (d[0] > '1') return 'UPC-E beginnt mit 0 oder 1.';
+        d = upceToUpca(d);
+    } else if (d.length !== 13 && d.length !== 12 && d.length !== 8) {
+        return `13, 12 oder 8 Ziffern nötig, eingegeben: ${d.length}.`;
+    }
     let sum = 0;
     for (let i = 0; i < d.length - 1; i++) sum += (d.charCodeAt(i) - 48) * ((d.length - 1 - i) & 1 ? 3 : 1);
     const check = (10 - sum % 10) % 10;
@@ -1036,13 +1052,14 @@ function scanBarcodeFromForm() {
         return;
     }
     const text = $('barcode-digits').value;
-    const err = barcodeError(text);
+    const kind = $('barcode-kind').value === 'upce' ? 'upce' : 'ean';
+    const err = barcodeError(text, kind);
     if (err) {
         setBarcodeMsg(err, true);
         return;
     }
     const digits = text.replace(/[\s-]/g, '');
-    if (!nes.inputBarcode(digits)) {
+    if (!nes.inputBarcode(digits, kind)) {
         setBarcodeMsg('Der Leser hat den Code nicht angenommen.', true);
         return;
     }

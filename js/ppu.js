@@ -69,6 +69,7 @@ class PPU {
         this.ntBase = new Int32Array(4);
         // --- mapper nametable hook (N163; see setNametableMemory) ---
         this.ntMem = this.vram;     // array the ntBase offsets index (vram itself unless a mapper supplies one)
+        this.ntHigh = -1;           // offset in ntMem of separate RAM at $3000-$3FFF (mapper.ntHigh), -1 = mirror of $2000
         this.ntReadOnly = 0;        // bit n: logical nametable n ignores writes (CHR-ROM mapped)
 
         // Output
@@ -148,6 +149,10 @@ class PPU {
     // mapper.ntMap[0..3] (multiples of $400) and mapper.ntReadOnly (bit n set:
     // writes to nametable n are ignored).  The mapper calls nametablesChanged()
     // after changing ntMap / ntReadOnly.  Other mirroring values work as usual.
+    // Optional mapper.ntHigh (with mirroring 5): offset into mem of 4 KB of RAM
+    // of its own at $3000-$3FFF instead of the mirror of $2000-$2EFF (mappers
+    // 30, 111).  Only $2007 reaches it, rendering never fetches there; writes
+    // to $3F00-$3FFF go to the palette only, reads there buffer the RAM byte.
     setNametableMemory(mem) {
         this.vram = mem ? mem.subarray(0, 4096) : new Uint8Array(4096);
         this.ntMem = mem || this.vram;
@@ -283,11 +288,13 @@ class PPU {
         const m = mapper ? mapper.mirroring : 0;
         const nt = this.ntBase;
         this.ntReadOnly = 0;
+        this.ntHigh = -1;
         switch (m) {
             case 5: {                                                               // mapper-defined (see setNametableMemory)
                 const map = mapper.ntMap;
                 nt[0] = map[0]; nt[1] = map[1]; nt[2] = map[2]; nt[3] = map[3];
                 this.ntReadOnly = mapper.ntReadOnly | 0;
+                if (mapper.ntHigh > 0) this.ntHigh = mapper.ntHigh;
                 break;
             }
             case 0: nt[0] = 0; nt[1] = 0; nt[2] = 0x400; nt[3] = 0x400; break;      // horizontal
@@ -302,6 +309,7 @@ class PPU {
     // Maps $2000-$3EFF to an offset into vram
     mirrorAddress(addr) {
         if (this.nes.mapper.mirroring !== this.mirrorMode) this.updateMirroring();
+        if (this.ntHigh >= 0 && (addr & 0x1000) !== 0) return this.ntHigh + (addr & 0xFFF);
         return this.ntBase[(addr >> 10) & 3] | (addr & 0x3FF);
     }
 
@@ -385,7 +393,7 @@ class PPU {
                 } else {
                     // Palette reads are immediate; the buffer gets the nametable byte underneath
                     value = (this.readPalette(v) & 0x3F) | (this.openBusDecay() & 0xC0);
-                    this.dataBuffer = this.ppuRead(v - 0x1000);
+                    this.dataBuffer = this.extMapper !== null ? this.ppuRead(v - 0x1000) : this.ntMem[this.mirrorAddress(v)];
                 }
                 this.dataIncrement();
                 if (this.a12Mapper) this.a12Cpu(this.v);

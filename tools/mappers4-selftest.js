@@ -707,6 +707,11 @@ function mapper30() {
         eq(rd(5), 0x00, 'mapper 30 four-screen: CHR bank 0 is separate RAM');
         wr(0x0007, 0x77); w(0xC000, 3 << 5);
         eq(rd(0x0007), 0x00, 'mapper 30 four-screen: bank 0 / bank 3 separate');
+        // $3000-$3EFF: separate scratch RAM (RAM $7000), no mirror of $2000-$2EFF
+        eq(rd(0x3005), 0x00, 'mapper 30 four-screen: $3005 does not mirror $2005');
+        wr(0x3005, 0x5A); wr(0x3EFF, 0x5B);
+        eq(rd(0x3005), 0x5A, 'mapper 30 four-screen: $3005 keeps its byte'); eq(rd(0x2005), 0x10, 'mapper 30 four-screen: $2005 untouched');
+        w(0xC000, 3 << 5); eq(rd(0x1005), 0x5A, 'mapper 30 four-screen: $3005 = CHR bank 3 $1005'); eq(rd(0x1EFF), 0x5B, 'mapper 30 four-screen: $3EFF = CHR bank 3 $1EFF');
         // the CIRAM of the console is not used: its content does not show up
         const romFour = buildRom(30, 128, 0, R(1, { fourScreen: true, vertical: true }));
         roundTrip(nes, romFour, 'mapper 30 four-screen');
@@ -714,6 +719,7 @@ function mapper30() {
         const nh = load(buildRom(30, 128, 0, R(1)));
         bus(nh).wr(0x2005, 0x99);
         eq(nh.ppu.vram[5], 0x99, 'mapper 30 horizontal: nametable data in CIRAM');
+        eq(bus(nh).rd(0x3005), 0x99, 'mapper 30 horizontal: $3005 mirrors $2005');
     }
 
     // ---- flash
@@ -860,6 +866,29 @@ function mapper111() {
         for (let i = 0; i < 4; i++) eq(b2.rd(0x2000 + i * 0x400 + 0x11), 0x20 * p + 0x10 + i, `mapper 111: nametable ${i} of page ${p}`);
     }
     eq(JSON.stringify([...ntLayout(nes).split(',')]), JSON.stringify(['12', '13', '14', '15']), 'mapper 111 page 1: nametable RAM at the second 8 KB');
+    // bonus RAM at $3000-$3EFF: per page, no mirror of $2000-$2EFF
+    for (let p = 0; p < 2; p++) {
+        b2.w(0x5000, p << 5);
+        eq(b2.rd(0x3011), 0x00, `mapper 111: $3011 of page ${p} does not mirror $2011`);
+        b2.wr(0x3011, 0xC0 + p); b2.wr(0x3EFF, 0xD0 + p);
+        eq(b2.rd(0x2011), 0x20 * p + 0x10, `mapper 111: $2011 of page ${p} untouched`);
+    }
+    for (let p = 0; p < 2; p++) {
+        b2.w(0x5000, p << 5);
+        eq(b2.rd(0x3011), 0xC0 + p, `mapper 111: $3011 of page ${p}`); eq(nes.ppu.ppuRead(0x3EFF), 0xD0 + p, `mapper 111: $3EFF of page ${p}`);
+    }
+    // through $2007, as a game does it; below the palette the last 256 bytes stay unwritten
+    {
+        const x = load(rom), b = bus(x), adr = a => { b.r(0x2002); b.w(0x2006, a >> 8); b.w(0x2006, a & 0xFF); };
+        const data = () => { x.ppu.lastDataRead = -100; return b.r(0x2007); };
+        adr(0x3123); b.w(0x2007, 0x6E); adr(0x2123); b.w(0x2007, 0x11);
+        adr(0x3123); data(); eq(data(), 0x6E, 'mapper 111: $3123 through $2007');
+        adr(0x3F05); b.w(0x2007, 0x2A);
+        eq(x.mapper.ntMem[4096 + 0x1F05], 0x00, 'mapper 111: a palette write does not reach the RAM below');
+        adr(0x3F05); eq(data() & 0x3F, 0x2A, 'mapper 111: palette reads as before');
+        const y = load(rom); y.loadState(JSON.parse(JSON.stringify(x.saveState())));
+        eq(y.ppu.ppuRead(0x3123), 0x6E, 'mapper 111: bonus RAM in the savestate');
+    }
     // nametable RAM is not CHR RAM
     b2.w(0x5000, 0x00); b2.wr(0x0050, 0x9C);
     b2.w(0x5000, 0x20);

@@ -312,7 +312,8 @@ class NES {
     // inputBarcode(digits): an EAN-13 / EAN-8 code (string of 13 or 8 digits with a valid check digit) is
     // swiped through the reader now; false if the board has no reader or the code is invalid.
     hasBarcodeReader() { return !!(this.mapper && typeof this.mapper.inputBarcode === 'function'); }
-    inputBarcode(digits) { return this.hasBarcodeReader() ? this.mapper.inputBarcode(String(digits)) : false; }
+    // 12 digits are UPC-A; kind 'upce' reads 8 digits as UPC-E instead of EAN-8.
+    inputBarcode(digits, kind) { return this.hasBarcodeReader() ? this.mapper.inputBarcode(String(digits), kind) : false; }
 
     isFDS() { return this.mapper instanceof MapperFDS; }
     fdsSideCount() { return this.isFDS() ? this.mapper.sideCount() : 0; }

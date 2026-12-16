@@ -1122,18 +1122,27 @@ function speechCore() {
     // START only on a falling edge while idle and out of reset; RESET stops
     {
         const chip = speechChip(SPEECH);
-        chip.writePort(1); chip.setReset(0); chip.setStart(0);
+        const cyc = n => { for (let i = 0; i < n; i++) chip.clock(1, UPD_HZ); };
+        chip.writePort(1); chip.setReset(0); cyc(34); chip.setStart(0);
         eq(chip.busy(), false, 'uPD7756: START ignored while RESET asserted');
         chip.setReset(1);
-        eq(chip.busy(), false, 'uPD7756: no START edge when RESET is released');
-        chip.setStart(1); chip.setStart(0);
+        chip.setStart(1); cyc(5); chip.setStart(0); cyc(5); chip.setStart(1); cyc(40);
+        eq(chip.busy(), false, 'uPD7756: a START pulse within 23 cycles of releasing RESET is ignored');
+        chip.setStart(0);
         eq(chip.busy(), true, 'uPD7756: START edge starts');
+        chip.setReset(0); cyc(34); chip.setReset(1);
+        cyc(22); eq(chip.busy(), false, 'uPD7756: START held over the release waits (22 cycles)');
+        cyc(1); eq(chip.busy(), true, 'uPD7756: ... and starts after 23 cycles');
         for (let i = 0; i < 1000; i++) chip.clock(1, UPD_HZ);
         chip.writePort(0); chip.setStart(1); chip.setStart(0);
         for (let i = 0; i < 10; i++) chip.clock(1, UPD_HZ);
         eq(chip.reqSample, 1, 'uPD7756: START while busy is ignored');
         ok(chip.sample !== 0 && chip.level !== 0, 'uPD7756: playing');
-        chip.setReset(0);
+        chip.setReset(0); cyc(33); chip.setReset(1); cyc(100);
+        eq(chip.busy() && chip.sample !== 0, true, 'uPD7756: a RESET pulse of 33 cycles does not stop the chip');
+        chip.setReset(0); cyc(33);
+        eq(chip.busy(), true, 'uPD7756: still playing after 33 cycles of RESET');
+        cyc(1);
         eq(chip.busy() || chip.sample !== 0 || chip.level !== 0, false, 'uPD7756: RESET stops the chip');
     }
     // no sample ROM: START ignored, idle, silent
@@ -1186,12 +1195,12 @@ function speechBoards() {
         w(0xF003, 1 << 2);
         w(0xF003, (3 << 2) | 2); run(200);
         eq(sp.reqSample, 1, 'mapper 18: START while busy ignored');
-        w(0xF003, (3 << 2) | 1);
+        w(0xF003, (3 << 2) | 1); run(40);
         eq(sp.busy(), false, 'mapper 18: R = 1 resets');
         w(0xF003, (3 << 2) | 3); run(100);
         eq(sp.busy(), false, 'mapper 18: START while RESET asserted ignored');
-        w(0xF003, (3 << 2) | 2); run(100);
-        eq(sp.busy(), false, 'mapper 18: releasing RESET with START held does not start');
+        w(0xF003, 3 << 2); run(100);
+        eq(sp.busy(), false, 'mapper 18: releasing both lines does not start');
         w(0xF003, 0); w(0xF003, (0x2A << 2) | 2); run(100);
         eq(sp.reqSample, 0x2A, 'mapper 18: 6-bit sample number');
         run(1000);
@@ -1222,16 +1231,16 @@ function speechBoards() {
         w(0x7000, 0x22); run(200);
         eq(sp.busy() && sp.reqSample === 2, true, 'mapper 86: S = 0 starts sample T');
         checkPrg(nes, prg32(0), 'mapper 86: speech write does not bank');
-        w(0x7000, 0x32); w(0x7000, 0x12);
+        w(0x7000, 0x32); w(0x7000, 0x12); run(40);
         eq(sp.busy(), false, 'mapper 86: R = 0 resets');
         w(0x7000, 0x01); run(100);
         eq(sp.busy(), false, 'mapper 86: START while RESET asserted ignored');
-        w(0x7000, 0x21); run(100);
-        eq(sp.busy(), false, 'mapper 86: releasing RESET with START held does not start');
-        w(0x7000, 0x31); w(0x7000, 0x13); w(0x7000, 0x23); run(200);
+        w(0x7000, 0x31); run(100);
+        eq(sp.busy(), false, 'mapper 86: releasing both lines does not start');
+        w(0x7000, 0x13); run(40); w(0x7000, 0x23); run(200);
         eq(sp.busy() && sp.reqSample === 3, true, 'mapper 86: RESET released and START asserted in one write starts');
         // the write takes effect at its own cycle (lowSync): first nibble 362 chip clocks later
-        w(0x7000, 0x13); w(0x7000, 0x30);
+        w(0x7000, 0x13); run(40); w(0x7000, 0x30); run(40);
         const P = Object.getPrototypeOf(sp);
         let first = -1;
         sp.updateAdpcm = function (d) { P.updateAdpcm.call(this, d); if (first < 0) first = nes.apuCycle; };
@@ -1282,6 +1291,18 @@ function speechAudio() {
     eq(JSON.stringify(n2.saveState()), JSON.stringify(nes.saveState()), 'speech savestate: JSON round trip');
     eq(JSON.stringify(n3.saveState()), JSON.stringify(nes.saveState()), 'speech savestate: snapshot round trip');
     eq(n4.mapper.speech.busy(), false, 'speech savestate: loaded without sample ROM -> idle');
+    // saved while the RESET hold time runs
+    {
+        const x = loadSpeech(rom18, SPEECH), b = bus(x);
+        b.w(0xF003, (1 << 2) | 2); x.syncAPU(x.cpu.cycles + 3000); x.cpu.cycles = x.apuCycle;
+        b.w(0xF003, 1); x.syncAPU(x.cpu.cycles + 20); x.cpu.cycles = x.apuCycle;
+        const y = loadSpeech(rom18, SPEECH); y.loadState(JSON.parse(JSON.stringify(x.saveState())));
+        for (const c of [x, y]) {
+            eq(c.mapper.speech.busy(), true, 'speech savestate: RESET not yet effective');
+            c.syncAPU(c.cpu.cycles + 20);
+            eq(c.mapper.speech.busy(), false, 'speech savestate: RESET hold time continues after loading');
+        }
+    }
     const a = levels(nes), b = levels(n2), c = levels(n3);
     eq(b, a, 'speech savestate: same output after loading (JSON)');
     eq(c, a, 'speech savestate: same output after loading (snapshot)');
