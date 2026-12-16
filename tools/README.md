@@ -56,7 +56,7 @@ Known gaps:
 - `ntHigh`: with mirroring 5, offset in `ntMem` of 4 KB of separate RAM at PPU $3000-$3FFF instead of the mirror of $2000-$2EFF (mappers 30 four-screen, 111); only $2007 reaches it.
 - `headerFlags6`: set by the core before `load()` to the iNES flags 6 byte, for boards that read header bits 0 and 3 separately (30, 218).
 - `mappers4-selftest.js`: mappers 28, 30, 31, 111, 218 (js/mappers4.js), including the flash chip.
-- Known open point: `test-roms/suite/other/test28.nes` (mapper 28, not in the manifest) stops at "Fail! 2"; its check expects bank 0 at $8000 after $FF is written to the outer bank register over a ROM byte of $00, which only a bus conflict would give, while the wiki documents the board without bus conflicts. Unresolved.
+- `test-roms/suite/other/test28.nes` (mapper 28, not in the manifest) stops in its pre-check with "Fail! 2". In 32 KB mode the check writes $FF to the outer bank register over a ROM byte of $00 and then wants the first bank at $8000 and the last bank at $C000 at the same time. Both halves switch together in that mode, so neither behaviour passes: without a bus conflict (wiki, this emulator) it fails check 2, with one it fails check 3. Probably a flaw of the test or an older board revision; not settled without its source or real hardware. With the pre-check skipped the program starts and shows the right banks for mode $00 / outer bank $00.
 - `regs6000 = true`: the mapper has registers (not RAM) at $6000-$7FFF; the core then catches up the PPU and the mapper clock before such a write, as it does for $4020-$5FFF and $8000-$FFFF.
 
 The core probes the mapper object for these members (`nes.js` `loadROM`, `ppu.js`). A mapper implements only what it needs.
