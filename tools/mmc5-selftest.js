@@ -277,10 +277,26 @@ function testTimer() {
     // reset stops it
     W(t, 0x520A, 0); W(t, 0x5209, 3); tick(3); ok(line(), 'before reset'); m.reset();
     ok(!line(), 'reset clears the IRQ'); tick(10); ok(!line(), 'reset: timer stopped');
-    // $5207/$5208/$5800-$5BFF: no device, ignored
-    W(t, 0x5207, 0xC3); W(t, 0x5208, 0xC0); W(t, 0x5800, 0x55); W(t, 0x5BFF, 0xAA);
+    // $5800-$5BFF: no device, ignored
+    W(t, 0x5800, 0x55); W(t, 0x5BFF, 0xAA);
     eq(m.readLow(0x5800), -1, '$5800 reads open bus'); eq(m.readLow(0x5BFF), -1, '$5BFF reads open bus');
-    eq(m.readLow(0x5208), -1, '$5208 reads open bus (no pins attached)');
+    // $5207/$5208: pins SL3 (bit 7) / CL3 (bit 6); bits 5-0 of $5208 are open bus, $5207 is write only
+    t.nes.cpu.bus = 0x52;
+    eq(m.readLow(0x5207), -1, '$5207 is write only');
+    eq(m.readLow(0x5208), 0x12, '$5208 after reset: both pins are inputs (outside level 0)');
+    W(t, 0x5208, 0xC0); eq(m.readLow(0x5208), 0x12, 'output level has no effect on an input');
+    m.extPins = 0x40; eq(m.readLow(0x5208), 0x52, 'input CL3 high from outside'); m.extPins = 0;
+    W(t, 0x5207, 0x40); eq(m.readLow(0x5208), 0x92, 'SL3 output high, CL3 input');
+    W(t, 0x5207, 0x80); eq(m.readLow(0x5208), 0x52, 'CL3 output high, SL3 input');
+    W(t, 0x5207, 0x00); eq(m.readLow(0x5208), 0xD2, 'both outputs high');
+    W(t, 0x5208, 0x00); eq(m.readLow(0x5208), 0x12, 'both outputs low');
+    W(t, 0x5207, 0x02); eq(m.readLow(0x5208), 0x92, 'SL3 as write strobe idles high');
+    W(t, 0x5207, 0xC1); eq(m.readLow(0x5208), 0x52, 'CL3 as read strobe idles high, direction ignored');
+    W(t, 0x5207, 0x40); W(t, 0x5208, 0x80);
+    const ps = JSON.parse(JSON.stringify(m.saveState())), pt = make(); pt.nes.cpu.bus = 0;
+    ok(pt.m.loadState(ps), 'pin state accepted'); eq(pt.m.readLow(0x5208), 0x80, 'pin registers survive state');
+    delete ps.regs.pins; ok(pt.m.loadState(ps), 'state without pins accepted'); eq(pt.m.readLow(0x5208), 0, 'state without pins: reset values');
+    m.reset(); eq(m.readLow(0x5208), 0x12, 'reset: pins are inputs again');
     // savestate: running timer and pending flag survive
     const a = make(); W(a, 0x520A, 1); W(a, 0x5209, 0); for (let i = 0; i < 100; i++) a.m.cpuClock(1);
     const b = make(); ok(b.m.loadState(JSON.parse(JSON.stringify(a.m.saveState()))), 'timer state accepted');

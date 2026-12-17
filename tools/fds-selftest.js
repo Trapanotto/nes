@@ -321,11 +321,11 @@ function testRead() {
     n3.cpu.cycles = 60100 + 4100 * 150;
     ok(n3.cpuRead(0x4030) & 0x80, 'transfer flag set (polling, no IRQ)');
     ok(!irq(n3), 'no IRQ with $4025 bit 7 = 0');
-    // motor off -> head back to the start, not ready
+    // motor off -> not ready, the head stays where it is
     wr(n3, 60100 + 4101 * 150, 0x4025, 0x26);
     n3.cpu.cycles = 60100 + 4102 * 150;
     eq(n3.cpuRead(0x4032) & 2, 2, 'motor off: not ready');
-    eq(n3.mapper.pos, 0, 'motor off: head back at the start');
+    ok(n3.mapper.pos > 4000, 'motor off: head stays in the middle of the side');
     // mirroring via $4025 bit 3
     wr(n3, 1e6, 0x4025, 0x2E); eq(n3.mapper.mirroring, 0, '$4025 bit3=1: horizontal mirroring');
     wr(n3, 1e6 + 1, 0x4025, 0x26); eq(n3.mapper.mirroring, 1, '$4025 bit3=0: vertical mirroring');
@@ -338,6 +338,99 @@ function testRead() {
     n4.cpu.cycles = n4.mapper.clock;
     eq(n4.cpuRead(0x4032) & 2, 2, 'end of side: not ready');
     eq(n4.cpuRead(0x4030) & 0x40, 0x40, 'end of side: $4030 bit 6 (end of head)');
+}
+
+// Drive mechanics: return of the head (16 cycles per byte), automatic next pass, scan dropped, motor stopped
+function testDrive() {
+    const SPIN = 50000, RET = 16, pass = len => Math.ceil(len * 448 / 3);
+    const at = (nes, c) => { nes.mapper.advance(c); nes.cpu.cycles = c - 1; };       // reads then see the ticks of all cycles < c
+    const notReady = nes => nes.cpuRead(0x4032) & 2;
+    const start = () => { const n = boot(withHeader([SIDE_A])); wr(n, 10, 0x4023, 0x03); return n; };
+    // one whole pass, then the head returns and the next pass starts with scan still set
+    let nes = start(), m = nes.mapper;
+    const len = m.streams[0].length;
+    wr(nes, 100, 0x4025, 0x25);
+    const begin = 100 + 1 + SPIN, end = begin + pass(len);
+    at(nes, begin - 1); ok(notReady(nes), 'not ready one cycle before the start of the pass');
+    at(nes, begin); ok(!notReady(nes), 'ready when the pass starts');
+    at(nes, end - 1); ok(!notReady(nes), 'ready up to the last byte');
+    at(nes, end); ok(notReady(nes), 'not ready from the end of the side on');
+    eq(nes.cpuRead(0x4030) & 0x40, 0x40, 'end of head flag');
+    at(nes, end + RET * len - 1); ok(notReady(nes), 'not ready while the head returns');
+    at(nes, end + RET * len + 1); ok(!notReady(nes), 'next pass: ready again by itself');
+    eq(nes.cpuRead(0x4030) & 0x40, 0, 'next pass: end of head flag clear');
+    const r = readBlocks(nes, end + RET * len + 1, [56]);
+    eq(r.blocks[0].slice(0, 56).join(), Array.from(SIDE_A.subarray(0, 56)).join(), 'next pass delivers the first block again');
+    // transfers go on past the end (BIOS: truncated file detection)
+    nes = start(); wr(nes, 100, 0x4025, 0x25); at(nes, end - 100000); wr(nes, end - 100000, 0x4025, 0x65);
+    nes.mapper.gapEnded = true;
+    at(nes, end + 1000); nes.cpuRead(0x4031); at(nes, end + 1200); eq(nes.cpuRead(0x4030) & 0x80, 0x80, 'byte transfers continue past the end');
+    // motor stopped at byte ~1000: restart = spin-up + return from there
+    nes = start(); m = nes.mapper; wr(nes, 100, 0x4025, 0x25); at(nes, begin + pass(1000));
+    eq(m.pos, 1000, 'head position after 1000 bytes');
+    let c = begin + pass(1000); wr(nes, c, 0x4025, 0x26); at(nes, c + 500000); eq(m.pos, 1000, 'motor off: the head does not move');
+    c += 500000; wr(nes, c, 0x4025, 0x27); wr(nes, c + 10, 0x4025, 0x25);       // motor on, then scan (BIOS order)
+    at(nes, c + 1 + SPIN + 1000 * RET - 1); ok(notReady(nes), 'restart: not ready while the head returns');
+    at(nes, c + 1 + SPIN + 1000 * RET + 1); ok(!notReady(nes), 'restart: ready after spin-up and return'); ok(m.pos <= 1, 'restart: head at the start');
+    // motor on without scan: the head waits at the start; scan starts the pass at once
+    nes = start(); m = nes.mapper; wr(nes, 100, 0x4025, 0x27); at(nes, 300000); ok(notReady(nes), 'no scan: not ready'); eq(m.pos, 0, 'no scan: head waits');
+    wr(nes, 300000, 0x4025, 0x25); at(nes, 300002); ok(!notReady(nes), 'scan with the motor at speed: ready at once');
+    // scan dropped in the middle: not ready, no transfers, the head goes on to the end; scan again continues there
+    at(nes, 300001 + pass(5000)); c = m.clock; const p0 = m.pos;
+    wr(nes, c, 0x4025, 0x67); nes.cpuRead(0x4031); at(nes, c + pass(100)); ok(notReady(nes), 'scan dropped: not ready');
+    eq(m.pos - p0, 100, 'scan dropped: the head keeps moving'); eq(nes.cpuRead(0x4030) & 0x80, 0, 'scan dropped: no transfers');
+    wr(nes, m.clock, 0x4025, 0x25); nes.cpu.cycles = m.clock; ok(!notReady(nes), 'scan set again before the end: ready'); ok(m.pos >= p0 + 100, '... in the middle of the side');
+    wr(nes, m.clock, 0x4025, 0x27); at(nes, m.clock + pass(len) + RET * len + 10); eq(m.pos, 0, 'scan dropped: head back at the start'); ok(notReady(nes), '... and waiting');
+    // stepping one cycle at a time gives the same as one large step
+    const a = start(), b = start();
+    for (const n of [a, b]) { n.mapper.streams[0] = n.mapper.streams[0].slice(0, 400); wr(n, 100, 0x4025, 0x65); }
+    const T = 100 + SPIN + 3 * (pass(400) + 400 * RET) + 777;
+    for (let k = 101; k <= T; k++) a.mapper.advance(k);
+    b.mapper.advance(T);
+    for (const k of ['pos', 'headReturn', 'byteTimer', 'atEnd', 'scanning']) eq(a.mapper[k], b.mapper[k], `single steps = one step: ${k}`);
+    // savestate while the head returns
+    nes = start(); wr(nes, 100, 0x4025, 0x25); at(nes, end + 5000);
+    const u = start(); u.loadState(JSON.parse(JSON.stringify(nes.saveState())));
+    at(u, end + RET * len - 1); ok(notReady(u), 'loaded: still returning'); at(u, end + RET * len + 1); ok(!notReady(u), 'loaded: next pass at the same cycle');
+}
+
+// DRAM refresh watchdog: 4096 CPU cycles after $4023 bit 0 := 1 without free cycles -> $4030 bit 1 + IRQ ($4023 bit 7)
+function testWatchdog() {
+    const run = (body, enable, cycles) => {
+        const nes = boot(withHeader([SIDE_A])), m = nes.mapper, cpu = nes.cpu;
+        const prog = [0xA9, 0x00, 0x8D, 0x23, 0x40, 0xA9, enable, 0x8D, 0x23, 0x40, 0x58, ...body];   // $4023 := 0, := enable; CLI
+        const loop = 0x6000 + prog.length - body.length;
+        prog.push(0x4C, loop & 255, loop >> 8);
+        m.prgRam.set(prog, 0);
+        cpu.PC = 0x6000; nes.ram[0] = 0;
+        let w = -1, irqAt = -1;
+        const orig = m.updateIrq;
+        m.updateIrq = function () { if (this.wdIrq && irqAt < 0) irqAt = this.clock - 1; orig.call(this); };
+        while (cpu.cycles < (w < 0 ? 1e9 : w + cycles)) {
+            if (cpu.PC === 0x6007 && w < 0) w = cpu.cycles + 3;
+            cpu.step();
+        }
+        return { nes, w, irqAt, count: nes.ram[0] };
+    };
+    let r = run([], 0x83, 4200);
+    eq(r.irqAt - r.w, 4096, 'JMP * in PRG RAM: watchdog IRQ after 4096 cycles');
+    eq(r.count, 1, '... taken by the CPU and acknowledged by reading $4030');
+    r = run([0xEE, 0x00, 0x90], 0x83, 4200);            // INC $9000: the writes at $8000-$DFFF count as RAM cycles too
+    eq(r.irqAt - r.w, 4096, 'INC $9000 loop: every cycle is a PRG RAM cycle');
+    eq(run([0xA5, 0x00], 0x83, 100000).irqAt, -1, 'one zero page access per loop keeps the refresh going');
+    r = run([], 0x03, 20000);
+    eq(r.irqAt, -1, '$4023 bit 7 = 0: no IRQ'); eq(r.nes.cpuRead(0x4030) & 2, 0, '... and no flag');
+    // flag and acknowledge
+    const mk = () => { const n = boot(withHeader([SIDE_A])); wr(n, 10, 0x4023, 0x83); n.mapper.ramAt.forEach((v, i, a) => { a[i] = -1; });
+        for (let c = 11; c < 11 + 4096; c++) { n.mapper.ramAt[c & 1023] = c; n.mapper.advance(c + 1); } n.cpu.cycles = n.mapper.clock - 1; return n; };
+    let n = mk(); ok(irq(n), 'IRQ line'); eq(n.cpuRead(0x4030) & 2, 2, '$4030 bit 1'); ok(!irq(n), '$4030 read acknowledges'); eq(n.cpuRead(0x4030) & 2, 0, 'bit 1 cleared');
+    n = mk(); n.cpuWrite(0x4023, 0x03); ok(!irq(n), '$4023 bit 7 := 0 acknowledges');
+    n = mk(); n.cpuWrite(0x4023, 0x82); ok(!irq(n), '$4023 bit 0 := 0 acknowledges'); eq(n.mapper.wdTimer, 4095, '... and resets the timer');
+    // 128 free cycles reload the timer with 3245
+    n = boot(withHeader([SIDE_A])); wr(n, 10, 0x4023, 0x83); n.mapper.advance(11 + 127); eq(n.mapper.wdTimer, 4095 - 127, '127 free cycles');
+    n.mapper.advance(11 + 128); eq(n.mapper.wdTimer, 3245, '128 free cycles: reload');
+    // state
+    n = mk(); const u = boot(withHeader([SIDE_A])); u.loadState(JSON.parse(JSON.stringify(n.saveState()))); ok(irq(u), 'pending watchdog IRQ survives a state');
 }
 
 // ============================================================================
@@ -580,6 +673,16 @@ function testAudio() {
     t.m.advance(t.at() + 5000); t.setAt(t.at() + 5000);
     eq(t.m.audio.wavePos, 0, '$4083 bit 7 halts the wave');
 
+    // $4083 bit 7: envelopes 4x faster, the output is the sample at $4040 and follows the gain at once
+    t = audioMachine();
+    t.w(0x408A, 0x01); t.w(0x4080, 0x80 | 0); t.w(0x4084, 0x80 | 0);
+    t.w(0x4083, 0x80); t.w(0x4080, 0x40 | 3); t.w(0x4084, 0x40 | 7);       // volume 64, mod 128 cycles per step -> 16 and 32
+    const h0 = t.at();
+    t.m.advance(h0 + 16 * 8); eq(t.m.audio.volGain, 8, '$4083 bit 7: volume envelope 4x'); ok(Math.abs(t.m.audio.modGain - 4) <= 1, '$4083 bit 7: mod envelope 4x');
+    t.setAt(h0 + 16 * 8); t.w(0x4080, 0x80 | 16); t.m.advance(t.at() + 20000); t.setAt(t.at() + 20000);
+    ok(Math.abs(t.m.audioOutput() / (2.4 * 0.1488 / 2 * t.m.audio.wave[0] / 63) - 1) < 0.001, 'halted: level = sample at $4040 x gain');
+    t.w(0x4083, 0xC0); t.w(0x4080, 0x00); t.m.advance(t.at() + 20000); eq(t.m.audio.volGain, 16, '$4083 bit 6 stops them in halt, too');
+
     // frequency modulation formula with a fixed counter (mod unit halted): pitch' = pitch * t / 64
     function modulated(counter, gain) {
         let x = counter * gain;
@@ -751,6 +854,8 @@ testStreamLayout();
 testTimer();
 testTimerCpu();
 testRead();
+testDrive();
+testWatchdog();
 testSides();
 testWrite();
 testSavestate();

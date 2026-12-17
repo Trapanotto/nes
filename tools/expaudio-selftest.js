@@ -113,6 +113,43 @@ for (const mapper of [24, 26]) {
     check(m < 0.05, `mapper ${mapper} no pop after savestate load (peak ${m.toFixed(4)})`);
 }
 
+{   // Time-multiplexed outputs (N163, VRC7): through the band-limited resampler they must sound like the mix of the
+    // channels. The same machine with the averaged level (audioMean) as output is the reference.
+    const n163 = [[0xE000, 0x00], [0xF800, 0x80]];
+    for (let i = 0; i < 16; i++) n163.push([0x4800, i < 8 ? 0xFF : 0x00]);             // 32 samples: square
+    const f163 = 0x6000, chan = (f, v) => [f & 255, 0, (f >> 8) & 255, 0, (56 << 2) | (f >> 16), 0, 0, v];
+    n163.push([0xF800, 0x80 | 0x68]);                                                    // channels 6-8, three enabled
+    for (const b of [...chan(0x4000, 6), ...chan(0x5000, 6), ...chan(f163, 0x20 | 15)]) n163.push([0x4800, b]);
+    const vrc7 = [[0xE000, 0x00]];
+    for (const [r, v] of [[0x30, 0x40], [0x31, 0x44], [0x34, 0x42], [0x10, 0x6B], [0x11, 0xC0], [0x14, 0x20], [0x20, 0x19], [0x21, 0x18], [0x24, 0x1A]]) vrc7.push([0x9010, r], [0x9030, v]);
+    for (const [name, mapper, writes, limit] of [['N163', 19, n163, 0.02], ['VRC7', 85, vrc7, 0.02]]) {
+        const a = boot(buildRom(mapper, writes)), b = boot(buildRom(mapper, writes));
+        b.mapper.audioOutput = () => b.mapper.audioMean();
+        const sa = record(a, 60), sb = record(b, 60), n0 = 20000, n = 8192;
+        check(sa.length === sb.length, `${name}: same number of samples`);
+        // The slots shift every channel by less than a sample; compare the spectra below 5 kHz and above 16 kHz
+        const spec = (s) => { const e = []; for (let k = 0; k < n / 2; k += 1) e.push(0); const re = new Float64Array(n), im = new Float64Array(n);
+            for (let i = 0; i < n; i++) re[i] = s[n0 + i] * (0.42 - 0.5 * Math.cos(2 * Math.PI * i / n) + 0.08 * Math.cos(4 * Math.PI * i / n));
+            for (let i = 1, j = 0; i < n; i++) { let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) { const t = re[i]; re[i] = re[j]; re[j] = t; } }
+            for (let len = 2; len <= n; len <<= 1) for (let i = 0; i < n; i += len) for (let k = 0; k < len / 2; k++) {
+                const w = -2 * Math.PI * k / len, c = Math.cos(w), d = Math.sin(w), p = i + k, q = p + len / 2;
+                const xr = re[q] * c - im[q] * d, xi = re[q] * d + im[q] * c; re[q] = re[p] - xr; im[q] = im[p] - xi; re[p] += xr; im[p] += xi; }
+            for (let k = 0; k < n / 2; k++) e[k] = Math.hypot(re[k], im[k]); return e; };
+        const ea = spec(sa), eb = spec(sb), lim = Math.round(5000 / a.apu.sampleRate * n);
+        let diff = 0, ref = 0;
+        for (let k = 8; k < lim; k++) { diff += (ea[k] - eb[k]) ** 2; ref += eb[k] ** 2; }
+        const rel = Math.sqrt(diff / ref);
+        check(ref > 0 && rel < limit, `${name}: multiplexed = mixed output below 5 kHz (difference ${(rel * 100).toFixed(2)} %)`);
+        let noise = 0; for (let k = 8; k < n / 2; k++) if (ea[k] > 0) noise += Math.max(0, ea[k] - eb[k]) ** 2;
+        console.log(`     ${name}: added energy over the whole band ${(10 * Math.log10(noise / ref)).toFixed(1)} dB`);
+        // loading a state inside a slot starts from the average, not from the slot's level
+        const c = boot(buildRom(mapper, [])); c.loadState(JSON.parse(JSON.stringify(a.saveState())));
+        const after = record(c, 2), peakA = sa.slice(n0).reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+        const peakC = after.slice(0, 300).reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+        check(peakC < 2 * peakA + 0.01, `${name}: no pop after savestate load (peak ${peakC.toFixed(3)}, normal ${peakA.toFixed(3)})`);
+    }
+}
+
 {   // Sunsoft 5B: channel A tone, mixer: tone A on, everything else off, volume 15, period P -> CPU / (32 P)
     const P = 32, f5 = CPU / (32 * P);
     const rom = buildRom(69, [[0xC000, 0], [0xE000, P & 255], [0xC000, 1], [0xE000, P >> 8], [0xC000, 7], [0xE000, 0x3E], [0xC000, 8], [0xE000, 15]]);

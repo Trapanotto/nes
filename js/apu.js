@@ -139,9 +139,9 @@ for (let i = 1; i < 203; i++) TND_MIX[i] = 163.67 / (24329 / i + 100);
 const BLIP_TAPS = 32;
 const BLIP_PHASES = 128;
 const BLIP_KERNEL = (function () {
-    const k = new Float64Array(BLIP_TAPS * BLIP_PHASES);
+    const k = new Float64Array(BLIP_TAPS * (BLIP_PHASES + 1));
     const fc = 0.45;
-    for (let p = 0; p < BLIP_PHASES; p++) {
+    for (let p = 0; p <= BLIP_PHASES; p++) {      // one row more for addDeltaFine
         const frac = p / BLIP_PHASES;
         let sum = 0;
         for (let i = 0; i < BLIP_TAPS; i++) {
@@ -508,11 +508,15 @@ class APU {
         this.sampleTimer = 0;
         this.lastKey = this._mixKey();
         const level = PULSE_MIX[this.lastKey & 31] + TND_MIX[this.lastKey >> 5];
-        const exp = this.expAudio ? this.expAudio.audioOutput() : 0;     // expansion level is part of the start state
+        const ex = this.expAudio;
+        const exp = ex ? ex.audioOutput() : 0;      // expansion level is part of the start state
+        // A time-multiplexed DAC stands in some slot right now: start from its average (audioMean) instead
+        const mean = ex && ex.audioMean ? ex.audioMean() : exp;
         this.expLast = exp;
         this.lastLevel = level;
-        this.blipSum = level + exp;
-        this.hp1x = level + exp; this.hp1y = 0;
+        this.blipSum = level + mean;
+        if (exp !== mean) this.addDeltaFine(exp - mean);
+        this.hp1x = level + mean; this.hp1y = 0;
         this.hp2x = 0; this.hp2y = 0;
         this.lpY = 0;
     }
@@ -633,7 +637,7 @@ class APU {
         }
         if (this.expAudio !== null) {      // expansion audio: mapper level added as its own band-limited step
             const e = this.expAudio.audioOutput();
-            if (e !== this.expLast) { this.addDelta(e - this.expLast); this.expLast = e; }
+            if (e !== this.expLast) { this.addDeltaFine(e - this.expLast); this.expLast = e; }
         }
     }
 
@@ -783,6 +787,21 @@ class APU {
         let pos = this.blipPos;
         for (let i = 0; i < BLIP_TAPS; i++) {
             ring[(pos + i) & 63] += d * BLIP_KERNEL[kb + i];
+        }
+    }
+
+    // The same with the phase interpolated between two kernel rows. Expansion chips with a time-multiplexed DAC
+    // (N163, VRC7) output pulses of a few CPU cycles; rounding their edges to 1/128 sample would be heard as noise.
+    addDeltaFine(d) {
+        const x = this.sampleTimer * this.invCps * BLIP_PHASES;
+        let phase = x | 0;
+        if (phase >= BLIP_PHASES) phase = BLIP_PHASES - 1;
+        const kb = phase * BLIP_TAPS, kc = kb + BLIP_TAPS;
+        const d1 = d * (x - phase), d0 = d - d1;
+        const ring = this.blipRing;
+        const pos = this.blipPos;
+        for (let i = 0; i < BLIP_TAPS; i++) {
+            ring[(pos + i) & 63] += d0 * BLIP_KERNEL[kb + i] + d1 * BLIP_KERNEL[kc + i];
         }
     }
 

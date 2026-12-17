@@ -270,7 +270,7 @@ class NES {
         this.mapper = new MAPPER_CLASSES[20](this);
         this.mapper.loadDisk(this.fdsBios, sides);
         this.mapperClock = true;
-        this.cpu.romSideEffects = false;
+        this.cpu.romSideEffects = true;     // the PRG RAM goes up to $DFFF and every access counts (refresh watchdog)
         this.mapperIO = true;
         this.apu.expAudio = typeof this.mapper.audioOutput === 'function' ? this.mapper : null;
         this.apu.expLast = 0;

@@ -241,13 +241,21 @@ function writeSquareWave(m, nibbleAddr, len) {   // first half 15, second half 0
         else m.audio.ram[byte] = (m.audio.ram[byte] & 0xF0) | s;
     }
 }
-// Average period (CPU cycles) of the level signal from its rising edges.
-function measurePeriod(m, cycles, step) {
+// Average period (CPU cycles) of the level signal from its rising edges. `count`: number of enabled channels;
+// the output is time-multiplexed (15 cycles per channel), so the level is averaged over one round of them.
+function measurePeriod(m, cycles, step, count) {
     let prev = m.audioOutput(), first = -1, last = -1, n = 0, mid = null;
     let lo = Infinity, hi = -Infinity;
     const levels = [];
     m.cpuClock(1000);                         // settle (outputs held from before a register change)
-    for (let c = 0; c < cycles; c += step) { m.cpuClock(step); levels.push(m.audioOutput()); }
+    if (count) {
+        step = 15 * count;
+        for (let c = 0; c < cycles; c += step) {
+            let sum = 0;
+            for (let k = 0; k < count; k++) { m.cpuClock(15); sum += m.audioOutput(); }
+            levels.push(sum / count);
+        }
+    } else for (let c = 0; c < cycles; c += step) { m.cpuClock(step); levels.push(m.audioOutput()); }
     for (const v of levels) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
     mid = (lo + hi) / 2;
     prev = levels[0];
@@ -278,16 +286,16 @@ function n163Sound() {
     for (const ch of [5, 6, 7]) n163Setup(m, ch, 0x1000, 32, 0, 0, 4);
     n163Setup(m, 8, 0x6000, 32, 0x40, 15, 4);
     let exp = 15 * 65536 * 32 * 4 / 0x6000;
-    near(measurePeriod(m, Math.round(exp * 30), 3), exp, 0.01, 'N163 4-ch period');
+    near(measurePeriod(m, Math.round(exp * 30), 3, 4), exp, 0.01, 'N163 4-ch period');
     // channel 5 alone audible with 4 channels: same formula
     n163Setup(m, 8, 0, 32, 0x40, 0, 4); n163Setup(m, 5, 0x9000, 32, 0x40, 15, 4);
     exp = 15 * 65536 * 32 * 4 / 0x9000;
-    near(measurePeriod(m, Math.round(exp * 30), 3), exp, 0.01, 'N163 4-ch period (channel 5 at $60)');
+    near(measurePeriod(m, Math.round(exp * 30), 3, 4), exp, 0.01, 'N163 4-ch period (channel 5 at $60)');
     // 8 channels, 18-bit frequency (bits 16-17 used)
     for (let ch = 1; ch <= 7; ch++) n163Setup(m, ch, 0, 32, 0, 0, 8);
     n163Setup(m, 8, 0x2C000, 32, 0x40, 15, 8);
     exp = 15 * 65536 * 32 * 8 / 0x2C000;
-    near(measurePeriod(m, Math.round(exp * 30), 1), exp, 0.01, 'N163 8-ch period, 18-bit frequency');
+    near(measurePeriod(m, Math.round(exp * 30), 1, 8), exp, 0.01, 'N163 8-ch period, 18-bit frequency');
 
     // output level: 1 channel, constant sample s, volume v -> (s - 8) * v / 1 channel
     t = make('Mapper19', 128, 128); m = t.m;
@@ -295,12 +303,36 @@ function n163Sound() {
     n163Setup(m, 8, 0x100, 16, 0, 9, 1);
     m.cpuClock(30);
     near(m.audioOutput(), (3 - 8) * 9 * unitFor(12), 1e-9, 'N163 level (3-8)*9, default 12 dB');
-    // 2 channels: sum / 2
+    // 2 channels: one after the other, 15 cycles each, at full level; the average is sum / 2
     m.audio.ram.fill(0xFF, 8, 16);              // samples 15 at nibble 16..31
     n163Setup(m, 7, 0x100, 16, 16, 4, 2);
     n163Setup(m, 8, 0x100, 16, 0, 9, 2);
     m.cpuClock(60);
-    near(m.audioOutput(), ((3 - 8) * 9 + (15 - 8) * 4) / 2 * unitFor(12), 1e-9, 'N163 2-ch level = sum / 2');
+    const runs = [];
+    for (let i = 0; i < 300; i++) {
+        m.cpuClock(1);
+        const v = Math.round(m.audioOutput() / unitFor(12)), l = runs[runs.length - 1];
+        if (l && l.v === v) l.n++; else runs.push({ v, n: 1 });
+    }
+    ok(runs.slice(1, -1).every(r => r.n === 15), 'N163 2-ch: 15 CPU cycles per channel');
+    eq(runs.slice(1, 5).map(r => r.v).sort((a, b) => a - b).join(), '-45,-45,28,28', 'N163 2-ch: channels alternate at full level');
+    near(m.audioMean(), ((3 - 8) * 9 + (15 - 8) * 4) / 2 * unitFor(12), 1e-9, 'N163 2-ch average = sum / 2');
+    // 8 channels: order 8, 7, ... 1 (volume n on channel n, all samples 15)
+    {
+        const u = make('Mapper19', 128, 128).m;
+        u.audio.ram.fill(0xFF, 0, 16);
+        for (let ch = 1; ch <= 8; ch++) n163Setup(u, ch, 0, 16, 0, ch, 8);
+        const seq = [];
+        for (let i = 0; i < 16; i++) { u.cpuClock(15); seq.push(Math.round(u.audioOutput() / unitFor(12) / 7)); }
+        eq(seq.join(), '8,7,6,5,4,3,2,1,8,7,6,5,4,3,2,1', 'N163 8-ch: output order 8 .. 1');
+        // a state taken inside a slot continues with the same channel
+        u.cpuClock(22);
+        const w = make('Mapper19', 128, 128).m;
+        w.loadState(JSON.parse(JSON.stringify(u.saveState())));
+        eq(w.audioOutput(), u.audioOutput(), 'N163 state restores the channel on the DAC');
+        const old = JSON.parse(JSON.stringify(u.saveState())); delete old.regs.audio.slot;
+        ok(w.loadState(old), 'N163 state from before the multiplexed output loads');
+    }
     // sound disable bit: silent and frozen
     const phaseBefore = m.audio.ram[0x79] | (m.audio.ram[0x7B] << 8);
     m.cpuWrite(0xE000, 0x40);
@@ -550,10 +582,14 @@ function keyOn(m, ch, fnum, block, inst, vol, sus) {
     opll(m, 0x30 + ch, (inst << 4) | vol);
     opll(m, 0x20 + ch, (sus ? 0x20 : 0) | 0x10 | (block << 1) | (fnum >> 8));
 }
-// one value per OPLL sample (36 CPU cycles)
+// one value per OPLL sample (36 CPU cycles): the average of the 18 DAC slots (2 cycles each)
 function render(m, samples) {
     const out = new Float64Array(samples);
-    for (let i = 0; i < samples; i++) { m.cpuClock(36); out[i] = m.audioOutput(); }
+    for (let i = 0; i < samples; i++) {
+        let sum = 0;
+        for (let k = 0; k < 18; k++) { m.cpuClock(2); sum += m.audioOutput(); }
+        out[i] = sum / 18;
+    }
     return out;
 }
 // fundamental frequency (Hz) from interpolated rising zero crossings of the DC-free signal
@@ -602,11 +638,20 @@ function vrc7Pitch() {
         keyOn(u.m, ch, 0x100, 4, 0, 0);
         near(fundamental(render(u.m, 20000).subarray(500)), OPLL_HZ * 0x100 / Math.pow(2, 15), 0.01, `VRC7 channel ${ch}`);
     }
-    // sample rate: the output changes at most once per 36 CPU cycles
-    const u = make('Mapper85', 128, 128, 0); pureCustom(u.m, 1); keyOn(u.m, 0, 0x1FF, 7, 0, 0);
-    let changes = 0, prev = u.m.audioOutput();
-    for (let i = 0; i < 36 * 500; i++) { u.m.cpuClock(1); const v = u.m.audioOutput(); if (v !== prev) changes++; prev = v; }
-    ok(changes <= 500 && changes >= 400, `VRC7 one sample per 36 CPU cycles (${changes} changes in 500 samples)`);
+    // time-multiplexed DAC: 18 slots of 2 CPU cycles per sample, channels 1-3 in slots 6-8, 4-6 in 12-14, else 0
+    for (let ch = 0; ch < 6; ch++) {
+        const u = make('Mapper85', 128, 128, 0); pureCustom(u.m, 1); keyOn(u.m, ch, 0x1FF, 7, 0, 0);
+        const used = new Set();
+        let fresh = 0, prev = 0;
+        for (let i = 1; i <= 36 * 500; i++) {       // the sample of cycles 36k .. 36k+35 is computed at 36k
+            u.m.cpuClock(1);
+            const v = u.m.audioOutput();
+            if (v !== 0) { used.add(i % 36); if (v !== prev) fresh++; prev = v; }
+        }
+        const slot = ch < 3 ? 6 + ch : 9 + ch;
+        eq([...used].sort((a, b) => a - b).join(), [2 * slot, 2 * slot + 1].join(), `VRC7 channel ${ch + 1} only in slot ${slot}`);
+        ok(fresh <= 500 && fresh >= 400, `VRC7 channel ${ch + 1}: one value per 36 CPU cycles (${fresh} in 500 samples)`);
+    }
 }
 
 function vrc7Envelope() {
@@ -728,7 +773,7 @@ function vrc7FullCore() {
     const o = (r, v) => { w(0x9010, r); w(0x9030, v); };
     o(0x30, 0x40); o(0x10, 0x6B); o(0x20, 0x19);              // Flute, F=$16B, octave 4, key on
     let peakLevel = 0;
-    for (let f = 0; f < 10; f++) { nes.stepFrame(); peakLevel = Math.max(peakLevel, Math.abs(nes.mapper.audioOutput())); }
+    for (let f = 0; f < 10; f++) { nes.stepFrame(); peakLevel = Math.max(peakLevel, Math.abs(nes.mapper.audioMean())); }
     ok(peakLevel > 0.01, `VRC7 audio runs through NES.stepFrame (peak ${peakLevel.toFixed(4)})`);
     eq(nes.apu.expLast, nes.mapper.audioOutput(), 'APU tracks the VRC7 level');
     const n2 = newNES(code);

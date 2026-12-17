@@ -1232,11 +1232,17 @@ class Mapper25 extends MapperVRC4x {
 // (cpuClock); the write of $5209 (low byte) starts it when the 16-bit value is
 // not 0, $520A writes the high byte; 1 -> 0 sets the flag and stops it; the
 // flag drives /IRQ (independent of $5204) and is read and cleared at bit 7 of
-// $5209 (a running timer reads 0).  $5207/$5208 (CL3/SL3 pin direction and
-// level) and $5800-$5BFF (their bus mirror) are ignored (reads: open bus): the
-// pins connect to nothing and the wiki gives no further behaviour.
-// Not implemented: reset detection ($5130/$5209 "reset detection" is not
-// modelled), the exact value a $5800 read returns (open bus; no device).
+// $5209 (a running timer reads 0).  $5207/$5208 control the pins SL3 (bit 7)
+// and CL3 (bit 6).  $5207 (write only): bits 7/6 direction (1 = input, the reset
+// value; 0 = output), bits 1/0 connect SL3 / CL3 to the write / read strobe of
+// $5800-$5BFF (idle high, low during an access; the direction is ignored then).
+// $5208: a write sets the output levels, a read returns the pin levels.  No game
+// board uses the pins: `extPins` (bits 7/6) is the level from outside, 0 because
+// the wiki reports boards that tie them to ground; a strobe only lasts for the
+// $5800 access itself, so a $5208 read always sees it high.
+// $5800-$5BFF is a window for an external device; without one reads are open
+// bus and writes go nowhere.
+// Not implemented: reset detection.
 // Simplification: ExRAM writes in modes 0/1 are accepted at any time.
 // ----------------------------------------------------------------------------
 const MMC5_IDLE_DOTS = 10;       // PPU dots (3 CPU cycles) without a PPU read: rendering has stopped
@@ -1369,6 +1375,7 @@ class Mapper5 extends Mapper {
         this.pcm = 0; this.pcmIrqEn = false; this.pcmTrip = false; this.pcmMode = 0;
         this.apuPar = 0; this.frameCnt = MMC5_FRAME_CYCLES; this.level = 0;
         this.tmrCount = 0; this.tmrRun = false; this.tmrFlag = false;     // MMC5A timer
+        this.pinCtl = 0xC0; this.pinOut = 0; this.extPins = 0;            // MMC5A CL3/SL3 pins ($5207/$5208)
     }
 
     // ---- IRQ (scanline + PCM share the cartridge /IRQ line) ----
@@ -1566,9 +1573,16 @@ class Mapper5 extends Mapper {
         return v < 0 ? 0 : v;
     }
 
+    // Levels of the MMC5A pins SL3 (bit 7) and CL3 (bit 6)
+    pinLevels() {
+        const c = this.pinCtl;
+        const strobe = ((c & 2) << 6) | ((c & 1) << 6);      // pins used as $5800 strobes: idle high
+        return strobe | (~strobe & 0xC0 & ((c & this.extPins) | (~c & this.pinOut)));
+    }
+
     // $4020-$5FFF reads (NES.cpuRead); -1 = open bus
     readLow(addr) {
-        if (addr >= 0x5800 && addr < 0x5C00) return -1;      // MMC5A CL3/SL3 mirror: nothing attached
+        if (addr >= 0x5800 && addr < 0x5C00) return -1;      // MMC5A external device: nothing attached
         if (addr >= 0x5C00) return this.exMode >= 2 ? this.exram[addr & 0x3FF] : -1;
         switch (addr) {
             case 0x5010: {
@@ -1585,6 +1599,7 @@ class Mapper5 extends Mapper {
                 this.updateIrq();
                 return v;
             }
+            case 0x5208: return this.pinLevels() | (this.nes.cpu.bus & 0x3F);
             case 0x5209: {
                 const v = this.tmrFlag ? 0x80 : 0;
                 if (this.tmrFlag) { this.tmrFlag = false; this.updateIrq(); }
@@ -1636,6 +1651,8 @@ class Mapper5 extends Mapper {
             case 0x5204: this.irqEnabled = (val & 0x80) !== 0; this.updateIrq(); break;
             case 0x5205: this.mulA = val; break;
             case 0x5206: this.mulB = val; break;
+            case 0x5207: this.pinCtl = val & 0xC3; break;
+            case 0x5208: this.pinOut = val & 0xC0; break;
             case 0x5209:
                 this.tmrCount = (this.tmrCount & 0xFF00) | val;
                 this.tmrRun = this.tmrCount !== 0;
@@ -1729,7 +1746,7 @@ class Mapper5 extends Mapper {
             inFrame: this.inFrame, irqCounter: this.irqCounter, lastRead: this.lastRead, lastAddr: this.lastAddr, matchCount: this.matchCount,
             audio: { p1: this.pulse1.save(), p2: this.pulse2.save(), pcm: this.pcm, pcmIrqEn: this.pcmIrqEn,
                 pcmTrip: this.pcmTrip, pcmMode: this.pcmMode, apuPar: this.apuPar, frameCnt: this.frameCnt },
-            timer: { count: this.tmrCount, run: this.tmrRun, flag: this.tmrFlag },
+            timer: { count: this.tmrCount, run: this.tmrRun, flag: this.tmrFlag }, pins: { ctl: this.pinCtl, out: this.pinOut },
             exram: stateArray(this.exram), ramHi: stateArray(this.ramAll.subarray(8192))
         };
     }
@@ -1762,6 +1779,7 @@ class Mapper5 extends Mapper {
         this.apuPar = a.apuPar & 1;
         const fc = a.frameCnt | 0;
         this.frameCnt = (fc >= 1 && fc <= MMC5_FRAME_CYCLES) ? fc : MMC5_FRAME_CYCLES;
+        this.pinCtl = r.pins ? r.pins.ctl & 0xC3 : 0xC0; this.pinOut = r.pins ? r.pins.out & 0xC0 : 0;
         const tm = r.timer || {};
         this.tmrCount = tm.count & 0xFFFF; this.tmrRun = !!tm.run && this.tmrCount !== 0; this.tmrFlag = !!tm.flag;
         this.mixAudio();
@@ -1812,6 +1830,8 @@ class Mapper5 extends Mapper {
 //   audioClock(cpuCycles)  advance the audio unit (called from the mapper's own
 //                          cpuClock hook, i.e. once per CPU cycle, see nes.js)
 //   audioOutput()          current expansion level in the APU mixer's unit
+//   audioMean()            optional, for time-multiplexed outputs: the level averaged
+//                          over all slots (start level after loading a state)
 //                          (0..1, one APU pulse at volume 15 = ~0.149); cheap,
 //                          called once per CPU cycle by APU.step()
 // Mappers without audioOutput cost nothing (NES.loadROM only hooks it up when
@@ -2322,8 +2342,10 @@ class Mapper69 extends Mapper {
 // (8, 7, ... 8-C, 8, ...): phase = (phase + freq) mod (length << 16);
 // out = (sample[((phase >> 16) + start) & $FF] - 8) * volume, held until the
 // channel's next update, so f = CPU * freq / (15 * 65536 * length * channels).
-// Mixing: the wiki's emulator recommendation - sum of the channel outputs divided
-// by the number of enabled channels (no channel-switching whine).  Level: the
+// Output: time-multiplexed like the chip - the DAC carries the channel that was
+// updated last for the 15 cycles until the next one.  After the low-pass this is
+// the average of the enabled channels; the switching itself is audible as a whine
+// with 7 and 8 channels (17.0 / 14.9 kHz), as on the real boards.  Level: the
 // wiki gives the loudest 1-channel N163 square (samples 0/15, volume 15, i.e.
 // 225 steps peak-to-peak) relative to the loudest APU square per game;
 // submappers 3/4/5 = 11-13 / 16-17 / 18-19.5 dB (midpoints used), 2 = no
@@ -2345,6 +2367,7 @@ class Namco163Audio {
         this.addr = 0; this.autoInc = false;
         this.disabled = false;
         this.cur = 7;           // channel updated next (7 = channel 8 at $78)
+        this.slot = 7;          // channel on the DAC
         this.div = 15;          // CPU cycles until that update
         this.out.fill(0);
         this.level = 0;
@@ -2372,10 +2395,15 @@ class Namco163Audio {
     }
 
     mix() {
+        this.level = this.disabled ? 0 : this.out[this.slot] * this.unit;
+    }
+
+    // Average of the DAC level over all enabled channels
+    mean() {
         const count = ((this.ram[0x7F] >> 4) & 7) + 1;
         let sum = 0;
         for (let c = 8 - count; c < 8; c++) sum += this.out[c];
-        this.level = this.disabled ? 0 : sum * this.unit / count;
+        return this.disabled ? 0 : sum * this.unit / count;
     }
 
     updateChannel() {
@@ -2389,6 +2417,7 @@ class Namco163Audio {
         this.out[c] = (s - 8) * (r[b + 7] & 15);
         const count = ((r[0x7F] >> 4) & 7) + 1;
         this.cur = c > 8 - count ? c - 1 : 7;
+        this.slot = c;
         this.mix();
     }
 
@@ -2400,13 +2429,14 @@ class Namco163Audio {
     }
 
     save() {
-        return { addr: this.addr, autoInc: this.autoInc, cur: this.cur, div: this.div, out: stateArray(this.out) };
+        return { addr: this.addr, autoInc: this.autoInc, cur: this.cur, slot: this.slot, div: this.div, out: stateArray(this.out) };
     }
 
     load(s) {
         s = s || {};
         this.addr = s.addr & 0x7F; this.autoInc = !!s.autoInc;
         this.cur = s.cur >= 0 && s.cur < 8 ? s.cur | 0 : 7;
+        this.slot = s.slot >= 0 && s.slot < 8 ? s.slot | 0 : 7;
         this.div = s.div >= 1 && s.div <= 15 ? s.div | 0 : 15;
         for (let i = 0; i < 8; i++) this.out[i] = (s.out && s.out[i]) | 0;
     }
@@ -2523,6 +2553,7 @@ class Mapper19 extends Mapper {
 
     audioClock(n) { this.audio.clock(n); }
     audioOutput() { return this.audio.level; }
+    audioMean() { return this.audio.mean(); }
 
     saveRegs() {
         return { prgReg: stateArray(this.prgReg), chrReg: stateArray(this.chrReg), ntReg: stateArray(this.ntReg),
@@ -2587,8 +2618,14 @@ class Mapper19 extends Mapper {
 //    phase index is offset by the modulator output; channel = -carrier / 2.
 //  - test register $0F: bit 0 envelope forced to 0, bit 1 LFOs reset and
 //    held, bit 2 phases reset and held, bit 3 fast LFOs.
-// Not modelled: the chip's time-multiplexed DAC (the six channels are summed)
-// and the required delays between register writes.
+// Output: time-multiplexed like the chip.  The 72 clocks of a sample are 18
+// slots of 4 clocks (2 CPU cycles); the DAC carries channels 1-3 in slots 6-8,
+// channels 4-6 in slots 12-14 and 0 in the other twelve (order per Nuked-OPLL,
+// made from the decapped chip).  A slot has 18 times the level of the sum, so the
+// average over a sample - all that remains after the low-pass - is the sum of
+// the channels.  All operators are computed at the start of the sample.
+// Not modelled: the required delays between register writes, the DAC's
+// resolution.
 // $E000 bit 6 (handled by Mapper85): silences the audio, clears its
 // registers and the tremolo LFO (the vibrato LFO keeps its phase); register
 // writes are ignored while it is set.
@@ -2653,6 +2690,7 @@ const OPLL_TLL = new Uint8Array(128 * 4);     // key scale level [(octave << 4) 
 const OPLL_WAVES = [OPLL_FULLSIN, OPLL_HALFSIN];
 const OPLL_EG_MUTE = 127, OPLL_EG_MAX = 123, OPLL_DAMPER_RATE = 12;
 const VRC7_UNIT = APU_SQUARE_LEVEL / 2048;
+const VRC7_SLOTS = new Int8Array([-1, -1, -1, -1, -1, -1, 0, 1, 2, -1, -1, -1, 3, 4, 5, -1, -1, -1]);    // channel on the DAC
 const EG_ATTACK = 1, EG_DECAY = 2, EG_SUSTAIN = 3, EG_RELEASE = 4, EG_DAMP = 5;
 
 class Vrc7Audio {
@@ -2675,6 +2713,7 @@ class Vrc7Audio {
         // per channel
         this.fnum = new Uint16Array(6); this.blk = new Uint8Array(6);
         this.sus = new Uint8Array(6); this.fb = new Uint8Array(6);
+        this.chOut = new Int32Array(6);        // channel outputs of the current sample
         this.pmCnt = 0;                        // vibrato LFO phase (survives the $E000 reset)
         this.reset();
     }
@@ -2688,7 +2727,8 @@ class Vrc7Audio {
         this.key.fill(0); this.out0.fill(0); this.out1.fill(0);
         this.amCnt = 0;
         this.egCounter = 0;
-        this.div = 36;
+        this.div = 36;                         // CPU cycles left in the current sample
+        this.chOut.fill(0);
         this.level = 0;
         for (let c = 0; c < 6; c++) this.refresh(c);
     }
@@ -2848,7 +2888,6 @@ class Vrc7Audio {
             const base = (test & 4) ? 0 : pg[o];
             pg[o] = (base + ((((f * 2 + pm) * OPLL_ML[this.ml[o]]) << this.blk[c]) >> 2)) & 0x7FFFF;
         }
-        let sum = 0;
         for (let c = 0; c < 6; c++) {
             const m = 2 * c, car = m + 1, fb = this.fb[c];
             const fm = fb ? (this.out1[m] + this.out0[m]) >> (9 - fb) : 0;
@@ -2859,22 +2898,35 @@ class Vrc7Audio {
             const co = this.toLinear(OPLL_WAVES[(flags[car] >> 3) & 1][((pg[car] >> 9) + 2 * (mo >> 1)) & 1023], car,
                 (flags[car] & 1) ? lfoAm : 0);
             this.out0[car] = co;
-            sum += (-co) >> 1;
+            this.chOut[c] = (-co) >> 1;
         }
-        this.level = sum * VRC7_UNIT;
+    }
+
+    // Average of the DAC level over the sample
+    mean() {
+        let sum = 0;
+        for (let c = 0; c < 6; c++) sum += this.chOut[c];
+        return sum * VRC7_UNIT;
+    }
+
+    // DAC level in the current slot
+    output() {
+        const c = VRC7_SLOTS[(36 - this.div) >> 1];
+        this.level = c < 0 ? 0 : this.chOut[c] * 18 * VRC7_UNIT;
     }
 
     clock(n) {
         let d = this.div - n;
         while (d <= 0) { this.sample(); d += 36; }
         this.div = d;
+        this.output();
     }
 
     save() {
         return { v: 2, regs: stateArray(this.regs), sel: this.sel, test: this.test,
             pg: stateArray(this.pg), egState: stateArray(this.egState), egOut: stateArray(this.egOut),
             key: stateArray(this.key), out0: stateArray(this.out0), out1: stateArray(this.out1),
-            amCnt: this.amCnt, pmCnt: this.pmCnt, egCounter: this.egCounter, div: this.div, level: this.level };
+            amCnt: this.amCnt, pmCnt: this.pmCnt, egCounter: this.egCounter, div: this.div, chOut: stateArray(this.chOut) };
     }
 
     load(s) {
@@ -2896,13 +2948,14 @@ class Vrc7Audio {
             }
             this.amCnt = (s.amCnt >= 0 && s.amCnt < 13440) ? s.amCnt | 0 : 0;
             this.egCounter = (s.egCounter | 0) & 0xFFFFF;
-            this.level = +s.level || 0;
+            for (let c = 0; c < 6; c++) this.chOut[c] = Math.max(-4096, Math.min(4096, (s.chOut && s.chOut[c]) | 0));
         } else {
             // state of the earlier, approximate core: registers are kept, the notes end
             for (let c = 0; c < 6; c++) this.regs[0x20 + c] &= ~0x10;
         }
         this.pmCnt = (s.pmCnt | 0) & 8191;
         this.div = (s.div >= 1 && s.div <= 36) ? s.div | 0 : 36;
+        this.output();
         for (let c = 0; c < 6; c++) this.refresh(c);
     }
 }
@@ -2981,6 +3034,7 @@ class Mapper85 extends Mapper {
 
     audioClock(n) { if (!(this.ctrl & 0x40)) this.audio.clock(n); }
     audioOutput() { return this.audio.level; }
+    audioMean() { return (this.ctrl & 0x40) ? 0 : this.audio.mean(); }
 
     cpuClock(cycles) { this.irq.clock(cycles); this.audioClock(cycles); }
 
@@ -3028,16 +3082,20 @@ Object.assign(MAPPER_CLASSES, {
 //  $4020/$4021 timer reload lo/hi (not gated by $4023)
 //  $4022 timer control: bit0 repeat, bit1 enable (writing with bit1 set copies
 //        the reload value into the counter; bit1 clear stops it and acks)
-//  $4023 bit0 disk I/O enable (0: $4025 := $06, timer + transfer IRQs off and
-//        acknowledged, $4026 := $7F), bit1 sound enable (0: audio reset)
+//  $4023 bit0 disk I/O enable (0: $4025 := $06, all IRQ sources off and
+//        acknowledged, $4026 := $7F), bit1 sound enable (0: audio reset),
+//        bit7 DRAM refresh watchdog IRQ enable (0 acknowledges it)
 //  $4024 write data (acks the byte-transfer flag / IRQ)
-//  $4025 bit0 scan (0 = reset), bit1 motor (1 = stop), bit2 1 = read / 0 = write,
+//  $4025 bit0 drive motor (1 = on), bit1 scan (0 = scan, 1 = transfer reset; the
+//        wiki names these two the other way round, the BIOS sequence "stop $x6,
+//        $x7, scan $x5" only fits this order), bit2 1 = read / 0 = write,
 //        bit3 mirroring (1 = horizontal), bit4 CRC transfer, bit5 always 1,
 //        bit6 CRC/transfer enable (0 resets CRC and the gap detector), bit7 IRQ
 //        on byte transfer.  Writing it acknowledges the transfer IRQ.
 //  $4026 external connector output
-//  $4030 status: bit0 timer IRQ, bit3 = $4025.3, bit4 CRC error, bit6 end of
-//        head, bit7 byte transfer flag.  Reading acks the timer IRQ only.
+//  $4030 status: bit0 timer IRQ, bit1 refresh watchdog IRQ, bit3 = $4025.3,
+//        bit4 CRC error, bit6 end of head, bit7 byte transfer flag.  Reading
+//        acks the timer and watchdog IRQs, not the byte transfer.
 //  $4031 read data (acks the byte-transfer flag / IRQ)
 //  $4032 drive status: bit0 no disk, bit1 not ready, bit2 write protected/no disk
 //  $4033 bit7 battery good (only while the motor runs), bits 0-6 = $4026 inputs
@@ -3049,17 +3107,35 @@ Object.assign(MAPPER_CLASSES, {
 // on every cycle).  A register access in CPU cycle k sees the state after the
 // tick of cycle k (same contract as the APU, see nes.js).
 //
+// DRAM refresh watchdog: the adapter refreshes the PRG RAM in CPU cycles that do
+// not access it.  A 7-bit counter counts the cycles outside $6000-$DFFF; its
+// overflow reloads a 12-bit timer with 3245, every other cycle decrements it.
+// When the timer underflows (code ran from PRG RAM without 128 free cycles in
+// that time, e.g. a JMP-to-itself loop) the RAM contents are at risk: the IRQ
+// asserts if $4023 bit 7 is set.  $4023 bit 0 = 0 holds the counters at 0 / 4095.
+// The loss of RAM contents itself is not emulated.
+//
 // Disk: each side (65500 bytes in the .fds image, no gaps / CRCs) is turned
 // into the byte stream the drive delivers: 28300 bits of gap (3537 zero
 // bytes), then per block a start mark $80, the block, its CRC-16/KERMIT
 // (over start mark + block, little endian) and a 976-bit gap (122 zero
 // bytes); the rest of the side is zero.  One byte passes the head every
-// 1792 master clocks = 149 1/3 CPU cycles.  Drive model (simplified):
-// running = disk inserted && scan (bit0) && motor (bit1 = 0).  When the drive
-// starts running the head needs FDS_SPINUP cycles to reach the start of the
-// side (ready flag 0 from then on), then the stream passes byte by byte; at
-// its end the ready flag goes back to 1 and $4030 bit 6 is set; any stop
-// returns the head to the start.  Read mode with $4025 bit6 = 1 waits for the
+// 1792 master clocks = 149 1/3 CPU cycles.  Drive model (a Quick Disk drive: one
+// spiral track, the head only runs from the start to the end and then returns):
+//  - Motor on (bit0, disk in): FDS_SPINUP cycles to get up to speed, then the
+//    head returns to the start of the side (FDS_RETURN_CYCLES per byte of the
+//    distance; nothing to do after a full return) and waits there for scan.
+//  - Scan (bit1 = 0) with the head at the start: a pass begins, the ready flag
+//    ($4032 bit 1) goes to 0 and the stream passes byte by byte.
+//  - Dropping scan during a pass clears ready and stops the transfers, but the
+//    head keeps moving to the end of the side; setting scan again before that
+//    continues in the middle of the side.
+//  - End of the side: $4030 bit 6 set, not ready, the head returns by itself;
+//    back at the start the flag clears and, with scan still set, the next pass
+//    begins.  Until then transfers of $00 go on (the BIOS relies on them).
+//  - Motor off: the head stays where it is.
+// Spin-up and return speed are not documented; the return speed (a tenth of the
+// byte time) and the logic follow ares, the spin-up time Mesen.  Read mode with $4025 bit6 = 1 waits for the
 // first non-zero byte (the start mark, no transfer) and then sets the
 // transfer flag for every byte; the CRC accumulator covers start mark, data
 // and the two CRC bytes, $4030 bit 4 is set if it is non-zero after the
@@ -3067,15 +3143,16 @@ Object.assign(MAPPER_CLASSES, {
 // $4024 (bit6 = 1) or $00 (bit6 = 0); with $4025 bit 4 set it writes the CRC
 // of the block written since the last start mark instead.  Writes change the
 // in-memory stream of the side (getDiskChanges / getDiskImage export them).
-// NOT emulated: the DRAM refresh watchdog IRQ ($4030 bit 1), $4025 bit 5 = 0
-// effects, bit-level misalignment, exact head-return timing.
+// NOT emulated: $4025 bit 5 = 0 effects, bit-level misalignment.
 // ============================================================================
 const FDS_SIDE_SIZE = 65500;
 const FDS_LEAD_GAP = 3537;            // 28300 bits of gap before the first block
 const FDS_BLOCK_GAP = 122;            // 976 bits between blocks
 const FDS_STREAM_MIN = 81920;         // bytes per side in the stream (~6.8 s per pass, room for appended files)
 const FDS_BYTE_THIRDS = 448;          // 149 1/3 CPU cycles per byte, in thirds of a cycle
-const FDS_SPINUP = 50000;             // CPU cycles from motor start until the head is at the start of the side
+const FDS_SPINUP = 50000;             // CPU cycles from motor start until the disk is up to speed
+const FDS_RETURN_CYCLES = 16;         // CPU cycles per byte of head position on the way back to the start
+const FDS_WD_START = 4095, FDS_WD_RELOAD = 3245;   // DRAM refresh watchdog timer: reset value / after 128 free cycles
 const FDS_INSERT_DELAY = 1000000;     // CPU cycles a swapped disk stays out (~0.56 s), so games notice the change
 const FDS_CRC_TABLE = new Uint16Array(256);
 for (let n = 0; n < 256; n++) {       // CRC-16/KERMIT: reflected poly 0x1021 (0x8408), init 0
@@ -3123,8 +3200,9 @@ function fdsFromB64(s) {
 //      which also holds the output; reads give the sample at the current wave
 //      position unless write-enabled)
 //  $4080 volume envelope: bit7 off (gain = bits 0-5), bit6 1 = up, bits 0-5 speed
-//  $4082/$4083 12-bit wave pitch; $4083 bit7 halts the wave (accumulator reset),
-//      bit6 stops both envelopes
+//  $4082/$4083 12-bit wave pitch; $4083 bit7 halts the wave (accumulator reset,
+//      the output is the sample at $4040, gain changes act at once) and makes the
+//      envelopes run 4x faster, bit6 stops both envelopes
 //  $4084 mod envelope (as $4080), $4085 7-bit signed mod counter
 //  $4086/$4087 12-bit mod pitch; $4087 bit7 halts the mod unit (and allows
 //      $4088 writes), bit6 forces a step on every tick
@@ -3144,8 +3222,11 @@ function fdsFromB64(s) {
 // The volume gain (clamped to 32) is latched when the wave position wraps to 0.
 // Output: sample * gain/32 * master volume, scaled so the maximum is 2.4 x an
 // APU pulse at volume 15, through a one-pole ~2 kHz low-pass.
-// NOT emulated: 4x envelope speed with $4083 bit 7, the delayed first mod tick
-// after $4087 bit 7, $4091/$4093-$4097 reads.
+// 4x envelopes: the wiki's register table states it without saying which of the
+// two envelopes it means (both here); another paragraph there, Mesen and ares
+// stop the envelopes instead.
+// NOT emulated: the delayed first mod tick after $4087 bit 7, $4091/$4093-$4097
+// reads.
 // ----------------------------------------------------------------------------
 const FDS_AUDIO_SCALE = 2.4 * 0.1488 / (63 * 32);   // mixer level per (sample * gain) unit at master volume 0
 const FDS_MASTER_VOL = [1, 2 / 3, 2 / 4, 2 / 5];
@@ -3224,10 +3305,11 @@ class FdsAudio {
     }
 
     clock(n) {
-        // envelopes
+        // envelopes ($4083 bit 7: 4x speed)
         if (!(this.r4083 & 0x40) && this.envSpeed !== 0) {
+            const en = (this.r4083 & 0x80) ? n * 4 : n;
             if (!(this.volCtl & 0x80)) {
-                let t = this.volTimer - n;
+                let t = this.volTimer - en;
                 while (t <= 0) {
                     t += this.envPeriod(this.volCtl);
                     if (this.volCtl & 0x40) { if (this.volGain < 32) this.volGain++; } else if (this.volGain > 0) this.volGain--;
@@ -3235,7 +3317,7 @@ class FdsAudio {
                 this.volTimer = t;
             }
             if (!(this.modCtl & 0x80)) {
-                let t = this.modTimer - n;
+                let t = this.modTimer - en;
                 while (t <= 0) {
                     t += this.envPeriod(this.modCtl);
                     if (this.modCtl & 0x40) { if (this.modGain < 32) this.modGain++; } else if (this.modGain > 0) this.modGain--;
@@ -3269,7 +3351,7 @@ class FdsAudio {
             if (a > 0xFFFFFF) this.curVol = this.volGain < 32 ? this.volGain : 32;   // wrapped to position 0
             this.waveAcc = a & 0xFFFFFF;
             this.wavePos = this.waveAcc >>> 18;
-        }
+        } else this.curVol = this.volGain < 32 ? this.volGain : 32;        // halted at position 0: the gain is taken over
         if (!this.waveWrite) this.sample = this.wave[this.wavePos];
         const target = this.sample * this.curVol * FDS_MASTER_VOL[this.master] * FDS_AUDIO_SCALE;
         const lv = this.level, diff = target - lv;
@@ -3309,6 +3391,7 @@ class MapperFDS extends Mapper {
         this.diskWrites = 0;       // bytes written to any disk side so far (front end: "dirty" check)
         this.diskVersion = 0;      // bumped whenever a stream byte changes (getDiskChanges cache)
         this.diffCache = null;
+        this.ramAt = new Float64Array(1024).fill(-1);      // watchdog: [cycle & 1023] = cycle of a PRG RAM access
         this.reset();
     }
 
@@ -3417,13 +3500,16 @@ class MapperFDS extends Mapper {
     reset() {
         this.clock = 0;            // CPU cycle up to which timer / drive / audio have run
         this.timerReload = 0; this.timerCounter = 0; this.timerCtl = 0; this.timerOn = false;
-        this.timerIrq = false; this.diskIrq = false;
+        this.timerIrq = false; this.diskIrq = false; this.wdIrq = false;
+        this.wdRefresh = 0; this.wdTimer = FDS_WD_START;   // refresh counter / watchdog timer
+        this.wdRefreshPrev = 0; this.wdTimerPrev = FDS_WD_START;   // before the last tick, see ramAccess
+        if (this.ramAt) this.ramAt.fill(-1);
         this.r4023 = 0; this.ctrl = 0x06; this.ext = 0x7F; this.writeData = 0; this.readData = 0;
         this.transfer = false; this.badCrc = false; this.crc = 0; this.crcCount = 0;
         this.gapEnded = false; this.wBlock = -1; this.wInBlock = false;
         this.side = -1; this.pendingSide = -1; this.insertDelay = 0;
         this.pos = 0; this.running = false; this.scanning = false; this.atEnd = false;
-        this.spinup = FDS_SPINUP; this.byteTimer = FDS_BYTE_THIRDS; this.crcOut = 0;
+        this.spinup = FDS_SPINUP; this.headReturn = 0; this.byteTimer = FDS_BYTE_THIRDS; this.crcOut = 0;
         this.mirroring = 1;
         if (this.audio) this.audio.reset();
         if (this.nes && this.nes.cpu) this.nes.cpu.setIRQ(IRQ_MAPPER, false);
@@ -3452,12 +3538,15 @@ class MapperFDS extends Mapper {
     // ---- CPU bus ----
     cpuRead(addr) {
         if (addr >= 0xE000) return this.bios[addr - 0xE000];
-        if (addr >= 0x6000) return this.prgRam[addr - 0x6000];
+        if (addr >= 0x6000) { this.ramAccess(); return this.prgRam[addr - 0x6000]; }
         return this.ioRead(addr);
     }
 
+    // Read without side effects (debugger)
+    peek(addr) { return addr >= 0xE000 ? this.bios[addr - 0xE000] : this.prgRam[addr - 0x6000]; }
+
     cpuWrite(addr, val) {
-        if (addr >= 0x6000) { if (addr < 0xE000) this.prgRam[addr - 0x6000] = val; return; }
+        if (addr >= 0x6000) { if (addr < 0xE000) { this.ramAccess(); this.prgRam[addr - 0x6000] = val; } return; }
         this.sync();
         switch (addr) {
             case 0x4020: this.timerReload = (this.timerReload & 0xFF00) | val; return;
@@ -3472,10 +3561,12 @@ class MapperFDS extends Mapper {
                 this.r4023 = val;
                 if (!(val & 1)) {
                     this.timerOn = false; this.timerIrq = false; this.diskIrq = false; this.transfer = false;
+                    this.wdRefresh = 0; this.wdTimer = FDS_WD_START;
                     this.ctrl = 0x06; this.ext = 0x7F;
                     this.applyCtrl();
-                    this.updateIrq();
                 }
+                if ((val & 0x81) !== 0x81) this.wdIrq = false;
+                this.updateIrq();
                 if (!(val & 2)) this.audio.halt();
                 return;
             case 0x4024:
@@ -3501,9 +3592,9 @@ class MapperFDS extends Mapper {
         if (addr >= 0x4030 && addr <= 0x4033) {
             this.sync();
             if (addr === 0x4030) {
-                const v = (this.timerIrq ? 1 : 0) | (this.ctrl & 0x08) | (this.badCrc ? 0x10 : 0) |
+                const v = (this.timerIrq ? 1 : 0) | (this.wdIrq ? 2 : 0) | (this.ctrl & 0x08) | (this.badCrc ? 0x10 : 0) |
                     (this.atEnd ? 0x40 : 0) | (this.transfer ? 0x80 : 0) | (bus & 0x24);
-                if (this.timerIrq) { this.timerIrq = false; this.updateIrq(); }
+                if (this.timerIrq || this.wdIrq) { this.timerIrq = false; this.wdIrq = false; this.updateIrq(); }
                 return v;
             }
             if (addr === 0x4031) {
@@ -3512,10 +3603,10 @@ class MapperFDS extends Mapper {
             }
             if (addr === 0x4032) {
                 const none = this.side < 0;
-                return (bus & 0xF8) | (none ? 1 : 0) | ((none || !this.scanning || this.atEnd) ? 2 : 0) |
+                return (bus & 0xF8) | (none ? 1 : 0) | ((none || !this.scanning || this.atEnd || (this.ctrl & 2)) ? 2 : 0) |
                     ((none || this.writeProtect) ? 4 : 0);
             }
-            return (this.ext & 0x7F) | ((this.ctrl & 2) ? 0 : 0x80);   // $4033
+            return (this.ext & 0x7F) | ((this.ctrl & 1) ? 0x80 : 0);   // $4033
         }
         if (addr >= 0x4040 && addr < 0x40A0) {
             this.sync();
@@ -3544,12 +3635,34 @@ class MapperFDS extends Mapper {
         if (n <= 0) { if (n < 0) this.clock = to; return; }
         this.clock = to;
         if (this.timerOn) this.clockTimer(start, n);
+        if (this.r4023 & 1) for (let k = start; k < to; k++) this.clockWatchdog(this.ramAt[k & 1023] === k);
         if (this.insertDelay > 0 && (this.insertDelay -= n) <= 0) {
             this.insertDelay = 0; this.side = this.pendingSide; this.pendingSide = -1;
             this.applyCtrl();
         }
         if (this.running) this.clockDisk(start, n);
         if (this.r4023 & 2) this.audioClock(n);
+    }
+
+    // ---- DRAM refresh watchdog (see the header comment) ----
+    // PRG RAM access in the current CPU cycle. The cycle's tick normally follows later; a write at $8000-$DFFF
+    // comes after it (NES.cpuWrite has caught up already), then the tick is taken back and repeated.
+    ramAccess() {
+        const c = this.nes.cpu.cycles;
+        this.ramAt[c & 1023] = c;
+        if (this.clock === c + 1 && (this.r4023 & 1)) {
+            this.wdRefresh = this.wdRefreshPrev; this.wdTimer = this.wdTimerPrev;
+            this.clockWatchdog(true);
+        }
+    }
+
+    clockWatchdog(ram) {
+        this.wdRefreshPrev = this.wdRefresh; this.wdTimerPrev = this.wdTimer;
+        if (!ram && (this.wdRefresh = (this.wdRefresh + 1) & 127) === 0) { this.wdTimer = FDS_WD_RELOAD; return; }
+        if (--this.wdTimer < 0) {
+            this.wdTimer = FDS_WD_START;
+            if (this.r4023 & 0x80) { this.wdIrq = true; this.updateIrq(); }
+        }
     }
 
     clockTimer(start, n) {
@@ -3570,45 +3683,61 @@ class MapperFDS extends Mapper {
 
     updateIrq() {
         const cpu = this.nes && this.nes.cpu;
-        if (cpu) cpu.setIRQ(IRQ_MAPPER, this.timerIrq || this.diskIrq);
+        if (cpu) cpu.setIRQ(IRQ_MAPPER, this.timerIrq || this.diskIrq || this.wdIrq);
     }
 
     // ---- drive ----
     applyCtrl() {
         this.mirroring = (this.ctrl & 0x08) ? 0 : 1;
-        const run = this.side >= 0 && (this.ctrl & 1) !== 0 && (this.ctrl & 2) === 0;
+        const run = this.side >= 0 && (this.ctrl & 1) !== 0;
         if (!run) this.headStop();
-        this.running = run;
+        else if (!this.running) { this.running = true; this.spinup = FDS_SPINUP; this.headReturn = this.pos * FDS_RETURN_CYCLES; }
         if (!(this.ctrl & 0x40)) { this.gapEnded = false; this.crc = 0; this.crcCount = 0; this.badCrc = false; this.wInBlock = false; }
         if (!(this.ctrl & 0x10)) this.crcCount = 0;
     }
 
+    // Motor off / disk out: the head stays where it is (also on its way back)
     headStop() {
-        this.running = false; this.scanning = false; this.atEnd = false;
-        this.pos = 0; this.spinup = FDS_SPINUP; this.byteTimer = FDS_BYTE_THIRDS;
+        if (this.headReturn > 0) { this.pos = Math.ceil(this.headReturn / FDS_RETURN_CYCLES); this.headReturn = 0; }
+        this.running = false; this.scanning = false;
+        this.spinup = FDS_SPINUP;
     }
 
     clockDisk(start, n) {
-        if (!this.scanning) {
+        if (this.scanning && !this.atEnd && this.byteTimer > 3 * n) { this.byteTimer -= 3 * n; return; }    // nothing happens
+        if (this.spinup > 0) {
             if (n < this.spinup) { this.spinup -= n; return; }
             start += this.spinup; n -= this.spinup;
             this.spinup = 0;
-            this.scanning = true; this.pos = 0; this.byteTimer = FDS_BYTE_THIRDS;
         }
-        let t = this.byteTimer - 3 * n;
-        while (t <= 0) {
+        do {
+            const back = !this.scanning || this.atEnd;         // head on its way back or at the start
+            if (back && this.headReturn <= 0) {                // at the start
+                this.pos = 0; this.atEnd = false;
+                if (this.ctrl & 2) { this.scanning = false; return; }
+                if (!this.scanning) { this.scanning = true; this.byteTimer = FDS_BYTE_THIRDS; }
+                continue;
+            }
+            let k = n;                                         // cycles until the next event
+            if (back && this.headReturn < k) k = this.headReturn;
+            if (this.scanning) {
+                const c = ((this.byteTimer + 2) / 3) | 0;
+                if (c < k) k = c;
+                this.byteTimer -= 3 * k;
+            }
+            if (back) this.headReturn -= k;
+            start += k; n -= k;
             // the byte completes in the cycle where the countdown reached 0
-            this.diskByte(start + n - 1 - ((-t / 3) | 0));
-            t += FDS_BYTE_THIRDS;
-        }
-        this.byteTimer = t;
+            if (this.scanning && this.byteTimer <= 0) { this.byteTimer += FDS_BYTE_THIRDS; this.diskByte(start - 1); }
+        } while (n > 0);
     }
 
     diskByte(at) {
         const s = this.streams[this.side];
         const ctrl = this.ctrl;
         const inside = this.pos < s.length;
-        if (ctrl & 0x04) {                             // read
+        if (ctrl & 0x02) {                             // scan dropped: the head passes, no transfer
+        } else if (ctrl & 0x04) {                      // read
             const b = inside ? s[this.pos] : 0;
             if (!(ctrl & 0x40)) { this.gapEnded = false; this.crc = 0; }
             else if (!this.gapEnded) {
@@ -3642,7 +3771,7 @@ class MapperFDS extends Mapper {
         }
         if (inside) {
             this.pos++;
-            if (this.pos >= s.length) this.atEnd = true;
+            if (this.pos >= s.length) { this.atEnd = true; this.headReturn = this.pos * FDS_RETURN_CYCLES; }
         }
     }
 
@@ -3733,6 +3862,9 @@ class MapperFDS extends Mapper {
         const r = {};
         for (const k of MapperFDS.STATE_KEYS) r[k] = this[k];
         r.audio = this.audio.save();
+        // PRG RAM accesses of cycles that are not ticked yet
+        r.ramAt = [];
+        for (let k = this.clock, e = this.nes.cpu.cycles; k < e && k < this.clock + 1024; k++) if (this.ramAt[k & 1023] === k) r.ramAt.push(k);
         return r;
     }
 
@@ -3752,12 +3884,16 @@ class MapperFDS extends Mapper {
         this.prgRam.set(ram);
         this.chrRam.set(chr);
         const r = s.regs || {};
+        this.headReturn = 0; this.wdRefresh = 0; this.wdTimer = FDS_WD_START; this.wdIrq = false;     // states from before these
         for (const k of MapperFDS.STATE_KEYS) {
             const v = r[k];
             if (typeof v === typeof this[k]) this[k] = v;
         }
         if (this.side >= this.streams.length) this.side = -1;
         if (this.pendingSide >= this.streams.length) this.pendingSide = -1;
+        this.running = this.side >= 0 && (this.ctrl & 1) !== 0;
+        this.ramAt.fill(-1);
+        if (Array.isArray(r.ramAt)) for (const k of r.ramAt) if (k >= 0) this.ramAt[k & 1023] = k;
         this.mirroring = (this.ctrl & 0x08) ? 0 : 1;
         this.audio.load(r.audio);
         this.updateIrq();
@@ -3767,5 +3903,5 @@ class MapperFDS extends Mapper {
 MapperFDS.STATE_KEYS = ['clock', 'timerReload', 'timerCounter', 'timerCtl', 'timerOn', 'timerIrq', 'diskIrq',
     'r4023', 'ctrl', 'ext', 'writeData', 'readData', 'transfer', 'badCrc', 'crc', 'crcCount', 'crcOut',
     'gapEnded', 'wBlock', 'wInBlock', 'side', 'pendingSide', 'insertDelay', 'pos', 'running', 'scanning',
-    'atEnd', 'spinup', 'byteTimer', 'diskWrites'];
+    'atEnd', 'spinup', 'headReturn', 'byteTimer', 'diskWrites', 'wdRefresh', 'wdTimer', 'wdIrq', 'wdRefreshPrev', 'wdTimerPrev'];
 MAPPER_CLASSES[20] = MapperFDS;

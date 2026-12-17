@@ -55,6 +55,7 @@ function peekCpu(nes, addr) {
     addr &= 0xFFFF;
     if (addr < 0x2000) return nes.ram[addr & 0x7FF];
     if (addr < 0x6000) return -1;                                  // PPU / APU / controller / mapper registers
+    if (nes.mapper && nes.mapper.peek) return nes.mapper.peek(addr);      // FDS
     if (addr >= 0x8000 && nes.cpu.romSideEffects) return -1;       // ROM reads with side effects (MMC5-style boards)
     try {
         return nes.mapper.cpuRead(addr) & 0xFF;

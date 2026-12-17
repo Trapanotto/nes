@@ -298,15 +298,15 @@ function vrc7Core() {
     // level: full-scale channel = one APU square (chosen mixing level); output is the inverted carrier / 2
     a.reset(); patch(0xF0, 0x00); keyOn(0x100, 4); run(20);
     let peak = 0, minV = 0, maxV = 0;
-    for (let i = 0; i < 2000; i++) { run(1); const v = m.audioOutput(); peak = Math.max(peak, Math.abs(v)); minV = Math.min(minV, v); maxV = Math.max(maxV, v); }
+    for (let i = 0; i < 2000; i++) { run(1); const v = m.audioMean(); peak = Math.max(peak, Math.abs(v)); minV = Math.min(minV, v); maxV = Math.max(maxV, v); }
     near(peak, 95.88 / (8128 / 15 + 100), 0.01, 'VRC7 full-scale channel = loudest APU square');
     near(-minV, maxV, 0.01, 'VRC7 sine is symmetric');
     // test register: bit 0 forces the envelope open, bit 2 holds the phase at 0, bit 1 resets the LFOs
     a.reset(); patch(0x00, 0x00); keyOn(0x100, 4); run(200);
-    eq(m.audioOutput(), 0, 'OPLL AR 0: no sound');
-    opll(0x0F, 0x01); let any = 0; for (let i = 0; i < 400; i++) { run(1); if (m.audioOutput() !== 0) any++; }
+    eq(m.audioMean(), 0, 'OPLL AR 0: no sound');
+    opll(0x0F, 0x01); let any = 0; for (let i = 0; i < 400; i++) { run(1); if (m.audioMean() !== 0) any++; }
     ok(any > 300, 'OPLL test bit 0: envelope forced to full level');
-    opll(0x0F, 0x05); run(4); const held = m.audioOutput(); let moved = 0; for (let i = 0; i < 200; i++) { run(1); if (m.audioOutput() !== held) moved++; }
+    opll(0x0F, 0x05); run(4); const held = m.audioMean(); let moved = 0; for (let i = 0; i < 200; i++) { run(1); if (m.audioMean() !== held) moved++; }
     eq(moved, 0, 'OPLL test bit 2: phase held');
     opll(0x0F, 0x00); run(500); ok(a.pmCnt > 0 && a.amCnt > 0, 'LFOs run'); opll(0x0F, 0x02); run(3); eq(a.pmCnt + a.amCnt, 0, 'OPLL test bit 1: LFOs reset and held');
     opll(0x0F, 0x08); run(10); eq(a.pmCnt, 10 * 1024 & 8191, 'OPLL test bit 3: vibrato LFO 1024x'); eq(a.amCnt, 640, 'OPLL test bit 3: tremolo LFO 64x');
